@@ -2599,7 +2599,8 @@ impl RenderCommandEncoder {
     }
 
     /// Records a prefix of buffer binds and non-indexed draws of the same primitive type.
-    /// The caller can process the remaining items with the ordinary bind and draw calls.
+    /// A fixed-offset prefix reuses the ordinary draw state; changing offsets use the draw
+    /// table. The caller can process the remaining items with ordinary bind and draw calls.
     /// A successful return of zero leaves the encoder unchanged.
     #[expect(
         clippy::result_large_err,
@@ -2628,12 +2629,21 @@ impl RenderCommandEncoder {
             return Ok(0);
         }
 
+        let fixed_count = draws[1..]
+            .iter()
+            .take(cap)
+            .take_while(|draw| draw.offset == draws[0].offset)
+            .count();
+        let fixed_offset = fixed_count >= MIN_TAIL;
         let (topology, restart) = primitives(primitive);
         let lines = matches!(
             topology,
             vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP
         );
-        let skip_head = self.pass_drew
+        // A fixed binding starts with an ordinary draw so the pipeline, descriptors and push
+        // constants are current even after a preceding draw-table batch.
+        let skip_head = !fixed_offset
+            && self.pass_drew
             && self.table_draw_facts_ready()
             && matches!(
                 &self.tables[VERTEX].buffers[slot as usize],
@@ -2671,16 +2681,22 @@ impl RenderCommandEncoder {
             .as_ref()
             .expect("the batch draws with this pipeline");
         let compiled = &state.inner.compiled;
-        let first_instance =
-            self.core.draw_indirect_first_instance && !compiled.draws.first_instance_zero;
+        let first_instance = !compiled.draws.first_instance_zero
+            && (fixed_offset || self.core.draw_indirect_first_instance);
         let length = buffer.length();
         let tail = &draws[head_done..];
         let count = tail
             .iter()
-            .take(cap)
+            .take(if fixed_offset { fixed_count } else { cap })
             .take_while(|draw| {
-                check_alignment(slot, fields.mask, BufferObject::object(buffer), draw.offset)
-                    .is_ok()
+                (fixed_offset
+                    || check_alignment(
+                        slot,
+                        fields.mask,
+                        BufferObject::object(buffer),
+                        draw.offset,
+                    )
+                    .is_ok())
                     && draw.vertex_count != 0
                     && draw.instance_count != 0
                     && (draw.base_instance == 0 || first_instance)
@@ -2689,6 +2705,28 @@ impl RenderCommandEncoder {
             .count();
         if count < MIN_TAIL {
             return Ok(head_done);
+        }
+        if fixed_offset {
+            // SAFETY: the ordinary head established rendering, the pipeline, and the
+            // unchanged buffer binding. These draw arguments were validated above, and the
+            // table and environment guards exclude draws that need per-draw synchronization.
+            let device = &self.core.device;
+            for draw in &tail[..count] {
+                unsafe {
+                    device.cmd_draw(
+                        self.command,
+                        draw.vertex_count,
+                        draw.instance_count,
+                        draw.vertex_start,
+                        draw.base_instance,
+                    );
+                }
+            }
+            if self.facts.levels {
+                self.building()
+                    .count_by(Metric::LevelFieldCommands, count as u64);
+            }
+            return Ok(head_done + count);
         }
 
         let tail_error = |mut stop| {

@@ -299,6 +299,68 @@ fn multi_draw_order_bounds_and_state_match_each_pixel() {
 }
 
 #[test]
+fn fixed_offset_draw_batch_uses_the_ordinary_pipeline() {
+    each_device_with("fixed_offset_multi_draw", options, |name, _, device| {
+        let [constant, _] = pipelines(name, &device);
+        let mut buffers = Buffers::new(&device);
+        let data = buffers.of(
+            &device,
+            &floats(&[-0.75, -0.75, 0.125, 0.25, -0.5, -0.5, 0.25, 0.125]),
+        );
+        let items: [_; 13] = std::array::from_fn(|i| VertexOffsetDraw {
+            vertex_start: (i % 2) as u32,
+            vertex_count: 4 - (i % 2) as u32,
+            instance_count: 1 + (i % 3) as u32,
+            ..quad(if i < 12 { 16 } else { 0 }, 0)
+        });
+        let limit = device.draw_indirect_limit() as usize;
+        let expected_tail = if limit >= 8 {
+            limit.min(items.len() - 2)
+        } else {
+            0
+        };
+        let queue = device.new_command_queue(1).unwrap();
+        let render = |mdi| {
+            let color = target(&device, FORMAT, TextureUsage::RENDER_TARGET);
+            let command = queue.command_buffer().unwrap();
+            let mut encoder = command.render_command_encoder(&pass(&color, None)).unwrap();
+            encoder.set_render_pipeline_state(&constant).unwrap();
+            let consumed = if mdi {
+                let consumed = encoder
+                    .draw_primitives_batch(PRIMITIVE, 0, &data, &items)
+                    .unwrap();
+                assert_eq!(consumed, expected_tail + usize::from(expected_tail > 0));
+                consumed
+            } else {
+                0
+            };
+            direct(&mut encoder, &data, &items[consumed..]);
+            draw(&mut encoder, quad(0, 0));
+            encoder.set_vertex_buffer_offset(16, 0).unwrap();
+            draw(&mut encoder, quad(16, 0));
+            encoder.end_encoding();
+            run(name, &command);
+            read(&color, 4)
+        };
+        let plain = render(false);
+        let before = device.counters().metrics();
+        assert_eq!(
+            render(true),
+            plain,
+            "{name}: pixels and the following ordinary draws"
+        );
+        let after = device.counters().metrics();
+        assert_eq!(
+            after.pipelines_created, before.pipelines_created,
+            "{name}: the cached ordinary pipeline"
+        );
+        assert_eq!(after.multi_draw_calls, before.multi_draw_calls);
+        assert_eq!(after.multi_draw_items, before.multi_draw_items);
+        assert_eq!(after.ring_writes, before.ring_writes);
+    });
+}
+
+#[test]
 fn multi_draw_builds_the_variant_from_warm_render_records() {
     let cache = std::env::temp_dir().join(format!("m2v-rt-multi-draw-{}", std::process::id()));
     std::fs::create_dir(&cache).unwrap();
@@ -322,13 +384,14 @@ fn multi_draw_builds_the_variant_from_warm_render_records() {
                 );
                 assert_eq!(before.render_records_read, 2 * u64::from(mdi));
                 let mut buffers = Buffers::new(&device);
-                let data = buffers.of(&device, &floats(&[-0.75, -0.75, 0.125, 0.25]));
+                let vertices = [-0.75, -0.75, 0.125, 0.25];
+                let data = buffers.of(&device, &floats(&[vertices, vertices].concat()));
                 let color = target(&device, FORMAT, TextureUsage::RENDER_TARGET);
                 let queue = device.new_command_queue(1).unwrap();
                 let command = queue.command_buffer().unwrap();
                 let mut encoder = command.render_command_encoder(&pass(&color, None)).unwrap();
                 encoder.set_render_pipeline_state(&constant).unwrap();
-                let items = vec![quad(0, 1); 2050];
+                let items: Vec<_> = (0..2050).map(|i| quad((i % 2) * 16, 1)).collect();
                 for clip in [DepthClipMode::Clip, DepthClipMode::Clamp] {
                     encoder.set_depth_clip_mode(clip).unwrap();
                     let consumed = if active {
