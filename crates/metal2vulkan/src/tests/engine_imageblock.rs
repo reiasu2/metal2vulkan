@@ -29,32 +29,26 @@
 
 use std::collections::BTreeMap;
 
-use crate::budget::Budget;
-use crate::cache::VariantKey;
 use crate::device::profile::DeviceProfile;
-use crate::device::{Device, DeviceDescription, DevicePolicy};
-use crate::error::{Error, Feature, LowerFamily, Needs, RuntimeInput};
-use crate::library::Library;
+use crate::error::{Cause, Error, Feature, ImageblockCause, Needs};
 use crate::lower::select::LowerInputs;
 use crate::lower::select::Plan;
 use crate::metal::format::storage_image_choice;
 use crate::metal::PixelFormat;
-use crate::pipeline::facts::{Mechanism, RuntimeFact};
+use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::PushLoc;
-use crate::pipeline::lower_inputs::{StorageImageChoice, StorageImageClass};
+use crate::pipeline::lower_inputs::StorageImageClass;
 use crate::pipeline::sym::{
-    PushField, ResourceKind, ResourceSlot, SampledType, SlotClass, SlotRef, SpecKey, Stage,
+    PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
 };
 use crate::pipeline::testing::{
     engine_dir, fixtures_dir, llvm_assemble, typed_module, typed_module_with, AssembleError,
     Scratch,
 };
-use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
-use crate::spirv::testing::threadgroup_profiles;
 use crate::spirv::testing::{committed_profiles, refuses_threadgroup_memory};
-use crate::vk;
+use crate::tests::identity_harness;
 
 fn assemble(path: std::path::PathBuf) -> Option<Vec<u8>> {
     match llvm_assemble(&path) {
@@ -86,10 +80,12 @@ fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan
     }
 }
 
+/// The placeholder slot of an image of texture slot `index`, which `run` places as the plan
+/// reaches the slot.
 fn texture(index: u32) -> ResourceSlot {
     ResourceSlot {
         stage: Stage::Kernel,
-        kind: ResourceKind::Texture,
+        kind: crate::spirv::testing::heap_image(),
         index,
     }
 }
@@ -131,6 +127,8 @@ fn run(
         match (f.field, f.loc) {
             // One region, every buffer bound at its start.
             (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
+            // Filled for the images placed (`identity_harness::bind`).
+            (field, _) if identity_harness::fills(field) => {}
             other => panic!("unexpected push field {other:?}"),
         }
     }
@@ -153,14 +151,18 @@ fn run(
         push,
         spec,
     };
+    // Each texture placed as the plan reaches its slot, its resource ID carrying a four-channel
+    // format's word.
+    let placed = identity_harness::place(plan, images);
+    let res = placed.bind(m, res, |_| identity_harness::word(PixelFormat::RGBA32Float));
     let mut outs = Vec::new();
     for order in [Order::Forward, Order::Reverse] {
         let cfg = Config {
             order,
             ..Config::default()
         };
-        let (o, imgs) = run_with_images(m, &cfg, res.clone(), images.to_vec()).expect("run");
-        outs.push((o.buffers, imgs));
+        let (o, imgs) = run_with_images(m, &cfg, res.clone(), placed.images.clone()).expect("run");
+        outs.push((o.buffers, placed.unplace(imgs)));
     }
     assert_eq!(outs[0], outs[1], "scheduling orders disagree");
     outs.swap_remove(0)
@@ -175,20 +177,20 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn fl(x: f32) -> u32 {
+pub(super) fn fl(x: f32) -> u32 {
     x.to_bits()
 }
 
 /// A texel the kernels never write: every test checks the texels outside a block keep it.
-const POISON: [u32; 4] = [0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004];
+pub(super) const POISON: [u32; 4] = [0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004];
 
-fn poisoned(slot: u32, extent: [u32; 2], layers: u32) -> Image {
+pub(super) fn poisoned(slot: u32, extent: [u32; 2], layers: u32) -> Image {
     let mut img = Image::new(texture(slot), [extent[0], extent[1], 1], layers, 1, 1);
     img.texels.fill(POISON);
     img
 }
 
-fn texel(img: &Image, layer: u32, x: u32, y: u32) -> [u32; 4] {
+pub(super) fn texel(img: &Image, layer: u32, x: u32, y: u32) -> [u32; 4] {
     img.texels[img.index(0, layer, 0, [x, y, 0]).expect("texel")]
 }
 
@@ -427,7 +429,7 @@ fn a_cell_stride_is_rounded_up_to_the_alignment() {
 }
 
 /// The imageblock parameter's own value (its `_imageblock_base` struct) has no lowered form: the
-/// `extractvalue` reading it is refused `Lowering(Access)` there.
+/// `extractvalue` reading it is refused there, naming `ImageblockCause::ParameterValue`.
 #[test]
 fn the_imageblock_parameter_value_is_refused_where_it_is_read() {
     let Some(bc) = assemble_text("value", &parameter_value_kernel()) else {
@@ -437,10 +439,11 @@ fn the_imageblock_parameter_value_is_refused_where_it_is_read() {
         match typed_module(&bc, "odd_stride", &p) {
             Err(Error::Unsupported(u)) => {
                 assert_eq!(
-                    (u.feature, u.needs),
+                    (u.feature, u.needs, u.cause),
                     (
-                        Feature::Lowering(LowerFamily::Access),
-                        Needs::NotImplemented
+                        Feature::Imageblocks,
+                        Needs::NotImplemented,
+                        Some(Cause::Imageblocks(ImageblockCause::ParameterValue))
                     ),
                     "{stem}"
                 );
@@ -454,6 +457,308 @@ fn the_imageblock_parameter_value_is_refused_where_it_is_read() {
             other => panic!("{stem}: {:?}", other.map(|_| ())),
         }
     }
+}
+
+/// The cause an imageblock refusal names, as its `Display` prints it after the feature
+/// (`Imageblocks: <cause>; needs ...`); `None` for any other result, or for an imageblock refusal
+/// that names none.
+fn imageblock_cause(r: &Result<(Plan, TypedModule), Error>) -> Option<String> {
+    let Err(Error::Unsupported(u)) = r else {
+        return None;
+    };
+    if u.feature != Feature::Imageblocks || u.needs != Needs::NotImplemented {
+        return None;
+    }
+    let text = u.to_string();
+    let (_, rest) = text.split_once(": ")?;
+    let (cause, _) = rest.split_once(';')?;
+    Some(cause.to_owned())
+}
+
+/// `odd_stride_kernel(8)` with a second explicit imageblock parameter after its others.
+fn two_imageblocks_kernel() -> String {
+    odd_stride_kernel(8)
+        .replace(
+            "<2 x i16> %lid, <2 x i16> %tg) {",
+            "<2 x i16> %lid, <2 x i16> %tg, %\"struct.metal::_imageblock_base\" %second) {",
+        )
+        .replace("!2 = !{!3, !5, !6, !7}", "!2 = !{!3, !5, !6, !7, !8}")
+        + "!8 = !{i32 4, !\"air.imageblock\", !\"explicit\", !\"air.imageblock_data_size\", i32 8, \
+           !\"air.struct_type_info\", !4, !\"air.arg_type_align_size\", i32 4, \
+           !\"air.arg_type_name\", !\"imageblock<Tagged, layout_explicit>\", !\"air.arg_name\", \
+           !\"second\"}\n"
+}
+
+/// Each imageblock refusal names the structure it met (`ImageblockCause`), on every committed
+/// profile: a kernel's explicit imageblock with a data size of 0 (`DataSize`), beside a second
+/// one (`TwoImageblocks`), and an `air.imageblock_data` whose
+/// index operand is 1 (`DataOperands`); a multisample imageblock's operation,
+/// `air.get_imageblock_samples` (`MultisampleOperation`); and the owned fixture's fragment
+/// imageblocks, an `[[imageblock_data]]` input and output of passes of one and four samples
+/// (`FragmentData`).
+#[test]
+fn each_imageblock_refusal_names_its_cause() {
+    let first_call = "@air.imageblock_data(<2 x i16> %lid, i32 0, i16 0)\n  %x =";
+    let kernels = [
+        ("data-size", odd_stride_kernel(0), "DataSize"),
+        ("two", two_imageblocks_kernel(), "TwoImageblocks"),
+        (
+            "operands",
+            odd_stride_kernel(8).replace(
+                first_call,
+                "@air.imageblock_data(<2 x i16> %lid, i32 1, i16 0)\n  %x =",
+            ),
+            "DataOperands",
+        ),
+        (
+            "samples",
+            odd_stride_kernel(8).replace(
+                "  ret void\n",
+                "  %n = call i32 @air.get_imageblock_samples()\n  store i32 %n, ptr addrspace(1) \
+                 %out, align 4\n  ret void\n",
+            ) + "declare i32 @air.get_imageblock_samples()\n",
+            "MultisampleOperation",
+        ),
+    ];
+    let mut checked = 0;
+    for (name, text, cause) in &kernels {
+        assert_ne!(
+            text,
+            &odd_stride_kernel(8),
+            "{name}: the variant's edit applies"
+        );
+        let Some(bc) = assemble_text(name, text) else {
+            return;
+        };
+        for (stem, p) in committed_profiles().expect("profiles") {
+            let r = typed_module(&bc, "odd_stride", &p);
+            assert_eq!(
+                imageblock_cause(&r).as_deref(),
+                Some(*cause),
+                "{name} on {stem}: {:?}",
+                r.as_ref().map(|_| ())
+            );
+            checked += 1;
+        }
+    }
+    let Some(fragments) = assemble(engine_dir().join("ibs_sample_imageblocks.ll")) else {
+        return;
+    };
+    for entry in ["ibs_write", "ibs_add", "ibs_read", "ibs_write_masked"] {
+        for (stem, p) in committed_profiles().expect("profiles") {
+            let r = typed_module(&fragments, entry, &p);
+            assert_eq!(
+                imageblock_cause(&r).as_deref(),
+                Some("FragmentData"),
+                "{entry} on {stem}: {:?}",
+                r.as_ref().map(|_| ())
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+/// The cause field of a refusal: `None` for any other result.
+fn cause(r: &Result<(Plan, TypedModule), Error>) -> Option<Cause> {
+    match r {
+        Err(Error::Unsupported(u)) => u.cause,
+        _ => None,
+    }
+}
+
+/// `odd_stride_kernel(8)` with `from` replaced by `to`, which must occur in it.
+fn odd_stride_with(from: &str, to: &str) -> String {
+    let text = odd_stride_kernel(8);
+    assert!(text.contains(from), "the edit applies: {from}");
+    text.replace(from, to)
+}
+
+/// The kernel's first cell pointer, which `air.imageblock_data` makes.
+const FIRST_CELL: &str =
+    "  %cell = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %lid, i32 0, i16 0)\n";
+
+/// Each committed profile refuses `text`'s `odd_stride` naming `want` in its cause field.
+fn refused_with_cause(name: &str, text: &str, want: ImageblockCause) {
+    let Some(bc) = assemble_text(name, text) else {
+        return;
+    };
+    let mut checked = 0;
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let r = typed_module(&bc, "odd_stride", &p);
+        assert_eq!(
+            cause(&r),
+            Some(Cause::Imageblocks(want)),
+            "{name} on {stem}: {:?}",
+            r.as_ref().map(|_| ())
+        );
+        checked += 1;
+    }
+    assert!(checked > 0);
+}
+
+/// A kernel's explicit imageblock whose alignment is not a power of two has no cell layout:
+/// `ImageblockCause::Layout`.
+#[test]
+fn an_imageblock_of_no_cell_layout_is_refused_naming_its_layout() {
+    let text = odd_stride_with(
+        "!\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"imageblock<Tagged",
+        "!\"air.arg_type_align_size\", i32 3, !\"air.arg_type_name\", !\"imageblock<Tagged",
+    );
+    refused_with_cause("layout", &text, ImageblockCause::Layout);
+}
+
+/// Every read of the imageblock parameter's value that the memory planner meets names
+/// `ImageblockCause::ParameterValue`, by the root the pointer or the stored aggregate reaches (the
+/// parameter whose ABI role is the imageblock): a pointer extracted from it, through a `freeze`,
+/// or turned into an integer, and the struct stored to device memory, through the thread's
+/// memory, or with its pointer replaced by `insertvalue`.
+#[test]
+fn every_read_of_the_imageblock_parameter_s_value_names_it() {
+    let s = "%\"struct.metal::_imageblock_base\"";
+    let shapes = [
+        ("extract", parameter_value_kernel()),
+        (
+            "freeze",
+            odd_stride_with(
+                FIRST_CELL,
+                &format!("  %fb = freeze {s} %block\n  %cell = extractvalue {s} %fb, 0\n"),
+            ),
+        ),
+        (
+            "ptrtoint",
+            odd_stride_with(
+                FIRST_CELL,
+                &format!(
+                    "{FIRST_CELL}  %bp = extractvalue {s} %block, 0\n  %bi = ptrtoint ptr \
+                     addrspace(4) %bp to i64\n  store i64 %bi, ptr addrspace(1) %out, align 8\n"
+                ),
+            ),
+        ),
+        (
+            "store",
+            odd_stride_with(
+                FIRST_CELL,
+                &format!("{FIRST_CELL}  store {s} %block, ptr addrspace(1) %out, align 8\n"),
+            ),
+        ),
+        (
+            "alloca",
+            odd_stride_with(
+                FIRST_CELL,
+                &format!(
+                    "  %a = alloca {s}, align 8\n  store {s} %block, ptr %a, align 8\n  %cell = \
+                     load ptr addrspace(4), ptr %a, align 8\n"
+                ),
+            ),
+        ),
+        (
+            "insertvalue",
+            odd_stride_with(
+                FIRST_CELL,
+                &format!(
+                    "{FIRST_CELL}  %s2 = insertvalue {s} %block, ptr addrspace(4) %cell, 0\n  \
+                     store {s} %s2, ptr addrspace(1) %out, align 8\n"
+                ),
+            ),
+        ),
+    ];
+    for (name, text) in &shapes {
+        refused_with_cause(name, text, ImageblockCause::ParameterValue);
+    }
+}
+
+/// An imageblock-space pointer that `air.imageblock_data` does not make, in a kernel, has no
+/// cell: `ImageblockCause::CellPointer`.
+#[test]
+fn a_cell_pointer_not_made_by_imageblock_data_is_refused_naming_it() {
+    let text = odd_stride_with(
+        FIRST_CELL,
+        &format!(
+            "{FIRST_CELL}  %bad = inttoptr i64 64 to ptr addrspace(4)\n  store i32 7, ptr addrspace(4) %bad, align 4\n"
+        ),
+    );
+    refused_with_cause("cell", &text, ImageblockCause::CellPointer);
+}
+
+/// The front end refuses four undecoded imageblock operations by feature, the multisample ones
+/// (`air::intrinsics::UNDECODED_FEATURES`), and the translator names each
+/// `ImageblockCause::MultisampleOperation`. Any other undecoded name is an unknown intrinsic,
+/// a refusal of its own that names no imageblock cause.
+#[test]
+fn the_front_end_s_imageblock_refusals_are_the_multisample_operations() {
+    use crate::air::error::Feature as Air;
+    let names: Vec<&str> = (crate::air::intrinsics::UNDECODED_FEATURES.iter())
+        .filter(|(_, feature)| *feature == Air::Imageblocks)
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "air.get_imageblock_samples",
+            "air.get_imageblock_num_colors",
+            "air.get_color_coverage_mask",
+            "air.store.implicit_imageblock.mask.",
+        ]
+    );
+    let read = |name: &str| {
+        (
+            format!(
+                "  %n = call i32 @{name}()\n  store i32 %n, ptr addrspace(1) %out, align 4\n  ret void\n"
+            ),
+            format!("declare i32 @{name}()\n"),
+        )
+    };
+    let calls = [
+        read("air.get_imageblock_samples"),
+        read("air.get_imageblock_num_colors"),
+        read("air.get_color_coverage_mask"),
+        (
+            "  call void @air.store.implicit_imageblock.mask.i32(i32 0, i32 1)\n  ret void\n"
+                .to_owned(),
+            "declare void @air.store.implicit_imageblock.mask.i32(i32, i32)\n".to_owned(),
+        ),
+    ];
+    let mut checked = 0;
+    for (i, (call, declaration)) in calls.iter().enumerate() {
+        let text = odd_stride_with("  ret void\n", call) + declaration;
+        let Some(bc) = assemble_text(&format!("multisample-{i}"), &text) else {
+            return;
+        };
+        for (stem, p) in committed_profiles().expect("profiles") {
+            let r = typed_module(&bc, "odd_stride", &p);
+            let Err(Error::Unsupported(u)) = &r else {
+                panic!("{i} on {stem}: {:?}", r.as_ref().map(|_| ()));
+            };
+            assert_eq!(
+                (&u.feature, u.cause),
+                (
+                    &Feature::Imageblocks,
+                    Some(Cause::Imageblocks(ImageblockCause::MultisampleOperation))
+                ),
+                "{i} on {stem}: {u}"
+            );
+            checked += 1;
+        }
+    }
+    let (call, declaration) = read("air.get_imageblock_coverage");
+    let text = odd_stride_with("  ret void\n", &call) + &declaration;
+    let Some(bc) = assemble_text("multisample-unknown", &text) else {
+        return;
+    };
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let r = typed_module(&bc, "odd_stride", &p);
+        let Err(Error::Unsupported(u)) = &r else {
+            panic!("unknown on {stem}: {:?}", r.as_ref().map(|_| ()));
+        };
+        assert_eq!(
+            (&u.feature, u.cause),
+            (&Feature::UnknownIntrinsic, None),
+            "unknown on {stem}: {u}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0);
 }
 
 /// `kernel_imageblock_scaled_tile`: a 16x16 tile staged by 8x8 threads, copied whole (the
@@ -545,28 +850,6 @@ fn array_slices_land_at_their_layer() {
     }
 }
 
-/// The storage-format inputs of an entry's texture slots.
-fn formats(slots: &[(u32, vk::Format)]) -> LowerInputs {
-    let mut inputs = LowerInputs::new();
-    for &(index, f) in slots {
-        inputs.storage_images.insert(
-            SlotRef {
-                stage: Stage::Kernel,
-                class: SlotClass::Texture,
-                index,
-            },
-            StorageImageChoice::new(f, StorageImageClass::Identity),
-        );
-    }
-    inputs
-}
-
-/// Whether `r` is the refusal of an integer slice whose class nothing names.
-fn unnamed_class(r: &Result<(Plan, TypedModule), Error>) -> bool {
-    matches!(r, Err(Error::Unsupported(u))
-        if u.feature == Feature::Imageblocks && u.needs == Needs::NotImplemented)
-}
-
 /// The storage-image choices the binder makes for an entry's bound pixel formats on `p`.
 fn choices(p: &DeviceProfile, slots: &[(u32, PixelFormat)]) -> Option<LowerInputs> {
     let mut inputs = LowerInputs::new();
@@ -585,117 +868,11 @@ fn kernel_texture(index: u32) -> SlotRef {
     }
 }
 
-/// An integer slice names no signedness (neither its symbol nor the texture argument's ABI metadata
-/// carries one): the class is the numeric type of the format bound at the slot, the slot's
-/// storage-format input on every profile (`kernel_imageblock_runtime_slice_region` too). Where the
-/// profile writes storage images without a format the binder's choice declares none but keeps the
-/// type; a choice that keeps none names no class and is refused. With a signed format, the `short4`
-/// plane is written sign-extended; the block sizes are the runtime operands, and both blocks start
-/// at the imageblock's origin although the pointer names cell (2, 1). The one-lane `float` plane is
-/// its value and three zeros, as Metal writes it.
-#[test]
-fn an_integer_slice_takes_its_class_from_the_format() {
-    let (Some(bc), Some(authored)) = (owned(), authored("kernel_imageblock_runtime_slice_region"))
-    else {
-        return;
-    };
-    let entry = "imageblock_runtime_region";
-    let mut ran_formatless = 0;
-    let mut ran_keyed = 0;
-    for (stem, p) in threadgroup_profiles().expect("profiles") {
-        for (bc, entry) in [
-            (&bc, entry),
-            (&authored, "kernel_imageblock_runtime_slice_region"),
-        ] {
-            let r = typed_module(bc, entry, &p);
-            assert!(
-                matches!(r, Err(Error::NeedsInput(_))),
-                "{stem} {entry}: {:?}",
-                r.map(|_| ())
-            );
-        }
-        let formatless = formats(&[(0, vk::Format::UNDEFINED), (1, vk::Format::UNDEFINED)]);
-        let r = typed_module_with(&bc, entry, &p, &formatless);
-        assert!(unnamed_class(&r), "{stem}: {:?}", r.map(|_| ()));
-        let Some(inputs) = choices(
-            &p,
-            &[(0, PixelFormat::RGBA16Sint), (1, PixelFormat::R32Float)],
-        ) else {
-            // A format this profile cannot store.
-            continue;
-        };
-        let undeclared =
-            inputs.storage_images[&kernel_texture(0)].vk_format == vk::Format::UNDEFINED;
-        let (plan, m) = match typed_module_with(&bc, entry, &p, &inputs) {
-            Ok(x) => x,
-            // A format this profile cannot declare.
-            Err(Error::Unsupported(_)) if !undeclared => continue,
-            Err(e) => panic!("{stem}: {e}"),
-        };
-        assert!(
-            plan.facts
-                .contains(&RuntimeFact::StorageTextureNumericType {
-                    slot: kernel_texture(0)
-                }),
-            "{stem}"
-        );
-        let (w, h) = (6u32, 4u32);
-        let d = Dispatch {
-            local: [w, h],
-            block: [w, h],
-            buffers: &[],
-            threadgroup: &[],
-        };
-        let imgs = [poisoned(0, [8, 8], 1), poisoned(1, [8, 8], 1)];
-        let (_, imgs) = run(&plan, &m, &d, &imgs);
-        for y in 0..8u32 {
-            for x in 0..8u32 {
-                let code = if x < w / 2 && y < h / 2 {
-                    let (cx, cy) = (x as i32, y as i32);
-                    [3 * cx - 7, -cy, cx + 10 * cy, -300].map(|v| v as u32)
-                } else {
-                    POISON
-                };
-                assert_eq!(texel(&imgs[0], 0, x, y), code, "{stem} code ({x}, {y})");
-                let weight = texel(&imgs[1], 0, x, y);
-                if (1..w).contains(&x) && y < h - 1 {
-                    let (cx, cy) = ((x - 1) as f32, y as f32);
-                    assert_eq!(
-                        weight,
-                        [fl(cx + 0.25 * cy), 0, 0, 0],
-                        "{stem} weight ({x}, {y})"
-                    );
-                } else {
-                    assert_eq!(weight, POISON, "{stem} weight ({x}, {y})");
-                }
-            }
-        }
-        if undeclared {
-            ran_formatless += 1;
-        } else {
-            ran_keyed += 1;
-        }
-    }
-    assert!(
-        ran_formatless > 0 && ran_keyed > 0,
-        "formatless {ran_formatless}, keyed {ran_keyed}"
-    );
-}
-
-fn device(stem: &str) -> Device {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).expect("device")
-}
-
 /// A kernel whose 4x4 threads each store their cell `(x, y, 7, 9)`, then, after the imageblock
 /// barrier and `between`, under the guard `guard` (which defines `%g`), write the whole imageblock
 /// to texture 0 at their threadgroup's position times 4: the shape `texture::cooperative` shares
 /// out when the guard selects local id 0 right after the barrier.
-fn shared_slice_kernel(between: &str, guard: &str) -> String {
+pub(super) fn shared_slice_kernel(between: &str, guard: &str) -> String {
     format!(
         r#"%"struct.metal::_imageblock_base" = type {{ ptr addrspace(4) }}
 
@@ -741,7 +918,7 @@ declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1
 }
 
 /// The guard `(lid.x | lid.y) == 0`, which holds at local id 0 alone.
-const ORIGIN_GUARD: &str = "  %o = or i16 %x, %y\n  %g = icmp eq i16 %o, 0\n";
+pub(super) const ORIGIN_GUARD: &str = "  %o = or i16 %x, %y\n  %g = icmp eq i16 %o, 0\n";
 
 /// Run `shared_slice` (one threadgroup of 4x4 threads, a 4x4 imageblock) on every profile that
 /// compiles it without inputs: whether its slice is shared (`TexturePlan::cooperative`), and the
@@ -968,47 +1145,4 @@ fn a_cell_holds_the_widest_access_through_its_pointer() {
         }
     }
     assert!(ran > 0);
-}
-
-/// On a profile that writes storage images without a format, an integer slice's slot is keyed
-/// although the formatless declaration would serve its format: the function asks for the slot's
-/// format (`NeedsInput(StorageTextureFormat)`), and compiled under a signed format's choice it
-/// depends on the numeric type the choice keeps (`StorageTextureNumericType`), `Sint`.
-#[test]
-fn a_formatless_profile_keys_an_integer_slice_type() {
-    let Some(bc) = owned() else { return };
-    let dev = device("moltenvk-m3");
-    let images = &dev.profile().fields().images;
-    assert!(images.storage_read_without_format && images.storage_write_without_format);
-    let budget = Budget::standard();
-    let lib = Library::from_air(&bc).expect("library");
-    let f = FunctionDescriptor::new(lib.function("imageblock_runtime_region").expect("function"));
-    match dev.compile_function(&f, &LowerInputs::new(), &budget) {
-        Err(Error::NeedsInput(RuntimeInput::StorageTextureFormat { slot })) => {
-            assert_eq!(slot, kernel_texture(0));
-        }
-        other => panic!("{:?}", other.map(|_| ())),
-    }
-    let mut key = VariantKey::new();
-    let choice = storage_image_choice(PixelFormat::RGBA16Sint, dev.profile()).expect("choice");
-    assert_eq!(choice.vk_format, vk::Format::UNDEFINED);
-    key.storage_images.insert(kernel_texture(0), choice);
-    let compiled = dev
-        .compile_function(&f, &key.lowering_inputs(Stage::Kernel), &budget)
-        .expect("compiles under the choice");
-    let pipe = dev
-        .compile_compute_pipeline(
-            &ComputePipelineDescriptor::new(StageSource::Compiled(compiled)),
-            &budget,
-        )
-        .expect("pipeline");
-    assert!(pipe.dependencies.iter().any(|d| d.fact
-        == RuntimeFact::StorageTextureNumericType {
-            slot: kernel_texture(0)
-        }
-        && d.mechanism == Mechanism::Variant));
-    assert_eq!(
-        key.storage_images[&kernel_texture(0)].numeric,
-        Some(SampledType::Sint)
-    );
 }

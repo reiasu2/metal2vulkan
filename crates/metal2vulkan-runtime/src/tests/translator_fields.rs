@@ -28,9 +28,6 @@ enum Verdict {
 
 use Verdict::{Applied, Fact, Refused};
 
-/// The draw's set-0 bindings, which `draws` refuses (`of_the_device`).
-const SET_0: &str = "a set-0 binding, which draws() refuses";
-
 const GRAPHICS_STATE: &[(&str, Verdict)] = &[
     (
         "topology",
@@ -47,7 +44,6 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
     ("alpha_to_one", Applied),
     ("rasterizer_discard", Applied),
     ("dynamic_states", Applied),
-    ("input_attachments", Refused(SET_0)),
     (
         "max_vertex_amplification_count",
         Refused("refuse() refuses the descriptor's count other than 1"),
@@ -85,6 +81,13 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
     (
         "fragment_writes_memory",
         Fact("the runtime stands for no depth or stencil test by a state every fragment passes"),
+    ),
+    (
+        "interpolates_at_sample",
+        Refused(
+            "pipeline() refuses a draw of it in a pass of custom sample positions \
+             (VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524)",
+        ),
     ),
     (
         "color_outputs",
@@ -130,22 +133,10 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
     ("precision_notes", Applied),
     ("strategies", Fact("a census of the lowering, for coverage")),
     (
-        "constant_blob",
-        Fact("under the identity domains the module holds its constant data"),
-    ),
-    (
         "rounded_colors",
         Fact("what the rounding costs, which the module pays"),
     ),
-    (
-        "specialized_notes",
-        Fact("the runtime announces every note of precision_notes, these among them"),
-    ),
     ("own_pixel_textures", Applied),
-    (
-        "level_reads",
-        Fact("the runtime takes a read of a texture as one of its whole bound view"),
-    ),
     (
         "private_bytes",
         Fact("the bytes FunctionStorageAssumed's announcement may name"),

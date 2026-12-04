@@ -1,11 +1,10 @@
 //! Framebuffer fetch: what orders it, and the writes no form computes over the texel it reads.
 //!
 //! **Where.** Metal orders a fetch after every earlier fragment of the pixel, across draws. A color
-//! input reads the attachment's input attachment (`color`), which Vulkan orders so only under
-//! rasterization-order color attachment access, which no form here takes: the read is ordered
-//! between draws alone, by the consumer's barrier of the subpass's dependency on itself, and notes
-//! `PrecisionNote::UnorderedFetchWithinDraw`; under the identity domains it reads the attachment's
-//! pushed texture at the invocation's pixel instead (`PushField::FetchedColor`, [`pixel`]). The
+//! input reads the attachment's pushed texture at the invocation's pixel (`color`,
+//! `PushField::FetchedColor`, [`pixel`]), which nothing orders against the overlapping fragments
+//! of one draw: the read is ordered between draws alone, by the consumer's barrier of the subpass's
+//! dependency on itself, and notes `PrecisionNote::UnorderedFetchWithinDraw`. The
 //! pixel interlock orders no fetch: it serves raster order groups on memory the function itself
 //! reads and writes (`fragment::rog`).
 //!
@@ -43,7 +42,7 @@ use crate::metal::format::ExtendedRange;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{ConvOp, ImageOperands, MemAccess, Type as SType};
+use crate::spirv::ir::{Constant, ConvOp, MemAccess, Type as SType};
 
 /// Whether Metal's tile memory holds an attachment of `form` as `half` through a render pass and
 /// rounds it to the codes only at the store, where the attachment holds the codes: Apple's
@@ -90,22 +89,6 @@ pub(super) fn plan_sample(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The image operands of a fetched color's read or write in a multisampled image (an input
-/// attachment, or a pushed texture's fetch): the invocation's `SampleId` for a per-sample
-/// function (`FragmentPlan::fetch_sample`), none for one sample.
-pub(super) fn operands(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-) -> BResult<ImageOperands> {
-    let Some(sample) = sample(cx, fb)? else {
-        return Ok(ImageOperands::default());
-    };
-    Ok(ImageOperands {
-        sample: Some(sample),
-        ..ImageOperands::default()
-    })
-}
-
 /// The invocation's `SampleId`, loaded, for a per-sample function; `None` for one sample.
 pub(super) fn sample(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<Option<SValue>> {
     let Some(object) = cx.plan.families.fragment.fetch_sample else {
@@ -117,8 +100,13 @@ pub(super) fn sample(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResu
 }
 
 /// The invocation's pixel, a `uvec2` from the integer part of `FragCoord.xy` (the pixel's
-/// center, single-sampled): the texel a fetch of the attachment's pushed texture reads.
-pub(super) fn pixel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+/// center, single-sampled): the texel a fetch of the attachment's pushed texture reads; where
+/// `layered`, a `uvec3` of it and layer 0, the texel of an arrayed element.
+pub(super) fn pixel(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    layered: bool,
+) -> BResult<SValue> {
     let Some(coord) = cx.plan.families.fragment.fetch_coord else {
         return Err(cx.fail("a pushed fetch without its FragCoord"));
     };
@@ -129,10 +117,16 @@ pub(super) fn pixel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResul
         width: 32,
         signed: false,
     })?;
-    let uvec2 = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
     let fx = fb.composite_extract(frag, &[0])?;
     let fy = fb.composite_extract(frag, &[1])?;
     let x = fb.convert(ConvOp::ConvertFToU, fx, u32_)?;
     let y = fb.convert(ConvOp::ConvertFToU, fy, u32_)?;
-    fb.composite_construct(uvec2, &[x, y])
+    if !layered {
+        let uvec2 = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
+        return fb.composite_construct(uvec2, &[x, y]);
+    }
+    let uvec3 = fb.module().ty(SType::Vector { elem: u32_, len: 3 })?;
+    let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
+    let zero = fb.module().const_value(zero)?;
+    fb.composite_construct(uvec3, &[x, y, zero])
 }

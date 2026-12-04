@@ -9,7 +9,8 @@
 //! writes, opaque bytes: a device or driver version whose header differs in any byte, its
 //! `pipelineCacheUUID` included, has a blob of its own. A directory keeps at most
 //! [`BLOBS_KEPT`] blobs: a device's seed removes the oldest past that, by last write, its own
-//! counted among the kept. The reaper
+//! counted among the kept, and a blob's temporary file a write cut short left once it is older
+//! than [`STALE_TEMP`]. The reaper
 //! makes an empty cache first when it starts, which a creation that comes before it waits for
 //! (microseconds); then it reads the blob, makes a cache from it and makes that the cache
 //! creations take. So no creation waits for the blob's read or parse. What creations compiled in
@@ -20,11 +21,17 @@
 //!
 //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
 //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
-//! creation: at most once a quiet period, and only where the size the driver gives grew by more
-//! than an eighth since the last write, so a run that makes nothing new writes nothing and a
-//! device's writes over its life come to a few times the blob's size. The device's drop writes it
-//! once more where the size changed at all. A crash between writes loses only the pipelines made
-//! since the last. No guest call waits for a write.
+//! creation: at most once a quiet period, and only where the size the driver gives at least
+//! doubled since the last write, so a run that makes nothing new writes nothing. The reaper's end,
+//! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
+//! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
+//! still runs, it waits for it until the quiesce's deadline, past which it is skipped and counted
+//! (`Metrics::pipeline_cache_writes_skipped`). The device's drop writes it where it changed since.
+//! So the data of a device's writes over its life comes to at most three times the data it
+//! leaves, where the cache stays within its bound: the looks' to at most twice the last one's,
+//! and the last write's to what it leaves. A crash between writes loses the pipelines made since
+//! the last, at most those made since the cache's size last doubled. No guest call waits for a
+//! write.
 //!
 //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
 //! before it takes a cache until it ends, and the reaper's look holds it exclusive around its
@@ -41,7 +48,9 @@
 //! holds it (counted in `Metrics::pipeline_caches_replaced`); the next write replaces the blob with
 //! the fresh cache's data, so the blob holds at most the bound too, with no second file. A write
 //! of data past the bound, the teardown's of a cache that grew past it after the last look, is
-//! skipped (`Metrics::pipeline_cache_writes_skipped`). [`Gauges::pipeline_cache_bytes`] is the
+//! skipped (`Metrics::pipeline_cache_writes_skipped`), and its size kept as the last written, so
+//! the drop after the reaper's last write skipped neither reads the same data again nor counts
+//! another skip. [`Gauges::pipeline_cache_bytes`] is the
 //! cache's size at the reaper's last look. Without a directory the cache is the same, and nothing is on disk.
 //!
 //! **The lowerings.** The store keeps one file per lowered function (a kernel, or a render
@@ -50,7 +59,8 @@
 //! function's AIR, entry, constants and linked functions, its lowering inputs, the device
 //! profile's fingerprint and the translator's semantics version. The bytes are the translator's
 //! self-checking encoding (`CompiledFunction::to_bytes`), and bytes that do not decode for the key
-//! are a miss. A partial-threadgroups variant the translator refused is kept too, as a marker, and
+//! are a miss. A partial-threadgroups variant the translator refused is kept too, as a marker of
+//! why (the vote word, the structure the refusal names, or another refusal), and
 //! so is the translator's answer that a kernel observes its threadgroup partition, under its
 //! variant's key, until that variant's lowering replaces it.
 //!
@@ -128,6 +138,7 @@ use crate::pipeline::VariantRefusal;
 use crate::times::host_time;
 use ash::vk;
 use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+use metal2vulkan::error::PartialThreadgroupsCause;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -137,7 +148,7 @@ use std::sync::{
     Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     TryLockError,
 };
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The cap of the lowerings in a cache directory where the consumer names none: half of it, what
 /// the store is sure to keep, is about seven times the 9.16 MB a long recorded session's 282
@@ -151,6 +162,16 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 128 << 20;
 /// How long pipeline creation stays quiet, no creation running and none ending, before the
 /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
 const QUIET_NANOS: u64 = 20_000_000;
+/// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+/// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+/// write's file lives only for that write. A younger one, of a write another process may still
+/// rename, stays; where the prune removes one a write still holds, that write fails, a miss.
+const STALE_TEMP: Duration = Duration::from_secs(60);
+
+/// How often the reaper's last write of the blob ([`Caches::last_write`]) tries again for
+/// [`Caches::creations`] while a creation holds it.
+const LAST_WRITE_STEP: Duration = Duration::from_millis(10);
+
 /// The first bytes of a blob, before its data's length and checksum.
 const MAGIC: &[u8; 8] = b"m2vblob1";
 /// The start of a device's blob's name, under the cache directory.
@@ -162,20 +183,42 @@ pub(crate) const BLOBS_KEPT: usize = 4;
 /// waits, so the heaviest kernels, the costliest to lower again, are kept too.
 pub(crate) const PENDING_BYTES: u64 = 8 << 20;
 /// What a translation file holds where the translator refused the lowering, but for the vote word
-/// ([`REFUSED_VOTE`]): bytes no lowering encodes to, and that a file cut short is not.
+/// ([`REFUSED_VOTE`]) or a structure of the kernel's ([`REFUSALS`]): bytes no lowering encodes
+/// to, and that a file cut short is not.
 const REFUSED: &[u8] = b"m2v-refused";
+/// Each refusal of a partial-threadgroups variant the cache directory keeps
+/// ([`VariantRefusal`]), with the marker its translation file holds: the vote word's
+/// ([`REFUSED_VOTE`]), one for each structure of the kernel's the translator names, and any
+/// other refusal's ([`REFUSED`]). The markers are bytes no lowering encodes to, no two alike nor
+/// [`OBSERVES`], and none a file cut short.
+pub(crate) const REFUSALS: [(VariantRefusal, &[u8]); 5] = [
+    (VariantRefusal::VoteWord, REFUSED_VOTE),
+    (
+        VariantRefusal::Structure(PartialThreadgroupsCause::ComputeDerivatives),
+        b"m2v-refused-derivatives",
+    ),
+    (
+        VariantRefusal::Structure(PartialThreadgroupsCause::OtherForm),
+        b"m2v-refused-form",
+    ),
+    (
+        VariantRefusal::Structure(PartialThreadgroupsCause::TileFunction),
+        b"m2v-refused-tile",
+    ),
+    (VariantRefusal::Translator, REFUSED),
+];
 /// What a partial-threadgroups variant's translation file holds where the translator refused it
 /// for its predicated walk's vote word ([`VariantRefusal::VoteWord`]): bytes no lowering encodes
 /// to, nor [`REFUSED`] or [`OBSERVES`], and that a file cut short is not.
 pub(crate) const REFUSED_VOTE: &[u8] = b"m2v-refused-vote";
 /// What a partial-threadgroups variant's translation file holds where the translator answered
 /// that the kernel observes its threadgroup partition, until the variant is lowered over it:
-/// bytes no lowering encodes to, nor [`REFUSED`] or [`REFUSED_VOTE`], and that a file cut short is
+/// bytes no lowering encodes to, nor another marker, and that a file cut short is
 /// not. The file is named by the variant's `FunctionCompileKey`, which covers everything that changes the answer:
 /// the kernel's AIR, entry, constants and linked functions, its lowering inputs, the device
 /// profile's fingerprint and the translator's semantics version, which a change to the answer
 /// bumps. It is 12 bytes, written and counted as a lowering is, within the store's cap.
-const OBSERVES: &[u8] = b"m2v-observes";
+pub(crate) const OBSERVES: &[u8] = b"m2v-observes";
 /// The translations' directory, under a generation.
 const TRANSLATIONS: &str = "translations";
 /// The render contents' records' directory, under a generation.
@@ -261,6 +304,9 @@ pub(crate) struct Store {
     /// The times the store read the state file outside its lock.
     #[cfg(test)]
     pub(crate) state_reads: AtomicUsize,
+    /// The times a lookup opened, or tried to open, a file under a generation.
+    #[cfg(test)]
+    pub(crate) file_opens: AtomicUsize,
 }
 
 impl Store {
@@ -301,6 +347,8 @@ impl Store {
             listings: AtomicUsize::new(0),
             #[cfg(test)]
             state_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            file_opens: AtomicUsize::new(0),
         });
         store.meet();
         if let Some(state) = store.current() {
@@ -366,15 +414,33 @@ impl Store {
         file: &str,
         decode: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<T> {
-        self.lookup(file, None, decode, true)
+        self.lookup(file, |_| true, decode, true)
     }
 
     /// Whether the directory holds `bytes` as `file`, reading it only where its length is
     /// theirs; a file that differs stays.
     pub(crate) fn holds(self: &Arc<Self>, file: &str, bytes: &[u8]) -> bool {
-        let len = Some(bytes.len() as u64);
-        self.lookup(file, len, |held| (held == bytes).then_some(()), false)
-            .is_some()
+        self.holds_one(file, &[((), bytes)]).is_some()
+    }
+
+    /// Which of `markers` the directory holds as `file`, by the tag beside it: one lookup of the
+    /// file, read only where its length is a marker's; a file that differs stays.
+    pub(crate) fn holds_one<T: Copy>(
+        self: &Arc<Self>,
+        file: &str,
+        markers: &[(T, &[u8])],
+    ) -> Option<T> {
+        let fits = |held: u64| {
+            markers
+                .iter()
+                .any(|&(_, marker)| marker.len() as u64 == held)
+        };
+        let find = |held: &[u8]| {
+            (markers.iter())
+                .find(|&&(_, marker)| marker == held)
+                .map(|&(tag, _)| tag)
+        };
+        self.lookup(file, fits, find, false)
     }
 
     /// Keeps `bytes` as `file` in young. False where they were not written: more than half the
@@ -435,7 +501,7 @@ impl Store {
     fn lookup<T>(
         self: &Arc<Self>,
         file: &str,
-        len: Option<u64>,
+        fits: impl Fn(u64) -> bool,
         decode: impl FnOnce(&[u8]) -> Option<T>,
         torn: bool,
     ) -> Option<T> {
@@ -443,7 +509,9 @@ impl Store {
         let mut decode = Some(decode);
         for (number, old) in [(young, false), (young.saturating_sub(1), true)] {
             let path = self.generation(number).join(file);
-            let bytes = match read_whole(&path, len) {
+            #[cfg(test)]
+            self.file_opens.fetch_add(1, Relaxed);
+            let bytes = match read_fitting(&path, &fits) {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Ok(Some(bytes)) => bytes,
                 Ok(None) | Err(_) => return None,
@@ -750,9 +818,15 @@ fn write_at(file: &File, buf: &[u8], at: u64) -> io::Result<()> {
 /// The bytes of the file at `path`, where they are `len` long (any length with none); `None`
 /// where they are not.
 pub(crate) fn read_whole(path: &Path, len: Option<u64>) -> io::Result<Option<Vec<u8>>> {
+    read_fitting(path, |held| len.is_none_or(|len| len == held))
+}
+
+/// The bytes of the file at `path` where `fits` takes its length; `None` where it does not, the
+/// file unread.
+fn read_fitting(path: &Path, fits: impl Fn(u64) -> bool) -> io::Result<Option<Vec<u8>>> {
     let mut opened = File::open(path)?;
     let held = opened.metadata()?.len();
-    if len.is_some_and(|len| len != held) {
+    if !fits(held) {
         return Ok(None);
     }
     let mut bytes = vec![0; usize::try_from(held).map_err(|_| ErrorKind::OutOfMemory)?];
@@ -784,23 +858,45 @@ pub(crate) fn blob_name(header: &[u8; 32]) -> String {
 }
 
 /// Removes the blobs in `dir` past the [`BLOBS_KEPT`] most recently written, the blob named `own`
-/// counted among the kept
-/// whether or not it is there yet. A temporary file, and anything not named as a blob, stays.
+/// counted among the kept whether or not it is there yet, and each blob's temporary file
+/// ([`write_whole`]) older than [`STALE_TEMP`], which a write cut short before its rename left. A
+/// younger temporary file, and anything not named as a blob or its temporary file, stays.
 pub(crate) fn prune_blobs(dir: &Path, own: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut others: Vec<(SystemTime, PathBuf)> = (entries.flatten())
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            let digits = name.strip_prefix(BLOB)?.strip_prefix('-')?;
-            let blob = digits.len() == 64 && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
-            (blob && name != own).then_some(())?;
-            let time = entry.metadata().and_then(|meta| meta.modified()).ok()?;
-            Some((time, entry.path()))
-        })
-        .collect();
+    let now = SystemTime::now();
+    let mut others: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name
+            .strip_prefix(BLOB)
+            .and_then(|rest| rest.strip_prefix('-'))
+        else {
+            continue;
+        };
+        let (digits, temp) = match rest.split_once('.') {
+            Some((digits, temp)) => (digits, Some(temp)),
+            None => (rest, None),
+        };
+        let blob = digits.len() == 64 && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let Some(time) = (entry.metadata().and_then(|meta| meta.modified()).ok()).filter(|_| blob)
+        else {
+            continue;
+        };
+        match temp {
+            Some(temp) if temp.ends_with(".tmp") => {
+                if now.duration_since(time).is_ok_and(|age| age > STALE_TEMP) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+            None if name != own => others.push((time, entry.path())),
+            _ => {}
+        }
+    }
     others.sort_unstable_by_key(|(time, _)| std::cmp::Reverse(*time));
     for (_, path) in others.into_iter().skip(BLOBS_KEPT - 1) {
         let _ = fs::remove_file(path);
@@ -1060,8 +1156,8 @@ struct Pipelines {
     current: Option<Arc<PipelineCache>>,
     /// The caches a fresh one or the blob's replaced, each destroyed once no creation holds it.
     retired: Vec<Arc<PipelineCache>>,
-    /// The size of the current cache's data when the blob was last written from it, or when it
-    /// was made: what the next write must grow past.
+    /// The size of the current cache's data when the blob was last written from it, or its write
+    /// skipped past the bound, or when it was made: what the next write must grow past.
     written: u64,
 }
 
@@ -1102,11 +1198,13 @@ fn keep(core: &Core, file: String, bytes: Vec<u8>) {
 /// Hands the translator's refusal of the lowering of key digest `key`, and `why`, to the reaper,
 /// as [`keep_translation`] does a lowering.
 pub(crate) fn keep_refusal(core: &Core, key: &[u8], why: VariantRefusal) {
-    let marker = match why {
-        VariantRefusal::VoteWord => REFUSED_VOTE,
-        VariantRefusal::Translator => REFUSED,
-    };
-    keep_translation(core, key, marker.to_vec());
+    keep_translation(core, key, refusal_marker(why).to_vec());
+}
+
+/// The marker [`REFUSALS`] keeps for `why`; [`REFUSED`] for a structure it holds none of.
+pub(crate) fn refusal_marker(why: VariantRefusal) -> &'static [u8] {
+    let kept = REFUSALS.iter().find(|&&(refusal, _)| refusal == why);
+    kept.map_or(REFUSED, |&(_, marker)| marker)
 }
 
 /// Hands the translator's answer that a kernel observes its threadgroup partition to the reaper,
@@ -1156,7 +1254,10 @@ impl Pending {
 }
 
 /// A creation through the device's `VkPipelineCache`, from [`creation`] until it is dropped,
-/// holding [`Caches::creations`] shared: let go last, after the cache.
+/// holding [`Caches::creations`] shared: let go last, after the cache. It borrows the core and
+/// lives on its creating thread for that one create alone (`pipeline::made_through_cache`), so it
+/// never outlives that thread's create, and the teardown's last write, which waits for it, waits
+/// for no thread that drops the device's last handle.
 pub(crate) struct Creation<'a> {
     core: &'a Core,
     cache: Option<Arc<PipelineCache>>,
@@ -1431,7 +1532,7 @@ impl Caches {
         self.header.get().copied()
     }
 
-    fn translation_file(key: &[u8]) -> String {
+    pub(crate) fn translation_file(key: &[u8]) -> String {
         format!("{TRANSLATIONS}/{}", hex(key))
     }
 
@@ -1458,8 +1559,10 @@ impl Caches {
         decode: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<T> {
         let file = Caches::translation_file(key);
+        let refusal = |bytes: &[u8]| REFUSALS.iter().any(|&(_, marker)| marker == bytes);
         let kept = self.store.as_ref()?.get(&file, |bytes| match bytes {
-            REFUSED | REFUSED_VOTE | OBSERVES => Some(None),
+            OBSERVES => Some(None),
+            marker if refusal(marker) => Some(None),
             lowering => decode(lowering).map(Some),
         });
         kept.flatten()
@@ -1489,16 +1592,17 @@ impl Caches {
     }
 
     /// Why the translator refused the lowering of key digest `key` on a device before, where it
-    /// did.
+    /// did: one lookup of its translation file, read only where its length is a marker's
+    /// ([`REFUSALS`]).
     pub(crate) fn refused(&self, key: &[u8]) -> Option<VariantRefusal> {
         let store = self.store.as_ref()?;
-        let file = Caches::translation_file(key);
-        if store.holds(&file, REFUSED_VOTE) {
-            return Some(VariantRefusal::VoteWord);
-        }
-        store
-            .holds(&file, REFUSED)
-            .then_some(VariantRefusal::Translator)
+        store.holds_one(&Caches::translation_file(key), &REFUSALS)
+    }
+
+    /// For the tests: the store on the cache directory, where there is one.
+    #[cfg(test)]
+    pub(crate) fn store_for_test(&self) -> Option<&Arc<Store>> {
+        self.store.as_ref()
     }
 
     /// Whether the translator answered on a device before that the kernel whose
@@ -1645,7 +1749,7 @@ impl Caches {
 
     /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
     /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
-    /// reads its data where it grew by more than an eighth since the last write; then lets
+    /// reads its data where it at least doubled since the last write; then lets
     /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
     /// a creation began since creation was quiet, the look is skipped and counted
     /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
@@ -1714,7 +1818,9 @@ impl Caches {
         let written = lock(&self.pipelines).written;
         let path = self
             .blob_to_write()
-            .filter(|_| size > written + written / 8)?;
+            .filter(|_| size > written && size >= written.saturating_mul(2))?;
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        counters.read_cache_data();
         // SAFETY: the cache is the device's.
         let data = unsafe { device.get_pipeline_cache_data(current.0) }.ok()?;
         Some((path, data, size))
@@ -1745,11 +1851,14 @@ impl Caches {
     }
 
     /// Writes `data`, the cache's data the driver gave at size `size`, over the device's blob at
-    /// `path`, where it is within the bound; past it, the write is skipped and counted.
+    /// `path`, where it is within the bound; past it, the write is skipped and counted, and `size`
+    /// kept as the last written, so a later write of the same data (the drop's after the reaper's
+    /// last write) is neither read nor counted again.
     fn write(&self, path: &Path, data: &[u8], size: u64, counters: &Counters) {
         let len = data.len() as u64;
         if len > self.bound.load(Relaxed) {
             counters.count(Metric::PipelineCacheWritesSkipped);
+            lock(&self.pipelines).written = size;
             return;
         }
         if write_whole(path, &[&frame(data), data]).is_ok() {
@@ -1768,6 +1877,65 @@ impl Caches {
         }
     }
 
+    /// At the reaper's end, a quiesce's or the device's teardown: writes the blob where the
+    /// cache's size changed since the last write, so a process that ends after a quiesce, with no
+    /// drop, keeps what it made. A creation still running holds it: it tries for
+    /// [`Caches::creations`] each [`LAST_WRITE_STEP`] until `until`, and with no `until` until the
+    /// creation ends. It begins no write past `until`: where `until` has passed before it takes
+    /// the lock, or before it reads the cache's data, the write is skipped and counted
+    /// (`Metrics::pipeline_cache_writes_skipped`), the cache's size unread before the lock; a
+    /// write begun runs to its end. It waits for no GPU work: a creation compiles on the CPU, and
+    /// reading a cache's data waits for nothing the GPU does.
+    ///
+    /// # Safety
+    ///
+    /// `device` is the device of the caches.
+    pub(crate) unsafe fn last_write(
+        &self,
+        device: &ash::Device,
+        counters: &Counters,
+        until: Option<Instant>,
+    ) {
+        let Some(path) = self.blob_to_write() else {
+            return;
+        };
+        let past = || until.is_some_and(|until| Instant::now() >= until);
+        let alone = loop {
+            if past() {
+                counters.count(Metric::PipelineCacheWritesSkipped);
+                return;
+            }
+            if let Some(alone) = self.alone() {
+                break alone;
+            }
+            std::thread::sleep(LAST_WRITE_STEP);
+        };
+        let (current, written) = {
+            let pipelines = lock(&self.pipelines);
+            (pipelines.current.clone(), pipelines.written)
+        };
+        let Some(current) = current else {
+            return;
+        };
+        // SAFETY: the cache is the device's, and no creation runs while `alone` is held.
+        let size = unsafe { data_size(device, current.0) };
+        if size == written {
+            return;
+        }
+        if past() {
+            counters.count(Metric::PipelineCacheWritesSkipped);
+            return;
+        }
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        counters.read_cache_data();
+        // SAFETY: as above.
+        let data = unsafe { device.get_pipeline_cache_data(current.0) };
+        drop(alone);
+        if let Ok(data) = data {
+            self.write(path, &data, size, counters);
+        }
+    }
+
     /// At the device's drop, no creation running: writes the blob where the cache's data changed
     /// since the last write; then destroys every cache.
     ///
@@ -1783,6 +1951,8 @@ impl Caches {
             // SAFETY: the cache is the device's.
             let size = unsafe { data_size(device, current.0) };
             if let Some(path) = self.blob_to_write().filter(|_| size != written) {
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                counters.read_cache_data();
                 // SAFETY: the cache is the device's.
                 if let Ok(data) = unsafe { device.get_pipeline_cache_data(current.0) } {
                     self.write(path, &data, size, counters);

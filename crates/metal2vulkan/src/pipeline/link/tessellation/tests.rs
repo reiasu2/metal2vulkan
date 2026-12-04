@@ -3,13 +3,12 @@
 //! control stage's push range placement.
 
 use super::*;
-use crate::device::DevicePolicy;
 use crate::device::{Device, DeviceDescription};
 use crate::error::Needs;
 use crate::pipeline::interface::PatchDomain;
 
 fn profile(stem: &str) -> DeviceProfile {
-    crate::pipeline::testing::profile(stem, DevicePolicy::RESIDENT_TABLES).expect("profile")
+    crate::pipeline::testing::profile(stem).expect("profile")
 }
 
 /// Committed profile `stem` with `maxTessellationGenerationLevel` edited to `level`.
@@ -24,7 +23,7 @@ fn profile_with_level(stem: &str, level: u32) -> DeviceProfile {
     );
     assert_ne!(edited, text, "{stem} states the level");
     let desc = DeviceDescription::from_khronos_json(&edited, None).expect("description");
-    Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone()
@@ -78,35 +77,58 @@ fn the_factor_maximum_follows_metals_rules() {
     assert_eq!(plan.desc, TessellationDescriptor::default());
 }
 
-/// A control-point index type adds the control-point index buffer to the control stage's
-/// bindings and to its control stage and state.
+/// A control-point index type goes to the control stage, which reads the indices at their pushed
+/// address, and to its state.
 #[test]
-fn a_control_point_index_type_binds_its_index_buffer() {
+fn a_control_point_index_type_reaches_the_control_stage_and_its_state() {
+    use crate::metal::TessellationControlPointIndexType;
     let p = profile("moltenvk-m3");
     let mut d = TessellationDescriptor::default();
-    let plan = control_plan(Some(&d), stage(), 1, &p).expect("none");
-    assert_eq!(
-        plan.slots(),
-        [control::FACTOR_SLOT, control::PATCH_INDEX_SLOT]
-    );
     for ty in [
         TessellationControlPointIndexType::UInt16,
         TessellationControlPointIndexType::UInt32,
     ] {
         d.control_point_index_type = ty;
         let plan = control_plan(Some(&d), stage(), 1, &p).expect("indexed");
-        assert_eq!(
-            plan.slots(),
-            [
-                control::FACTOR_SLOT,
-                control::PATCH_INDEX_SLOT,
-                control::CONTROL_POINT_INDEX_SLOT
-            ]
-        );
         let c = plan.control(8);
         assert_eq!((c.control_points, c.index_type), (3, ty));
         assert_eq!(plan.state(8).control_point_index_type, ty);
     }
+}
+
+/// On each committed profile the control-point indices' address takes the control stage's push
+/// words that hold the factors' instance stride and scale:
+/// a control-point index type beside a per-instance factor step or a factor scale is refused by
+/// that structure (`IndexedPatchFactors`), and each of those without the index type is planned.
+#[test]
+fn indexed_patches_with_instanced_or_scaled_factors_name_their_cause_on_the_address_form() {
+    use crate::error::TessellationCause;
+    use crate::metal::{TessellationControlPointIndexType, TessellationFactorStepFunction as Step};
+    let mut tried = 0;
+    for (stem, p) in crate::spirv::testing::committed_profiles().expect("committed profiles") {
+        let p = &p;
+        for (step, scale) in [
+            (Step::PerInstance, false),
+            (Step::PerPatchAndPerInstance, false),
+            (Step::PerPatch, true),
+        ] {
+            let mut d = TessellationDescriptor {
+                factor_step_function: step,
+                factor_scale_enabled: scale,
+                ..TessellationDescriptor::default()
+            };
+            control_plan(Some(&d), stage(), 1, p)
+                .unwrap_or_else(|e| panic!("{stem}: {step:?}, scale {scale}: {e}"));
+            d.control_point_index_type = TessellationControlPointIndexType::UInt32;
+            assert_eq!(
+                control_plan(Some(&d), stage(), 1, p).err(),
+                Some(Unsupported::tessellation(TessellationCause::IndexedPatchFactors).into()),
+                "{stem}: {step:?}, scale {scale}"
+            );
+        }
+        tried += 1;
+    }
+    assert!(tried > 0, "no committed profile");
 }
 
 /// A factor maximum above the device's generation level needs the level.
@@ -149,9 +171,10 @@ fn multiview_tessellation_needs_its_feature() {
     control_plan(None, stage(), 2, &profile("amd-780m-radv")).expect("radv");
 }
 
-/// A fragment stage reading `[[primitive_id]]` behind an evaluation stage is not implemented.
+/// A fragment stage behind an evaluation stage reads `[[primitive_id]]` from the varying the
+/// evaluation stage writes: one compiled to read Vulkan's `PrimitiveId` needs that input.
 #[test]
-fn a_fragment_primitive_id_is_refused() {
+fn a_fragment_primitive_id_builtin_needs_the_varying() {
     let mut fs = crate::pipeline::link::tests::iface(
         crate::pipeline::sym::Stage::Fragment,
         Vec::new(),
@@ -160,10 +183,10 @@ fn a_fragment_primitive_id_is_refused() {
     check_fragment(Some(&fs)).expect("no primitive id");
     check_fragment(None).expect("no fragment stage");
     fs.io.builtins.push(StageBuiltin::PrimitiveId);
-    match check_fragment(Some(&fs)) {
-        Err(Error::Unsupported(u)) => assert_eq!(u.feature, Feature::Tessellation),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        check_fragment(Some(&fs)),
+        Err(Error::NeedsInput(crate::error::RuntimeInput::PrimitiveId))
+    );
 }
 
 /// The control stage's push range takes the first 4-aligned gap of its size no stage's range

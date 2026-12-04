@@ -12,15 +12,16 @@ use metal2vulkan::device::{EnableSet, VkExtension, VkFeature, KERNEL_BUFFER_BIND
 use std::ffi::{CStr, CString};
 use std::fmt;
 
-/// The Vulkan version the runtime requires of the instance and of every device.
+/// No Metal counterpart: the Vulkan version the runtime requires of the instance and of every
+/// device.
 pub const VERSION: u32 = vk::API_VERSION_1_3;
 
-/// The instance extensions the runtime requires: presenting goes through a swapchain on the
-/// runtime's own device.
+/// No Metal counterpart: the instance extensions the runtime requires: presenting goes through a
+/// swapchain on the runtime's own device.
 pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
 
-/// The instance extensions instance creation enables where the loader offers them: the listing of
-/// portability devices, which the floor then checks as it checks any device.
+/// No Metal counterpart: the instance extensions instance creation enables where the loader offers
+/// them: the listing of portability devices, which the floor then checks as it checks any device.
 pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
 
 /// The device extensions the runtime requires and device creation enables: presenting, null
@@ -34,8 +35,9 @@ pub const DEVICE_EXTENSIONS: &[&CStr] = &[
     ash::ext::line_rasterization::NAME,
 ];
 
-/// The time domains the floor requires the device to calibrate together: its own clock, and the
-/// host clock of [`host_time`](crate::host_time) ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
+/// No Metal counterpart: the time domains the floor requires the device to calibrate together: its
+/// own clock, and the host clock of [`host_time`](crate::host_time)
+/// ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
 pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
     [vk::TimeDomainKHR::DEVICE, crate::times::HOST_DOMAIN];
 
@@ -45,7 +47,7 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
 /// reports them, the shader stencil export, through which a fragment function's `[[stencil]]`
 /// output is the fragment's stencil reference (`FragStencilRefEXT`), the portability subset, which
 /// Vulkan requires enabled where a device lists it, with the portability features the floor asks
-/// of such a device, the vertex attribute divisor's two extensions, for the step-rate feature
+/// of such a device and those of the others the translator names that it states, the vertex attribute divisor's two extensions, for the step-rate feature
 /// of their own: the KHR, and the EXT it was promoted from, whose feature and pipeline structures
 /// are the same and which a device may list alone, the imports' three: host memory by its
 /// address ([`Device::import_host_memory`](crate::Device::import_host_memory)), and a dma-buf
@@ -61,8 +63,12 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
 /// report is read once, at its first loss ([`DeviceLoss::fault`](crate::DeviceLoss::fault)),
 /// `VK_EXT_pipeline_robustness`, with its `pipelineRobustness` feature where the device reports it,
 /// through which a kernel's pipeline contains its buffer arguments' storage buffers by robust
-/// buffer access 2, and `VK_KHR_maintenance8` ([`MAINTENANCE8`]), for the
-/// optional feature of its own.
+/// buffer access 2, `VK_KHR_maintenance8` ([`MAINTENANCE8`]), for the
+/// optional feature of its own, `VK_EXT_extended_dynamic_state`, with its `extendedDynamicState`
+/// feature where the device reports it, which adds no form and no state of the runtime's, and
+/// `VK_EXT_sample_locations`, which has no feature, through which
+/// a render pass rasterizes at the sample positions its descriptor sets, where its properties
+/// hold them ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)).
 pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::khr::shader_maximal_reconvergence::NAME,
     ash::khr::shader_subgroup_uniform_control_flow::NAME,
@@ -82,11 +88,14 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::ext::device_fault::NAME,
     ash::ext::pipeline_robustness::NAME,
     MAINTENANCE8,
+    ash::ext::extended_dynamic_state::NAME,
+    ash::ext::sample_locations::NAME,
 ];
 
-/// `VK_KHR_maintenance8`, which ash 0.38 does not bind: one of [`OPTIONAL_EXTENSIONS`], for its
-/// feature `maintenance8` ([`Maintenance8Features`]), through which a sample at a texel offset the
-/// shader computes takes the offset as its own `Offset` operand.
+/// No Metal counterpart: `VK_KHR_maintenance8`, which ash 0.38 does not bind: one of
+/// [`OPTIONAL_EXTENSIONS`], for its feature `maintenance8` ([`Maintenance8Features`]), through
+/// which a sample at a texel offset the shader computes takes the offset as its own `Offset`
+/// operand.
 pub const MAINTENANCE8: &CStr = c"VK_KHR_maintenance8";
 
 /// No Metal counterpart: `VkPhysicalDeviceMaintenance8FeaturesKHR`, of `VK_KHR_maintenance8`,
@@ -134,14 +143,14 @@ const _: () = {
     assert!(offset_of!(Maintenance8Features, maintenance8) == 16);
 };
 
-/// The device extensions for reading an attachment of the current pass in the feedback layout,
-/// with feedback enabled dynamically for its color aspect. Device creation enables both
-/// extensions and both features where the device reads attachments and supports them.
-/// Otherwise, attachment reads use the image's shadow (`Capabilities::feedback_loop`).
-pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[
-    ash::ext::attachment_feedback_loop_layout::NAME,
-    ash::ext::attachment_feedback_loop_dynamic_state::NAME,
-];
+/// The device extension of the attachment feedback loop (`VK_EXT_attachment_feedback_loop_layout`),
+/// through which a draw reads, through a texture, an attachment its own pass renders (Metal's
+/// texture read of a render target): its layout, its image usage and its pipeline flag, which every
+/// render pipeline takes. Device creation enables it, with its feature, where the device reads
+/// attachments (`Capabilities::attachment_reads`), lists it and reports the feature, and not
+/// otherwise. A device that reads attachments without it reads through a copy of the image
+/// (`Capabilities::feedback_loop`).
+pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback_loop_layout::NAME];
 
 /// The device extension of a sampler's border colour through a view's component mapping
 /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
@@ -179,11 +188,13 @@ pub const INDIRECT_COMMANDS: &[&CStr] = &[crate::dgc::NAME, ash::khr::maintenanc
 
 pub use crate::dgc::DgcFeatures;
 
-/// What a device with [`INDIRECT_COMMANDS`] offers an indirect command buffer's execution: the
-/// most commands one execution runs, tokens a command takes, bytes into a command a token reads,
-/// and bytes of a command (`VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT`'s
-/// `maxIndirectSequenceCount`, `maxIndirectCommandsTokenCount`,
-/// `maxIndirectCommandsTokenOffset` and `maxIndirectCommandsIndirectStride`).
+/// No Metal counterpart: what a device with [`INDIRECT_COMMANDS`] offers an indirect command
+/// buffer's execution: the most commands one execution runs, tokens a command takes, bytes into a
+/// command a token reads, and bytes of a command
+/// (`VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT`'s `maxIndirectSequenceCount`,
+/// `maxIndirectCommandsTokenCount`, `maxIndirectCommandsTokenOffset` and
+/// `maxIndirectCommandsIndirectStride`), and whether its executions run the tessellation stages
+/// (its `supportedIndirectCommandsShaderStages`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndirectCommandLimits {
     /// `maxIndirectSequenceCount`.
@@ -194,6 +205,11 @@ pub struct IndirectCommandLimits {
     pub token_offset: u32,
     /// `maxIndirectCommandsIndirectStride`.
     pub stride: u32,
+    /// `supportedIndirectCommandsShaderStages` holds the tessellation control and evaluation
+    /// stages, which an execution of patch draws of either kind runs: a buffer of them is refused
+    /// without
+    /// (`IndirectCommandsKind::TessellationStages`).
+    pub tessellation_stages: bool,
 }
 
 /// The translator's name for an extension device creation enables, where the translator names it.
@@ -232,6 +248,10 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtExternalMemoryHost)
     } else if name == ash::ext::pipeline_robustness::NAME {
         Some(VkExtension::ExtPipelineRobustness)
+    } else if name == ash::ext::extended_dynamic_state::NAME {
+        Some(VkExtension::ExtExtendedDynamicState)
+    } else if name == ash::ext::sample_locations::NAME {
+        Some(VkExtension::ExtSampleLocations)
     } else {
         None
     }
@@ -280,9 +300,9 @@ pub(crate) const WORKGROUP_SIZE: [u32; 3] = [1024, 1024, 64];
 /// The least `timestampValidBits` Vulkan allows a queue family that has timestamps.
 pub(crate) const TIMESTAMP_BITS: u32 = 36;
 
-/// The usage every buffer the runtime makes is created with: each buffer usage Vulkan 1.3 defines,
-/// and device addresses. A memory type that holds a buffer of these usages holds a buffer of any
-/// subset of them.
+/// No Metal counterpart: the usage every buffer the runtime makes is created with: each buffer
+/// usage Vulkan 1.3 defines, and device addresses. A memory type that holds a buffer of these
+/// usages holds a buffer of any subset of them.
 pub const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
     vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
         | vk::BufferUsageFlags::TRANSFER_DST.as_raw()
@@ -357,8 +377,8 @@ pub(crate) const MEMORY_FLAG_NAMES: [(vk::MemoryPropertyFlags, &str); 9] = [
     ),
 ];
 
-/// The feature structures of Vulkan 1.3 that the floor reads and device creation enables, each
-/// without its `p_next` link.
+/// No Metal counterpart: the feature structures of Vulkan 1.3 that the floor reads and device
+/// creation enables, each without its `p_next` link.
 #[derive(Clone, Copy, Default)]
 pub struct Features {
     /// `VkPhysicalDeviceFeatures`.
@@ -399,8 +419,6 @@ pub struct Features {
     /// `VK_EXT_attachment_feedback_loop_layout`: read where the device lists it, and enabled where
     /// the device reads attachments through the feedback loop alone.
     pub feedback_loop: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
-    /// Dynamic feedback state, queried and enabled with the feedback layout when available.
-    pub feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>,
     /// `VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR`, of `VK_KHR_vertex_attribute_divisor`
     /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
     /// device lists one of them, and then only the step-rate feature.
@@ -431,6 +449,9 @@ pub struct Features {
     /// `VkPhysicalDevicePipelineRobustnessFeaturesEXT`, of `VK_EXT_pipeline_robustness`: read and
     /// enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
     pub pipeline_robustness: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT`, of `VK_EXT_extended_dynamic_state`: read
+    /// and enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
+    pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
 }
 
 /// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
@@ -479,9 +500,6 @@ macro_rules! feature {
     (@structure feedback_loop) => {
         "VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT"
     };
-    (@structure feedback_dynamic) => {
-        "VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT"
-    };
     (@structure divisor) => {
         "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
     };
@@ -508,6 +526,9 @@ macro_rules! feature {
     };
     (@structure pipeline_robustness) => {
         "VkPhysicalDevicePipelineRobustnessFeaturesEXT"
+    };
+    (@structure extended_dynamic_state) => {
+        "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT"
     };
     (@translator) => {
         None
@@ -702,6 +723,24 @@ pub(crate) const PORTABILITY: &[Feature] = &[
     feature!(portability.image_view2_d_on3_d_image => ImageView2DOn3DImage),
 ];
 
+/// The other portability features the translator names, enabled where a device that lists
+/// `VK_KHR_portability_subset` states them. The floor asks for none of them: on a device that
+/// lists the extension and does not state one, the translator takes its form without it. A device
+/// that does not list the extension offers each by Vulkan's definition.
+pub(crate) const PORTABILITY_STATED: &[Feature] = &[
+    feature!(portability.constant_alpha_color_blend_factors => ConstantAlphaColorBlendFactors),
+    feature!(
+        portability.vertex_attribute_access_beyond_stride => VertexAttributeAccessBeyondStride
+    ),
+    feature!(portability.sampler_mip_lod_bias => SamplerMipLodBias),
+    feature!(
+        portability.shader_sample_rate_interpolation_functions
+            => ShaderSampleRateInterpolationFunctions
+    ),
+    feature!(portability.separate_stencil_mask_ref => SeparateStencilMaskRef),
+    feature!(portability.point_polygons => PointPolygons),
+];
+
 /// The features the runtime uses only where the device reports them. Each answer chooses one of
 /// two forms; no other feature does.
 pub(crate) const OPTIONAL: &[Feature] = &[
@@ -721,11 +760,11 @@ pub(crate) const OPTIONAL: &[Feature] = &[
     feature!(core.multi_draw_indirect),
 ];
 
-/// The features needed for native attachment feedback ([`ATTACHMENT_READ_EXTENSIONS`]).
-pub(crate) const ATTACHMENT_READS: &[Feature] = &[
-    feature!(feedback_loop.attachment_feedback_loop_layout => AttachmentFeedbackLoopLayout),
-    feature!(feedback_dynamic.attachment_feedback_loop_dynamic_state),
-];
+/// The feature of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): enabled where the
+/// device reads attachments and reports it, and not otherwise; a device that reads attachments
+/// without it reads through a copy of the image.
+pub(crate) const ATTACHMENT_READS: &[Feature] =
+    &[feature!(feedback_loop.attachment_feedback_loop_layout => AttachmentFeedbackLoopLayout)];
 
 /// The features device creation enables where the device reports them, for Metal's per-instance
 /// step at a rate above 1, which the translator builds in one form, a binding's divisor, and
@@ -793,11 +832,14 @@ pub(crate) const BORDER_SWIZZLE: &[Feature] = &[
 
 /// The feature of `VK_NV_linear_color_attachment` (one of [`OPTIONAL_EXTENSIONS`]), which Vulkan
 /// requires of a device that lists it: enabled where the device lists the extension and reports
-/// it. It adds no form: an exported surface's plane takes one of the surface's two forms by the
-/// device's queries, and with it a `LINEAR` image whose format renders through
-/// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` alone holds the plane in place, rendered
-/// only as Vulkan's rule for such images allows (`Gap::LinearPlanePass`). The translator does not
-/// name it.
+/// it. An exported surface's plane takes one of the surface's two forms by the device's queries,
+/// and with it a `LINEAR` image whose format renders through
+/// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` alone holds the plane in place, marked.
+/// The format query then chooses the second form of a pass over such a plane: Vulkan renders one
+/// only where every colour attachment of the pass is `LINEAR`, so a pass of such planes alone
+/// renders it in place, and a pass that mixes it with another attachment renders it through its
+/// stand-in, an optimal image of the runtime's, with counted copies (`crate::pass::StandIn`). The
+/// translator does not name it.
 pub(crate) const LINEAR_ATTACHMENTS: &[Feature] =
     &[feature!(linear_attachment.linear_color_attachment)];
 
@@ -818,6 +860,18 @@ pub(crate) const FAULT_REPORTS: &[Feature] = &[feature!(fault.device_fault)];
 pub(crate) const PIPELINE_ROBUSTNESS: &[Feature] =
     &[feature!(pipeline_robustness.pipeline_robustness => PipelineRobustness)];
 
+/// The feature of `VK_EXT_extended_dynamic_state` (one of [`OPTIONAL_EXTENSIONS`]): enabled where
+/// the device lists the extension and reports it. It adds no form and no state: the dynamic state
+/// every render pipeline takes is Vulkan 1.3's, which needs no feature, and the translator, told of
+/// both, answers at Vulkan 1.3 as it does untold. A driver may key work of its own on it: RADV in
+/// Mesa 26.3.1 creates its cache of fragment epilogs only on a device that enables this feature,
+/// graphics pipeline libraries, shader objects or one of five extended dynamic state 3 features,
+/// and draws a fragment function's depth or stencil output through such an epilog under the
+/// dynamic depth or stencil test enable every render pipeline takes; with no cache, that draw's
+/// epilog lookup calls through a null pointer.
+pub(crate) const EXTENDED_DYNAMIC_STATE: &[Feature] =
+    &[feature!(extended_dynamic_state.extended_dynamic_state => ExtendedDynamicState)];
+
 /// The features of [`INDIRECT_COMMANDS`]: enabled together where the device offers indirect
 /// command buffers ([`IndirectCommandLimits`]), and neither otherwise. The translator is told of
 /// neither `maintenance5` nor `VK_KHR_maintenance5`: told, it would hold `A8Unorm` in `A8_UNORM`
@@ -835,6 +889,7 @@ pub(crate) const INDIRECT_COMMAND_FEATURES: &[Feature] = &[
 pub(crate) const ENABLED: &[&[Feature]] = &[
     REQUIRED,
     PORTABILITY,
+    PORTABILITY_STATED,
     OPTIONAL,
     ATTACHMENT_READS,
     STEP_RATES,
@@ -848,6 +903,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     LINEAR_ATTACHMENTS,
     FAULT_REPORTS,
     PIPELINE_ROBUSTNESS,
+    EXTENDED_DYNAMIC_STATE,
     INDIRECT_COMMAND_FEATURES,
 ];
 
@@ -935,7 +991,7 @@ pub(crate) struct Queried {
     pub(crate) generated_commands: crate::dgc::DgcProperties,
 }
 
-/// One item of the floor that a device lacks.
+/// No Metal counterpart: one item of the floor that a device lacks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Missing {
@@ -1083,7 +1139,8 @@ pub struct Capabilities {
     pub attachment_reads: bool,
     /// The attachment reads hold, and so does the attachment-read feature, with
     /// [`ATTACHMENT_READ_EXTENSIONS`]: a draw reads an attachment through the attachment feedback
-    /// loop, the feedback layout its image moves to and the flag every render pipeline takes.
+    /// loop, the feedback layout its image moves to and the colour flag the pipelines of a state
+    /// whose functions can read a texture take.
     pub feedback_loop: bool,
     /// Whether `bufferDeviceAddressCaptureReplay` is enabled for checkpoint/restore.
     pub buffer_device_address_capture_replay: bool,
@@ -1253,8 +1310,6 @@ unsafe fn query(
         let robustness2_listed = listed(ash::ext::robustness2::NAME);
         let portability_listed = listed(ash::khr::portability_subset::NAME);
         let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
-        let feedback_dynamic_listed =
-            listed(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
             || listed(ash::ext::vertex_attribute_divisor::NAME);
         let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
@@ -1264,6 +1319,7 @@ unsafe fn query(
         let maintenance5_listed = listed(ash::khr::maintenance5::NAME);
         let maintenance8_listed = listed(MAINTENANCE8);
         let pipeline_robustness_listed = listed(ash::ext::pipeline_robustness::NAME);
+        let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
 
         let Features {
             core,
@@ -1278,7 +1334,6 @@ unsafe fn query(
             robustness2,
             portability,
             feedback_loop,
-            feedback_dynamic,
             divisor,
             border_swizzle,
             linear_attachment,
@@ -1288,6 +1343,7 @@ unsafe fn query(
             maintenance5,
             maintenance8,
             pipeline_robustness,
+            extended_dynamic_state,
         } = &mut queried.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut *vulkan11)
@@ -1317,9 +1373,6 @@ unsafe fn query(
         if feedback_loop_listed {
             features = features.push_next(&mut *feedback_loop);
         }
-        if feedback_dynamic_listed {
-            features = features.push_next(&mut *feedback_dynamic);
-        }
         if divisor_listed {
             features = features.push_next(&mut *divisor);
         }
@@ -1347,6 +1400,9 @@ unsafe fn query(
         if pipeline_robustness_listed {
             features = features.push_next(&mut *pipeline_robustness);
         }
+        if extended_dynamic_state_listed {
+            features = features.push_next(&mut *extended_dynamic_state);
+        }
         instance.get_physical_device_features2(physical, &mut features);
         *core = features.features;
         vulkan11.p_next = std::ptr::null_mut();
@@ -1360,7 +1416,6 @@ unsafe fn query(
         robustness2.p_next = std::ptr::null_mut();
         portability.p_next = std::ptr::null_mut();
         feedback_loop.p_next = std::ptr::null_mut();
-        feedback_dynamic.p_next = std::ptr::null_mut();
         divisor.p_next = std::ptr::null_mut();
         border_swizzle.p_next = std::ptr::null_mut();
         linear_attachment.p_next = std::ptr::null_mut();
@@ -1370,6 +1425,7 @@ unsafe fn query(
         maintenance5.p_next = std::ptr::null_mut();
         maintenance8.p_next = std::ptr::null_mut();
         pipeline_robustness.p_next = std::ptr::null_mut();
+        extended_dynamic_state.p_next = std::ptr::null_mut();
 
         queried.families = instance.get_physical_device_queue_family_properties(physical);
         queried.memory = instance.get_physical_device_memory_properties(physical);
@@ -1458,7 +1514,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     if capture_replay {
         features.vulkan12.buffer_device_address_capture_replay = vk::TRUE;
     }
-    for feature in (OPTIONAL.iter().chain(STEP_RATES))
+    for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+        .chain(STEP_RATES)
         .chain(MIN_LOD_CLAMPS)
         .chain(FILL_MODES)
         .chain(ALPHA_TO_ONE)
@@ -1504,6 +1561,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     }
     if listed(ash::ext::pipeline_robustness::NAME) && kernel_buffers_fit(device, attachment_reads) {
         for feature in PIPELINE_ROBUSTNESS {
+            *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+        }
+    }
+    if listed(ash::ext::extended_dynamic_state::NAME) {
+        for feature in EXTENDED_DYNAMIC_STATE {
             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
         }
     }
@@ -1553,7 +1615,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
 /// The indirect commands' limits ([`INDIRECT_COMMANDS`]), their features set in `features`, where
 /// the device offers them: both extensions and their features, the Vulkan index buffer token's
 /// input mode, the vertex and fragment stages, and a command of the runtime's largest layout
-/// (`IndirectDrawLayout`'s stride of 536 bytes, and a token at most that far in).
+/// (`IndirectDrawLayout`'s stride of 544 bytes, and a token at most that far in).
 fn indirect_commands(device: &Queried, features: &mut Features) -> Option<IndirectCommandLimits> {
     let listed = |name: &CStr| (device.extensions.iter()).any(|listed| listed.as_c_str() == name);
     let reported = &device.features;
@@ -1579,6 +1641,7 @@ fn indirect_commands(device: &Queried, features: &mut Features) -> Option<Indire
         tokens: p.max_indirect_commands_token_count,
         token_offset: p.max_indirect_commands_token_offset,
         stride: p.max_indirect_commands_indirect_stride,
+        tessellation_stages: p.supported_shader_stages.contains(crate::dgc::PATCH_STAGES),
     })
 }
 
@@ -1803,7 +1866,7 @@ pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
             limits.timestamp_compute_and_graphics,
             vk::TRUE,
         ),
-        // Metal's sample positions of 1, 2 and 4 samples are Vulkan's standard locations.
+        // Metal's sample positions of 1, 2, 4 and 8 samples are Vulkan's standard locations.
         (
             "standardSampleLocations",
             limits.standard_sample_locations,

@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use crate::device::{Device, DeviceDescription, DevicePolicy};
+use crate::device::{Device, DeviceDescription};
 use crate::error::{Error, Needs};
 use crate::library::{CompiledFunction, FunctionStage, Library};
 use crate::metal::format::storage_image_choice;
@@ -351,8 +351,7 @@ fn devices() -> Vec<(String, Device)> {
         let text = std::fs::read_to_string(&path).expect("read profile");
         let desc = DeviceDescription::from_khronos_json(&text, None)
             .unwrap_or_else(|e| panic!("{stem}: {e}"));
-        let dev = Device::from_queries(desc, DevicePolicy::default())
-            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let dev = Device::from_queries(desc).unwrap_or_else(|e| panic!("{stem}: {e}"));
         out.push((stem, dev));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -954,6 +953,23 @@ fn golden_hashes_match_the_table() {
         );
     }
     matches_the_table(DEFAULT, &devices, &observed);
+}
+
+/// Every public fixture's subjects on every committed profile under the default policy, the
+/// runtime's, built as [`golden_hashes_match_the_table`] builds its table, with no hash compared:
+/// it fails only where a compile ends in a translator bug (an internal error, such as a strategy's
+/// read of a push field the plan did not place), which building a cell refuses. The golden check
+/// is often due for a bless; this one is not, so it runs where that one is passed over.
+#[test]
+fn every_public_fixture_compiles_on_every_profile_without_a_translator_bug() {
+    let devices = devices();
+    let observed = observe(DEFAULT, &devices);
+    eprintln!(
+        "{} rows x {} profiles compiled with no translator bug ({} fixture(s) skipped)",
+        observed.table.rows.len(),
+        devices.len(),
+        observed.skipped.len()
+    );
 }
 
 /// `golden`'s committed table holds `observed` cell for cell.

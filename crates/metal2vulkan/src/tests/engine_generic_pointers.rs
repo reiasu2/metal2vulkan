@@ -12,11 +12,11 @@
 
 use crate::air::ir::print::print;
 use crate::budget::Budget;
-use crate::device::{Device, DevicePolicy};
+use crate::device::Device;
 use crate::error::{Error, Feature, GenericPointer};
 use crate::library::{FunctionConstantValues, Library};
 use crate::pipeline::testing::{
-    description, engine_dir, llvm_assemble, meter, profile, specialized_entry, AssembleError,
+    description, engine_dir, llvm_assemble, meter, specialized_entry, AssembleError,
 };
 use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 
@@ -35,11 +35,8 @@ const PROFILES: [&str; 3] = ["lavapipe", "amd-780m-radv", "moltenvk-m3"];
 
 /// Kernel `entry`'s pipeline on profile `stem`.
 fn compiled(library: &Library, stem: &str, entry: &str) -> Result<(), Error> {
-    let dev = Device::from_queries(
-        description(stem).expect("committed description"),
-        DevicePolicy::RESIDENT_TABLES,
-    )
-    .expect("device");
+    let dev =
+        Device::from_queries(description(stem).expect("committed description")).expect("device");
     let d = ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
         library.function(entry).expect("entry"),
     )));
@@ -47,12 +44,11 @@ fn compiled(library: &Library, stem: &str, entry: &str) -> Result<(), Error> {
         .map(|_| ())
 }
 
-/// Kernel `entry` of `bc` as the compile specializes it for profile `stem`, printed: the module a
-/// refusal's location names an instruction of.
-fn specialized(bc: &[u8], stem: &str, entry: &str) -> String {
-    let p = profile(stem, DevicePolicy::RESIDENT_TABLES).expect("profile");
+/// Kernel `entry` of `bc` as the compile specializes it, printed: the module a refusal's location
+/// names an instruction of.
+fn specialized(bc: &[u8], entry: &str) -> String {
     let none = FunctionConstantValues::defaults();
-    match specialized_entry(bc, entry, &p, &none, &[], &mut meter()) {
+    match specialized_entry(bc, entry, &none, &[], &mut meter()) {
         Ok(e) => print(&e.module),
         Err(e) => format!("not specialized: {e}"),
     }
@@ -74,7 +70,7 @@ fn generic_pointers_of_one_space_compile() {
             "generic_functor",
         ] {
             if let Err(e) = compiled(&library, stem, entry) {
-                panic!("{stem} {entry}: {e}\n{}", specialized(&bc, stem, entry));
+                panic!("{stem} {entry}: {e}\n{}", specialized(&bc, entry));
             }
         }
     }

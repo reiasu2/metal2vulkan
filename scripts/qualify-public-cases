@@ -55,6 +55,52 @@ cases=(
     4534a2f6acfe169228698c79410b9f69a2a27193be26d24df48f04bfa212f134
     18c8aab797757953abb8725f36053c4607a1829a8b4f1dcb8c5b877d697fdf1b
     b9bfa9f2737e76d6052e4f705891209af9e7306206b5999acae1a9c30d7a13aa
+    # A row of floats written four at a time from a float4 (engine/split_store_tail), the first in
+    # one block and the rest where the row holds them, at rows of 5, 6 and 7 floats, and the four
+    # in one block at rows of 7: every residue of 16 for the first word's offset.
+    1c1ad4164a77a6c10927742ee54ce9b5e6757df96f8eaa3a4e5dcf70eb7c3fe3
+    440c5d434c2c77b1147d0ccf9cd482c4f48424f80f1e72042c0e025e3dcd030c
+    5cc3b69ff9552e7dc62f5b2f3e89d0c09666f48f9886406506a55842aaf0ead7
+    861ff4ddf6f7458effd523d90fdb1d816e4d5d1ba39759ef8755bff0b2243817
+    # mul24 and mad24, unsigned and signed, as a scalar and at 2, 3 and 4 lanes
+    # (engine/int24_products), with operands in their 24-bit range and outside it.
+    5f654fa8f41f1ea09229fc65c9a66261ad4a4ff3fc89c4b3c66851e7daf39194
+    36ffb2b4990596138bbf7e50788d8878d0d32ddc4ac7717558ec3ec668768832
+    # A sampler or a texture taken from a branch merged at a join (kernel_handle_word_joins): as
+    # integer words in a phi and in a select, and as pointers in a phi.
+    b0fe67d9b927e646cb76549d72ac73b9c446526a7635d07032d6bdff28362ea5
+    2172332f380f4dd6a7ef3166e1148863511532c4aea0677805fdc20f0a60a3a1
+    a8649cab0d387804f325ea8fa65e10d7064d06fa076a9d4cfba1a15fe2ca41b1
+    d7b7b490f2dfc6a3cbf669b4e3c6ad9d30c93623dca57acc28755923ff3f9427
+    # calculate_clamped_lod and calculate_unclamped_lod in a kernel (engine/rfs_kernel_lod) over
+    # 2D, 2D-array, 3D and cube textures and in a vertex function, through a runtime sampler without
+    # a clamp and with clamps under each mip filter, the clamped level read from the sampler's word.
+    ecf328dab422c8a91d4c4ca895bbe95af2e8dfae989a43ee978dc0963d918848
+    8f5ff12827c6e096106e8415c6a031818cab0c3b982159fa31f2e8218fcede86
+    f46b514ad4907484a4552a7b8fcc9061478a8de4078fce6085fa474ff209a74c
+    268ec7e1f6e8e2e00b7e60af234ea2f5ca6ff176a4bcf7301dce5f68aae16d9b
+    36313efb0d5bc19b9817d5574c4126c8a0cb242d616825b4898d2da1221ce184
+    7ab89b0e1656651a2a07a7e88a2e2361c0e9982c8a3de0ea864246fbfba73798
+    47c4985389ccdfe32383df0f0413313bbd59fbff43d1d7d3002ddd87de6b2685
+    77869a88dc284419e30cb87528985f6a031e911fbb2a2074116650e1fae0f7d7
+    fc4a9ce88fc47734cd9ebd8cc4f38f454b5fb17af7890341a2bbbeb572aff7b4
+    fc0539a14aabbb9c8c2ee400bcaabc745d76093eef51858716fc88d95d8e253e
+    c2710071e11451fe902a368186bbdfa2899c097edc7881f165f50a807cdbcb98
+    805d404243e91650837d93f6787268d8f0833b9aaeaa1ef289ee3f1950d31555
+    34bffa47d2d5331f2f6e72db8e0b18f173c04573fb6904a27bda7be45545e292
+    436e2dee4c0ad2590acf0b702d0538176293e90443045120cd47ca1376800eae
+    # The same queries through a sampler bound with LOD clamps of the bind's own
+    # (setSamplerState:lodMinClamp:lodMaxClamp:atIndex: and its vertex form), which the query reads.
+    3ed7967d1502fdd8a8ffcf861a14a850f81794b0787d78bdd2584829aceca072
+    5f2bb17238a054de6944763aee705892434e4f28d75fe317dc25a2ca188f42eb
+    92b04960b3e4d5d296b5720b96ac59a2a5fd640d7a0cef2439c7e9121245e989
+    9b9369bbfa1f905eb3e908740ae8d10f632ca0a73f020eb995fcce6666a60972
+    ea3e144e1f7a0ea5a58a5951092b095d0b12f727411fce501e3ec8c950400d6b
+    c93359f4c8d94d91be2e2f7335a9a235cf1a322dadb12344bd1b2ee0581dd396
+    # A texture of memory_coherence_device handed between two threadgroups through a release
+    # fence, a device-scope flag and an acquire fence (engine/coherent_texture_handoff): no read
+    # that saw every writer's flag reads the texel's earlier value.
+    32697a0895a8dcf85651da45ed7d6139ae86bc80f18f986eb28a72f06eb3b061
 )
 
 for case_id in "${cases[@]}"; do

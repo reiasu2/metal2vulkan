@@ -13,7 +13,7 @@ use super::{
     FunctionReflection, PointerType, RenderPipelineReflection, StructType, TextureReferenceType,
 };
 use crate::budget::Budget;
-use crate::error::{DescriptorError, DiagName, Error, Feature, Needs};
+use crate::error::{Cause, DescriptorError, DiagName, Error, Feature, Needs, TessellationCause};
 use crate::library::{FunctionConstantValue, FunctionConstantValues, Library};
 use crate::metal::{
     AttributeFormat, DataType, PixelFormat, StepFunction, TextureType, VertexFormat,
@@ -1030,7 +1030,6 @@ fn lavapipe() -> crate::device::Device {
             None,
         )
         .expect("description"),
-        crate::device::DevicePolicy::RESIDENT_TABLES,
     )
     .expect("device")
 }
@@ -1600,8 +1599,12 @@ fn a_module_patch_without_a_count_answers_as_its_metallib() {
         &Budget::standard(),
     ) {
         Err(Error::Unsupported(u)) => assert_eq!(
-            (u.feature, u.needs),
-            (Feature::Tessellation, Needs::NotImplemented)
+            (u.feature, u.needs, u.cause),
+            (
+                Feature::Tessellation,
+                Needs::NotImplemented,
+                Some(Cause::Tessellation(TessellationCause::UncountedPatch))
+            )
         ),
         other => panic!("{:?}", other.map(|_| ())),
     }

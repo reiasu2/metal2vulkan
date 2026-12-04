@@ -453,8 +453,8 @@ pub struct DepthBias {
 /// an M4, plain and validated, and on the M3 Max under macOS 27.0.1 with slopes too): wherever the
 /// constant `c` (finite) or the slope factor is nonzero, by `c + 1` units of 1/65535 for `c` of 0
 /// or more and `c - 1` below, as `float` (so a slope alone brings one unit), added to the depth
-/// rounded toward zero, and the sum stored rounded to nearest. The runtime announces the device's
-/// bias there (`unorm-depth-bias`).
+/// rounded toward zero, and the sum stored rounded to nearest. The runtime's render encoder
+/// records the device's bias there (`PrecisionNote::DeviceDepthBias`).
 pub fn depth_bias(
     topology: vk::PrimitiveTopology,
     depth_bias: f32,
@@ -494,7 +494,7 @@ pub fn depth_bias(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{Device, DevicePolicy};
+    use crate::device::Device;
     use crate::metal::format::tests::committed_descriptions;
 
     fn device(dual: bool) -> Device {
@@ -507,7 +507,7 @@ mod tests {
         } else {
             desc.features.remove(&VkFeature::DualSrcBlend);
         }
-        Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).unwrap()
+        Device::from_queries(desc).unwrap()
     }
 
     /// Every concrete factor maps, the names agree, and only `Source1*` needs `dualSrcBlend`.
@@ -635,7 +635,7 @@ mod tests {
         for f in withheld {
             assert!(desc.features.remove(f), "{name} has {f:?}");
         }
-        Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).unwrap()
+        Device::from_queries(desc).unwrap()
     }
 
     /// The encoder's fill mode, depth clip mode, and depth bias clamp map where the device has

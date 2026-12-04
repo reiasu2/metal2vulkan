@@ -6,7 +6,6 @@
 //! it compiles for. No device is opened: the GPU run (Metal and the candidate) is the operator's.
 
 use base64::Engine as _;
-use metal2vulkan::device::DevicePolicy;
 use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
 use metal2vulkan_validation::acceptance::{retained, LinkedLibrary};
 use metal2vulkan_validation::candidate::engine::{
@@ -120,7 +119,7 @@ fn a_case_with_visible_function_references_compiles_linked_through_the_worker() 
     )
     .unwrap_or_else(|error| panic!("admission: {error}"));
     let checked = admitted.checked();
-    let compute = compute_case(&checked.primary.case).unwrap();
+    let compute = compute_case(&checked.primary.case, &checked.primary.interface).unwrap();
     // Each module once, with the functions the Metal oracle links from it, in reference order.
     let linked = linked_modules(&checked.primary.linked_functions).unwrap();
     let names = |names: &[&str]| LinkedLibrary {
@@ -148,8 +147,7 @@ fn a_case_with_visible_function_references_compiles_linked_through_the_worker() 
 
     let worker = worker();
     for stem in ["moltenvk-m3", "runtime-floor", "lavapipe"] {
-        let device =
-            WorkerDevice::new(load_description(stem).unwrap(), DevicePolicy::default()).unwrap();
+        let device = WorkerDevice::new(load_description(stem).unwrap()).unwrap();
         let profile = device.device().profile();
         let compile = |linked: &[LinkedModule]| {
             let (request, libraries) = kernel_request(&retained(&caller), linked, &compute);

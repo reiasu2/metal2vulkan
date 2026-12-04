@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::budget::SPIRV_WORDS;
 use crate::device::requirements::FormatUsage;
-use crate::device::{DevicePolicy, DeviceProfile};
+use crate::device::DeviceProfile;
 use crate::error::{
     DescriptorError, Error, Feature, LowerFamily, MetalAnswer, Needs, RuntimeInput,
 };
@@ -31,12 +31,11 @@ use crate::pipeline::link::{link, LinkInputs, Linked, RenderLinkInputs};
 use crate::pipeline::lower_inputs::{LoweringInputs, VertexFetch};
 use crate::pipeline::relocate::relocate;
 use crate::pipeline::stage_io::{IoNumeric, IoRole};
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage, VaryingKey};
+use crate::pipeline::sym::VaryingKey;
 use crate::pipeline::testing::{
-    compile, engine_dir, fragment_inputs, link_and_validate, llvm_assemble, meter, profile,
-    AssembleError,
+    compile, engine_dir, fragment_inputs, llvm_assemble, meter, profile, AssembleError,
 };
-use crate::spirv::testing::{check_words_valid, committed_profiles, spirv_dis};
+use crate::spirv::testing::{check_words_valid, spirv_dis};
 use crate::vk;
 
 /// Profiles whose format tables list the fixture's vertex and attachment formats.
@@ -54,13 +53,7 @@ fn assemble(name: &str) -> Option<Vec<u8>> {
 }
 
 fn prof(stem: &str) -> DeviceProfile {
-    profile(stem, DevicePolicy::RESIDENT_TABLES).expect("committed profile")
-}
-
-/// Committed profile `stem` under the identity domains, the runtime's: the only domains where a
-/// vertex attribute is fetched in fixed function (outside them every attribute is pulled).
-fn identity_prof(stem: &str) -> DeviceProfile {
-    profile(stem, DevicePolicy::default()).expect("committed profile")
+    profile(stem).expect("committed profile")
 }
 
 /// The vertex descriptor of `stage_io_vertex`'s `Attributes`: one interleaved per-vertex buffer.
@@ -166,7 +159,7 @@ fn a_vertex_fragment_pipeline_links_end_to_end() {
         return;
     };
     for stem in PROFILES {
-        let p = identity_prof(stem);
+        let p = prof(stem);
         assert!(
             p.supports_format(vk::Format::R32G32B32_SFLOAT, FormatUsage::VertexBuffer),
             "{stem} lists vertex formats"
@@ -224,9 +217,8 @@ fn a_vertex_fragment_pipeline_links_end_to_end() {
     }
 }
 
-/// Pipeline-level refusals: a stage compiled under another projection, a signed-integer
-/// attribute format (pulled, which is not lowered yet), and a color attachment whose numeric
-/// class differs from the output's.
+/// Pipeline-level refusals: a stage compiled under another projection (a signed-integer attribute
+/// format's), and a color attachment whose numeric class differs from the output's.
 #[test]
 fn pipeline_mismatches_are_typed_refusals() {
     let Some(bc) = assemble("stage_io.ll") else {
@@ -238,9 +230,8 @@ fn pipeline_mismatches_are_typed_refusals() {
     let targets = render_inputs(vertex_descriptor());
     let f = compile_with(&bc, "stage_io_fragment", &p, &fragment_inputs(&targets, &p))
         .expect("fragment");
-    // Attribute 4 as a signed format: its projection is pulled, so the fixed-function stage is
-    // foreign to the descriptor; compiled under that projection it is fetched in the shader
-    // and links.
+    // Attribute 4 as a signed format: its projection differs, so the stage compiled for the
+    // unsigned one is foreign to the descriptor; compiled under that projection it links.
     let mut signed = vertex_descriptor();
     signed.attributes.insert(
         4,
@@ -250,9 +241,8 @@ fn pipeline_mismatches_are_typed_refusals() {
         link(&[&v, &f], &render(&render_inputs(signed.clone())), &p).unwrap_err(),
         Error::InvalidDescriptor(DescriptorError::VertexAttribute { attribute: 4 })
     );
-    let pulled = vertex_under(&bc, &signed, &p).expect("pulled attribute");
-    assert!(pulled.interface.io.pulled.iter().any(|x| x.index == 4));
-    link(&[&pulled, &f], &render(&render_inputs(signed.clone())), &p).expect("pulled links");
+    let own = vertex_under(&bc, &signed, &p).expect("signed attribute");
+    link(&[&own, &f], &render(&render_inputs(signed.clone())), &p).expect("its own links");
     let mut r = render_inputs(vertex_descriptor());
     // A float attachment for the `uint4` output: Metal's pipeline error.
     r.color_attachments[2] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
@@ -343,73 +333,6 @@ fn a_color_without_an_attachment_is_written_nowhere() {
         assert_eq!(
             link(&[&v, &f], &render(&covered), &p).unwrap_err(),
             Error::NeedsInput(RuntimeInput::ColorWrites),
-            "{stem}"
-        );
-    }
-}
-
-/// Without buffer robustness, which no profile enables, nothing bounds fixed-function vertex input
-/// (`VUID-vkCmdDraw-None-02721`), so outside the identity domains the projection pulls every
-/// attribute. On each profile, the fixture's descriptor (the one
-/// `a_vertex_fragment_pipeline_links_end_to_end` fetches fixed function) links with no fixed-function binding or attribute, every attribute is
-/// pulled from buffer 0 through a read-only storage descriptor, and both modules pass L3. The
-/// vertex stage compiled with fixed-function input for the same profile is another pipeline's:
-/// link refuses it against the descriptor.
-#[test]
-fn outside_the_identity_domains_every_attribute_is_pulled() {
-    let Some(bc) = assemble("stage_io.ll") else {
-        return;
-    };
-    for stem in PROFILES {
-        let p = prof(stem);
-        let d = vertex_descriptor();
-        let v = vertex_under(&bc, &d, &p).unwrap_or_else(|e| panic!("{stem}: vertex: {e}"));
-        let attrs = v.interface.io.attributes();
-        assert_eq!(attrs.len(), 4, "{stem}");
-        assert!(
-            attrs.values().all(|(_, f)| matches!(
-                f,
-                VertexFetch::Pulled {
-                    buffer_index: 0,
-                    ..
-                }
-            )),
-            "{stem}: {attrs:?}"
-        );
-        assert!(v.interface.io.inputs.is_empty(), "{stem}");
-        let r = render_inputs(d);
-        let f =
-            compile_with(&bc, "stage_io_fragment", &p, &fragment_inputs(&r, &p)).expect("fragment");
-        let l = link(&[&v, &f], &render(&r), &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        validate_all(&l, &[&v, &f], &p);
-        assert!(l.vertex_input.bindings.is_empty(), "{stem}");
-        assert!(l.vertex_input.attributes.is_empty(), "{stem}");
-        let pulled: Vec<(u32, u32)> = l
-            .vertex_input
-            .pulled
-            .iter()
-            .map(|a| (a.attribute, a.buffer_index))
-            .collect();
-        assert_eq!(pulled, [(0, 0), (1, 0), (4, 0), (7, 0)], "{stem}");
-        let source = ResourceSlot {
-            stage: Stage::Vertex,
-            kind: ResourceKind::Buffer,
-            index: 0,
-        };
-        assert!(
-            v.interface
-                .descriptors
-                .iter()
-                .any(|b| b.slot == source && b.ty == vk::DescriptorType::STORAGE_BUFFER),
-            "{stem}: buffer 0's storage descriptor"
-        );
-        // The same function with fixed-function input, as `compile_function` builds it from the
-        // default lowering inputs: not this descriptor's stage on this profile.
-        let fixed = compile(&bc, "stage_io_vertex", &p).expect("fixed-function vertex");
-        assert!(fixed.interface.io.pulled.is_empty(), "{stem}");
-        assert_eq!(
-            link(&[&fixed, &f], &render(&r), &p).unwrap_err(),
-            Error::InvalidDescriptor(DescriptorError::VertexAttribute { attribute: 0 }),
             "{stem}"
         );
     }
@@ -566,50 +489,13 @@ fn dual_source_blending_needs_the_second_output() {
     );
 }
 
-/// A function that reaches a buffer by device address reads the resident root table, and says so in
-/// its interface and in the pipeline's; one that does not, does not.
-#[test]
-fn a_device_address_slot_needs_pointer_translation() {
-    let Some(bc) = assemble("store_const.ll") else {
-        return;
-    };
-    let mut inputs = LoweringInputs::new();
-    inputs.psb_slots.insert(SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Buffer,
-        index: 0,
-    });
-    let mut addressed = 0;
-    for (stem, p) in committed_profiles().expect("profiles") {
-        let plain = compile(&bc, "store_const", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        assert!(!plain.interface.needs_pointer_translation, "{stem}");
-        let Ok(a) = compile_with(&bc, "store_const", &p, &inputs) else {
-            // No buffer device address on this profile: the variant is refused (typed).
-            continue;
-        };
-        addressed += 1;
-        assert!(a.interface.needs_pointer_translation, "{stem}");
-        let l = link(&[&a], &LinkInputs::compute(), &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        assert!(l.interface.needs_pointer_translation, "{stem}");
-        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
-    }
-    assert!(addressed > 0, "some committed profile has device addresses");
-}
-
-/// The fixture's vertex function compiles fixed function for the descriptor's attributes under
-/// the identity domains, and pulls every one outside them.
+/// The fixture's vertex function compiles fixed function for the descriptor's attributes.
 #[test]
 fn the_projection_of_the_fixture_is_fixed_function() {
     let Some(bc) = assemble("stage_io.ll") else {
         return;
     };
-    let tables = vertex_under(&bc, &vertex_descriptor(), &prof("moltenvk-m3")).expect("vertex");
-    let pulled = tables.interface.io.attributes();
-    assert_eq!(pulled.len(), 4);
-    assert!(pulled
-        .values()
-        .all(|(_, f)| matches!(f, VertexFetch::Pulled { .. })));
-    let p = identity_prof("moltenvk-m3");
+    let p = prof("moltenvk-m3");
     let v = vertex_under(&bc, &vertex_descriptor(), &p).expect("vertex");
     let attrs = v.interface.io.attributes();
     assert_eq!(attrs.len(), 4);
@@ -802,126 +688,70 @@ fn half_attachments_round_to_nearest_even_under_mode_two() {
     }
 }
 
-/// A fragment function's `float` texture write that Apple's `textureWriteRoundingMode` 2 stores
+/// A fragment function's `float` texture write that Apple's `textureWriteRoundingMode` 2 may store
 /// otherwise (owned fixture `tob_renders`: `tob_write` into a 2D texture, `tob_write_buffer` into a
-/// texture buffer) records the mode it compiled under in `StageIo::texture_write_rounding` where
-/// its slot's storage choice declares no format (none at all, or `UNDEFINED`), a half-float format
-/// (by the profile's class, and rounding toward zero) or a packed small-float one, and nothing
-/// where it declares another (`R8G8B8A8_UNORM`). At the default mode such a stage links, valid.
-/// Under `NearestEven` one whose choice declares such a format is refused naming
-/// `PrivateRenderField::TextureWriteRounding`, and one whose bound texture decides states
-/// `RuntimeFact::StorageTextureWriteRounding` (`halves`: a `float` write) and links, valid, for the
-/// binder to refuse such a texture at the draw. A stage compiled under the other mode does not link
-/// (`NeedsInput(ColorWrites)`). A stage that records nothing, and a fragment function that writes
-/// no texture (`tob_solid`), compile and link alike at either mode.
+/// texture buffer) records the mode it compiled under in `StageIo::texture_write_rounding`: its
+/// slot's storage declares no format. At either mode such a stage compiles and links, valid; a
+/// stage compiled under the other mode does not link (`NeedsInput(ColorWrites)`). A fragment
+/// function that writes no texture (`tob_solid`) records nothing and no
+/// `PrecisionNote::DeviceColorConversion` over an `RGBA32Float` attachment, and compiles and links
+/// alike at either mode.
 #[test]
-fn mode_two_refuses_fragment_texture_writes_it_would_round() {
-    use crate::error::PrivateRenderField;
+fn mode_two_fragment_texture_writes_round_as_metal_or_the_device() {
     use crate::metal::TextureWriteRoundingMode as Mode;
-    use crate::pipeline::facts::RuntimeFact;
-    use crate::pipeline::lower_inputs::{StorageImageChoice, StorageImageClass};
+    use crate::pipeline::artifact::PrecisionNote;
     let Some(bc) = assemble("tob_renders.ll") else {
         return;
     };
-    let slot = SlotRef {
-        stage: Stage::Fragment,
-        class: SlotClass::Texture,
-        index: 0,
-    };
-    let refused = |e: &Error| {
-        matches!(e, Error::Unsupported(u) if u.feature
-            == Feature::PrivateRenderState(PrivateRenderField::TextureWriteRounding)
-            && u.needs == Needs::NotImplemented)
-    };
-    let stated = RuntimeFact::StorageTextureWriteRounding { slot, halves: true };
-    let choice = |f: vk::Format, c: StorageImageClass| Some(StorageImageChoice::new(f, c));
-    let identity = StorageImageClass::Identity;
-    // Where the write goes: the bound texture decides, the choice declares such a format, or
-    // another.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Goes {
-        Bound,
-        Declared,
-        Other,
-    }
+    // Whether the write records the mode, and whether it records the note at the default mode
+    // and at mode 2 (`None`: not held, a formatless slot's note being its clauses').
     for stem in ["lavapipe", "amd-780m-radv"] {
         let p = prof(stem);
         let v = compile(&bc, "tob_rect", &p).expect("vertex");
         let mut r = RenderLinkInputs::new();
-        r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
         let mut two = r.clone();
         two.texture_write_rounding_mode = Mode::NearestEven;
         let cases = [
-            ("tob_write", None, Goes::Bound),
-            (
-                "tob_write",
-                choice(vk::Format::UNDEFINED, identity),
-                Goes::Bound,
-            ),
-            (
-                "tob_write",
-                choice(vk::Format::R16G16B16A16_SFLOAT, identity),
-                Goes::Declared,
-            ),
-            (
-                "tob_write",
-                choice(vk::Format::B10G11R11_UFLOAT_PACK32, identity),
-                Goes::Declared,
-            ),
-            (
-                "tob_write",
-                choice(vk::Format::R8G8B8A8_UNORM, identity),
-                Goes::Other,
-            ),
-            ("tob_write_buffer", None, Goes::Bound),
-            ("tob_solid", None, Goes::Other),
+            ("tob_write", true, None),
+            ("tob_write_buffer", true, None),
+            ("tob_solid", false, Some([false, false])),
         ];
-        for (entry, choice, goes) in cases {
-            let what = format!("{stem} {entry} {choice:?}");
+        for (entry, records, notes) in cases {
+            let what = format!("{stem} {entry}");
             let inputs = |r: &RenderLinkInputs| {
                 let mut inputs = fragment_inputs(r, &p);
-                if let Some(c) = choice {
-                    inputs.storage_images.insert(slot, c);
-                }
                 // The fragment's push fields follow the vertex function's.
                 inputs.push_base = (v.interface.push.push_range).map_or(0, |(at, size)| at + size);
                 inputs
             };
-            // The default mode: recorded where it may be such, linked, valid.
-            let f =
-                compile_with(&bc, entry, &p, &inputs(&r)).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(
-                f.interface.io.texture_write_rounding,
-                (goes != Goes::Other).then_some(Mode::TowardZero),
-                "{what}"
-            );
-            assert!(!f.facts.contains(&stated), "{what}");
-            let l = link(&[&v, &f], &render(&r), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            validate_all(&l, &[&v, &f], &p);
-            // Compiled under the default's mode, into a pipeline of mode 2.
-            match link(&[&v, &f], &render(&two), &p) {
-                Err(e) if goes != Goes::Other => {
-                    assert_eq!(e, Error::NeedsInput(RuntimeInput::ColorWrites), "{what}")
+            for (k, mode, ri, ro) in [
+                (0, Mode::TowardZero, &r, &two),
+                (1, Mode::NearestEven, &two, &r),
+            ] {
+                let what = format!("{what} {mode:?}");
+                // Recorded where it may be such, linked, valid.
+                let f = compile_with(&bc, entry, &p, &inputs(ri))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(
+                    f.interface.io.texture_write_rounding,
+                    records.then_some(mode),
+                    "{what}"
+                );
+                if let Some(notes) = notes {
+                    let noted = f.precision.contains(&PrecisionNote::DeviceColorConversion);
+                    assert_eq!(noted, notes[k], "{what}: {:?}", f.precision);
                 }
-                Ok(_) if goes == Goes::Other => {}
-                other => panic!("{what}: {other:?}"),
-            }
-            // Mode 2: refused where declared, stated where the bound texture decides.
-            match (compile_with(&bc, entry, &p, &inputs(&two)), goes) {
-                (Err(e), Goes::Declared) => assert!(refused(&e), "{what}: {e}"),
-                (Ok(f), Goes::Bound | Goes::Other) => {
-                    let bound = goes == Goes::Bound;
-                    assert_eq!(
-                        f.interface.io.texture_write_rounding,
-                        bound.then_some(Mode::NearestEven),
-                        "{what}"
-                    );
-                    assert_eq!(f.facts.contains(&stated), bound, "{what}");
-                    let l = link(&[&v, &f], &render(&two), &p)
-                        .unwrap_or_else(|e| panic!("{what}: mode 2: {e}"));
-                    validate_all(&l, &[&v, &f], &p);
+                let l = link(&[&v, &f], &render(ri), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                validate_all(&l, &[&v, &f], &p);
+                // Compiled under one mode, into a pipeline of the other.
+                match link(&[&v, &f], &render(ro), &p) {
+                    Err(e) if records => {
+                        assert_eq!(e, Error::NeedsInput(RuntimeInput::ColorWrites), "{what}")
+                    }
+                    Ok(_) if !records => {}
+                    other => panic!("{what}: {other:?}"),
                 }
-                (other, _) => panic!("{what}: mode 2: {:?}", other.map(|_| ())),
             }
         }
     }

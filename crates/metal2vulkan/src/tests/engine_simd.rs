@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use crate::air::error::IntrinsicError;
 use crate::device::requirements::{StageCreateFlag, VkExtension, VkFeature, VkLimit, VkProperty};
 use crate::device::subgroup::{self, OpBits, SimdClass, SubgroupRequirement, Tier};
-use crate::device::{Device, DeviceDescription, DevicePolicy, DeviceProfile};
+use crate::device::{Device, DeviceDescription, DeviceProfile};
 use crate::error::{Error, Feature, InputErrorKind};
 use crate::lower::dispatch::LocalSizeForm;
 use crate::lower::select::Plan;
@@ -26,8 +26,8 @@ use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
 use crate::pipeline::testing::{
-    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, profile, typed_module,
-    AssembleError, Scratch,
+    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text,
+    profile, typed_module, AssembleError, Scratch,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
@@ -53,31 +53,14 @@ pub(super) fn wave64() -> DeviceProfile {
     let narrowed = text.replace("\"minSubgroupSize\": 32", "\"minSubgroupSize\": 64");
     assert_ne!(narrowed, text, "the description names minSubgroupSize");
     let desc = DeviceDescription::from_khronos_json(&narrowed, None).expect("description");
-    Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone()
 }
 
-/// The committed `moltenvk-m3` description without `shaderInt64`: a 64-bit ballot is held as two
-/// words.
-fn moltenvk_without_int64() -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(&path).expect("read the MoltenVK description");
-    let cleared = text.replace("\"shaderInt64\": true", "\"shaderInt64\": false");
-    assert_ne!(cleared, text, "the description names shaderInt64");
-    let desc = DeviceDescription::from_khronos_json(&cleared, None).expect("description");
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
-        .expect("device")
-        .profile()
-        .clone();
-    assert!(!p.fields().leaf.int64);
-    p
-}
-
 fn moltenvk() -> DeviceProfile {
-    profile("moltenvk-m3", DevicePolicy::RESIDENT_TABLES).expect("profile")
+    profile("moltenvk-m3").expect("profile")
 }
 
 /// Every word of buffer 0 after one workgroup of local size `local` ran `m` (planned as `plan`)
@@ -91,7 +74,8 @@ fn run_all(plan: &Plan, m: &TypedModule, local: [u32; 3], lanes: SubgroupSize) -
         assert!(matches!(f.loc, PushLoc::Push { .. }), "{f:?}");
         // A zero residual: buffer 0 is bound at its start.
         assert!(
-            matches!(f.field, PushField::SlotBindOffset(_)),
+            super::identity_harness::fills(f.field)
+                || matches!(f.field, PushField::SlotBindOffset(_)),
             "unexpected push field {f:?}"
         );
     }
@@ -108,6 +92,7 @@ fn run_all(plan: &Plan, m: &TypedModule, local: [u32; 3], lanes: SubgroupSize) -
         push,
         spec,
     };
+    let res = super::identity_harness::bind(m, res, &BTreeMap::new());
     let mut outs = Vec::new();
     for order in [Order::Forward, Order::Reverse] {
         let cfg = Config {
@@ -334,17 +319,6 @@ fn simd_kernels_run_direct_at_32_lanes() {
     );
 }
 
-/// Without `shaderInt64` every kernel (the 64-bit ballot as two words) computes the same.
-#[test]
-fn simd_kernels_run_without_int64() {
-    run_kernels(
-        &moltenvk_without_int64(),
-        Tier::Direct,
-        SubgroupSize::W32,
-        &[[32, 1, 1], [64, 1, 1]],
-    );
-}
-
 /// The committed `moltenvk-m3` description without Vulkan's quad class in any stage.
 fn moltenvk_without_quads() -> DeviceProfile {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -353,7 +327,7 @@ fn moltenvk_without_quads() -> DeviceProfile {
     let cleared = text.replace("\"VK_SUBGROUP_FEATURE_QUAD_BIT\",", "");
     assert_ne!(cleared, text, "the description lists the quad class");
     let desc = DeviceDescription::from_khronos_json(&cleared, None).expect("description");
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let p = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();
@@ -537,12 +511,6 @@ fn simd_kernels_compile_or_refuse_with_the_tier() {
                         emulated += 1;
                     }
                 }
-                Err(Error::Unsupported(u)) => match u.feature {
-                    // A value the profile cannot hold (the ballot's 64-bit result) is refused
-                    // while selecting, before the tier.
-                    Feature::Int64Arithmetic => {}
-                    _ => panic!("{stem} {kernel}: {u:?}"),
-                },
                 Err(e) => panic!("{stem} {kernel}: {e}"),
             }
         }
@@ -656,7 +624,7 @@ fn a_device_that_cannot_pin_the_stage_refuses_a_pinned_kernel() {
     );
     let nvk = |text: &str| {
         let desc = DeviceDescription::from_khronos_json(text, None).expect("description");
-        Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+        Device::from_queries(desc)
             .expect("device")
             .profile()
             .clone()
@@ -694,7 +662,7 @@ fn reconvergence_follows_the_profile() {
     assert_eq!(a.reconvergence, Reconvergence::Guaranteed);
     assert!(!a.precision.contains(&PrecisionNote::DeviceReconvergence));
 
-    let pascal = profile("nvidia-pascal-linux", DevicePolicy::RESIDENT_TABLES).expect("profile");
+    let pascal = profile("nvidia-pascal-linux").expect("profile");
     let sg = pascal.fields().subgroup;
     assert!(!sg.maximal_reconvergence && !sg.uniform_control_flow);
     let a = compile(&bc, "simd_vote_k", &pascal).expect("compile");
@@ -708,17 +676,63 @@ fn reconvergence_follows_the_profile() {
     assert!(a.precision.contains(&PrecisionNote::DeviceReconvergence));
 }
 
-/// Float sums record the device's association order.
+/// A `float` sum records the device's association order; a `half` sum, Metal's tree on every
+/// tier, and an integer operation record none.
 #[test]
 fn float_sums_record_their_precision() {
     let Some(bc) = assemble("simd_ops") else {
         return;
     };
     let p = moltenvk();
-    let a = compile(&bc, "simd_half_sum_k", &p).expect("compile");
+    let a = compile(&bc, "simd_sum_k", &p).expect("compile");
     assert!(a.precision.contains(&PrecisionNote::ReductionOrder));
-    let a = compile(&bc, "simd_xor_k", &p).expect("compile");
-    assert!(!a.precision.contains(&PrecisionNote::ReductionOrder));
+    for kernel in ["simd_half_sum_k", "simd_xor_k"] {
+        let a = compile(&bc, kernel, &p).expect("compile");
+        assert!(
+            !a.precision.contains(&PrecisionNote::ReductionOrder),
+            "{kernel}"
+        );
+    }
+}
+
+/// Metal's `half` simdgroup sums and products (`metal2vulkan_devtools::half_simd_reductions`,
+/// measured on an M3 Max) are a tree of rounded `half` operations, in a block every lane executes
+/// and over a mask of lanes, and each subgroup tier computes them: the `Direct` tier at 32 lanes
+/// and the `Cluster32` tier at 64, on the CPU interpreter; the tree held in `f32` (MoltenVK's and
+/// the wave64 profile) and at 16 bits under the 16-bit float controls (NVIDIA's Linux profile).
+#[test]
+fn half_simd_sums_and_products_are_metals_trees() {
+    use metal2vulkan_devtools::half_simd_reductions::{self as h, FULL, MASKED, THREADS};
+    let bc = match llvm_assemble_text(&h::module()) {
+        Ok(b) => b,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the half reductions: {why}"),
+    };
+    let cases: [(&str, u32, fn(u32) -> u32); 2] =
+        [(FULL, THREADS, h::full), (MASKED, 3 * THREADS, h::masked)];
+    let nvidia = profile("nvidia-rtx50-linux").expect("profile");
+    assert!(crate::lower::arith::narrow::half_controls(&nvidia));
+    for (p, lanes) in [
+        (moltenvk(), SubgroupSize::W32),
+        (wave64(), SubgroupSize::W64),
+        (nvidia, SubgroupSize::W32),
+    ] {
+        for (kernel, n, want) in cases {
+            let (plan, m) = typed_module(&bc, kernel, &p).expect("typed module");
+            let got = run_all(&plan, &m, [n, 1, 1], lanes);
+            for (t, w) in (0u32..).zip(&got) {
+                assert_eq!(
+                    *w,
+                    want(t),
+                    "{kernel} thread {t} at {lanes:?}: {w:#010x}, Metal {:#010x}",
+                    want(t)
+                );
+            }
+        }
+    }
 }
 
 /// `gsm2_vertex_quad_permutes`' quad broadcasts and shuffle-xors by a constant lane or mask in
@@ -780,7 +794,7 @@ fn vertex_quads_need_no_quad_operations_in_all_stages() {
         crate::pipeline::testing::description("intel-irisxe-rplp-anv").expect("description");
     assert!(desc.subgroup.quad_operations_in_all_stages);
     desc.subgroup.quad_operations_in_all_stages = false;
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let p = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();
@@ -958,8 +972,8 @@ fn compute_derivatives_with_a_simd_operation_are_refused() {
 
 /// Metal has no simdgroup or quad function of 64-bit integers but the ballot (its `metal_simdgroup`
 /// and `metal_quadgroup` headers enable them for 8- to 32-bit integers, `half`, `float`, and
-/// `double` only), so a call of one is invalid input on every committed profile, never
-/// `Int64Arithmetic` or a subgroup capability.
+/// `double` only), so a call of one is invalid input on every committed profile, never a subgroup
+/// capability.
 #[test]
 fn sixty_four_bit_group_operations_are_not_metal() {
     let text = std::fs::read_to_string(engine_dir().join("store_const.ll")).expect("read");
@@ -1033,7 +1047,7 @@ fn uniform_control_flow_mode_without_maximal_reconvergence() {
         "the description names shaderMaximalReconvergence"
     );
     let desc = DeviceDescription::from_khronos_json(&cleared, None).expect("description");
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let p = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();
@@ -1181,26 +1195,19 @@ fn mask_expected(kernel: &str, n: u32, t: u32) -> u32 {
 }
 
 /// `quad_ballot` and `simd_active_threads_mask` (Apple's `air.quad_ballot` and
-/// `air.simd_active_threads_mask.i64`) give Metal's masks in the `Direct` tier at 32 lanes
-/// (with and without `shaderInt64`) and the `Cluster32` tier at 64, uniform and divergent, in
-/// both scheduling orders.
+/// `air.simd_active_threads_mask.i64`) give Metal's masks in the `Direct` tier at 32 lanes and
+/// the `Cluster32` tier at 64, uniform and divergent, in both scheduling orders.
 #[test]
 fn quad_ballots_and_simd_active_masks_run_in_every_subgroup_tier() {
     let Some(bc) = assemble("simd_masks") else {
         return;
     };
-    let runs: [(DeviceProfile, Tier, SubgroupSize, &[[u32; 3]]); 3] = [
+    let runs: [(DeviceProfile, Tier, SubgroupSize, &[[u32; 3]]); 2] = [
         (
             moltenvk(),
             Tier::Direct,
             SubgroupSize::W32,
             &[[32, 1, 1], [64, 1, 1], [8, 8, 1]],
-        ),
-        (
-            moltenvk_without_int64(),
-            Tier::Direct,
-            SubgroupSize::W32,
-            &[[64, 1, 1]],
         ),
         (
             wave64(),
@@ -1295,7 +1302,7 @@ fn a_fragment_quad_lane_needs_fragment_subgroups_and_no_quad_class() {
     assert!(!lane.contains("GroupNonUniformQuad"), "no quad class");
     let mut desc = crate::pipeline::testing::description("moltenvk-m3").expect("description");
     desc.subgroup.supported_stages = crate::vk::ShaderStageFlags::COMPUTE;
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let p = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();
@@ -1480,13 +1487,13 @@ fn float_group_arithmetic_without_fast_flags_keeps_signed_zeros() {
         ("wave64", wave64(), Tier::Cluster32, Tier::Cluster32),
         (
             "lavapipe",
-            profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile"),
+            profile("lavapipe").expect("profile"),
             Tier::Emulated,
             Tier::Direct,
         ),
         (
             "runtime-floor",
-            profile("runtime-floor", DevicePolicy::RESIDENT_TABLES).expect("profile"),
+            profile("runtime-floor").expect("profile"),
             Tier::Emulated,
             Tier::Emulated,
         ),
@@ -1568,7 +1575,7 @@ fn vertex_lane_reads_past_the_draw_name_no_inactive_lane() {
         ("amd-780m-radv", Tier::Cluster32, SubgroupSize::W64),
         ("nvidia-rtx5080-laptop", Tier::Direct, SubgroupSize::W32),
     ] {
-        let p = profile(stem, DevicePolicy::RESIDENT_TABLES).expect("profile");
+        let p = profile(stem).expect("profile");
         let (a, plan, m) = compile_kept(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert_eq!(plan.simd.1, tier, "{stem}");
@@ -1597,6 +1604,7 @@ fn vertex_lane_reads_past_the_draw_name_no_inactive_lane() {
             push: vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)],
             spec: BTreeMap::new(),
         };
+        let res = super::identity_harness::bind(&m, res, &Default::default());
         for order in [Order::Forward, Order::Reverse] {
             let cfg = Config {
                 workgroups: [n, 1, 1],
@@ -1913,7 +1921,7 @@ fn a_device_without_quad_control_refuses_full_quads() {
     let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
     assert!(!desc.features.contains(&VkFeature::ShaderQuadControl));
     assert!(!desc.extensions.contains(&VkExtension::KhrShaderQuadControl));
-    let without = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let without = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();

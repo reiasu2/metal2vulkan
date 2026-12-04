@@ -60,6 +60,9 @@ fn kernel(
     ComputeCase {
         out_of_bounds: Vec::new(),
         creation_bound: crate::budgets::PIPELINE_CREATION_CEILING,
+        stage_input: None,
+        stage_in_region: None,
+        stage_input_locations: BTreeMap::new(),
         entry: entry.into(),
         constants: FunctionConstantValues::defaults(),
         buffers: if out.is_empty() {
@@ -179,12 +182,13 @@ fn a_read_write_texture_sees_its_own_fenced_write() {
 }
 
 /// Cube and cube-array reads by face and layer, and their size queries (`texture_ops.ll`'s
-/// `cube_faces`), through the runtime: the translator refuses a cube texture argument the kernel
-/// reads by face under the identity domains, the runtime's (`Unsupported{IdentityDomains}`,
-/// `NotImplemented`), so the run is refused before it runs.
+/// `cube_faces`), through the runtime, whose translator samples a sampled cube's element at the
+/// read texel's centre under the identity domains: texel `(0, 0)` of face 3 of the cube, of face 4
+/// of the cube array's cube 1 (its layer 10), each layer `l` holding `(l, l + 0.5, 0, 1)`, then the
+/// cube's width 1, the array's 2 cubes and the cube's level count 1.
 #[cfg(target_os = "linux")]
 #[test]
-fn cube_and_cube_array_face_reads_are_refused_under_the_identity_domains() {
+fn cube_and_cube_array_face_reads_read_their_faces_under_the_identity_domains() {
     let face = |layer: u32| [layer as f32, layer as f32 + 0.5, 0.0, 1.0];
     let faces = |count: u32| -> Vec<f32> { (0..count).flat_map(face).collect() };
     let case = kernel(
@@ -209,16 +213,11 @@ fn cube_and_cube_array_face_reads_are_refused_under_the_identity_domains() {
         [1, 1, 1],
         buffer_output(48),
     );
-    match run(&case, &fixture("texture_ops.ll")) {
-        Err(ExecutorError::NotSupported(crate::check::admission::NotSupported::Product {
-            outcome:
-                crate::engine::Outcome::Unsupported {
-                    reason: crate::engine::UnsupportedReason::NotImplemented,
-                    feature,
-                },
-            ..
-        })) => assert_eq!(feature, "IdentityDomains"),
-        other => panic!("expected the identity domains' refusal: {other:?}"),
+    let expected: Vec<f32> = [face(3), face(10), [1.0, 2.0, 1.0, 0.0]].concat();
+    let bitcode = fixture("texture_ops.ll");
+    for (name, run) in runs() {
+        let run = run(&case, &bitcode).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(run.output, floats(&expected), "{name}");
     }
 }
 
@@ -441,6 +440,9 @@ fn a_runtime_sampler_samples_the_bound_texture() {
             mag_filter: SamplerFilter::Nearest,
             mip_filter: SamplerMipFilter::NotMipmapped,
             normalized_coordinates: true,
+            lod_min_clamp: None,
+            lod_max_clamp: None,
+            bind_lod_clamps: None,
         },
     );
     let bitcode = fixture("sampling.ll");

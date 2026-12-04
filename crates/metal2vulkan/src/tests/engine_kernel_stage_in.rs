@@ -16,8 +16,7 @@
 use std::path::Path;
 
 use crate::budget::{Budget, SPIRV_WORDS};
-use crate::device::profile::BufferAccess;
-use crate::device::{Device, DeviceDescription, DevicePolicy};
+use crate::device::{Device, DeviceDescription};
 use crate::error::{DescriptorError, Error, Feature, LowerFamily, Needs, RuntimeInput};
 use crate::library::{FunctionConstantValues, Library};
 use crate::metal::{AttributeFormat, IndexType, StepFunction};
@@ -27,7 +26,6 @@ use crate::pipeline::descriptor::{
 };
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
     engine_dir, link_and_validate, llvm_assemble, meter, AssembleError,
 };
@@ -54,7 +52,7 @@ fn device(stem: &str) -> Device {
         .join(format!("{stem}.json"));
     let text = std::fs::read_to_string(path).expect("profile");
     let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).expect("device")
+    Device::from_queries(desc).expect("device")
 }
 
 /// A stage-input descriptor: `attributes` as `(index, format, offset, buffer)`, `layouts` as
@@ -110,14 +108,6 @@ fn fetch_descriptor(
     )
 }
 
-fn kslot(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Buffer,
-        index,
-    }
-}
-
 fn inputs(d: &StageInputDescriptor) -> LoweringInputs {
     let mut i = LoweringInputs::new();
     i.stage_input = Some(d.clone());
@@ -156,8 +146,8 @@ fn not_implemented(r: Result<ComputePipeline, Error>, feature: Feature) {
 
 /// A kernel reading a stage input needs the descriptor; one that lacks the attribute or its layout,
 /// or steps every 0th thread, is invalid, and so are a render-stage step and a constant step at a
-/// rate other than 0; an indexed step at a rate other than 1, and a format of the other numeric
-/// class, are not implemented.
+/// rate other than 0. An indexed step at a rate past 1 compiles, as Metal's does (an M3 Max read
+/// its element at rates 2 and 3, job m3-max-68668).
 #[test]
 fn descriptor_refusals_are_typed() {
     let Some(bc) = fixture() else { return };
@@ -223,10 +213,13 @@ fn descriptor_refusals_are_typed() {
         ))
     ));
 
-    not_implemented(
-        fetch(Some(&grid((StepFunction::ThreadPositionInGridXIndexed, 2)))),
-        Feature::KernelStageIn,
-    );
+    for rate in [2, 3] {
+        let indexed = grid((StepFunction::ThreadPositionInGridXIndexed, rate));
+        assert!(
+            fetch(Some(&indexed)).is_ok(),
+            "an indexed step at rate {rate}"
+        );
+    }
     // A vertex stage's step function stops Metal's compute pipeline creation at an assertion, the
     // default per-vertex step of a fresh layout among them.
     for step in [
@@ -389,6 +382,11 @@ fn every_step() -> Vec<StageInputDescriptor> {
             (S::ThreadPositionInGridYIndexed, 1),
             IndexType::UInt32,
         ),
+        fetch_descriptor(
+            (S::ThreadPositionInGridXIndexed, 3),
+            (S::ThreadPositionInGridYIndexed, 2),
+            IndexType::UInt16,
+        ),
         fetch_descriptor((S::Constant, 1), (S::Constant, 1), IndexType::UInt16),
     ]
 }
@@ -410,18 +408,8 @@ fn every_committed_profile_validates_the_fetch() {
     cases.push(("stage_in_region_short", region));
     let mut compiled = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
-        // The `BufferRangeLimit` variant reaches the source and index buffers by device address
-        // where the profile has them.
-        let addressed = p.fields().buffer_access == BufferAccess::Addressed;
-        let variants: &[bool] = if addressed { &[false, true] } else { &[false] };
-        for ((entry, d), &psb) in cases
-            .iter()
-            .flat_map(|c| variants.iter().map(move |v| (c, v)))
-        {
-            let mut i = inputs(d);
-            if psb {
-                i.psb_slots = [1, 2, 4].into_iter().map(kslot).collect();
-            }
+        for (entry, d) in &cases {
+            let i = inputs(d);
             let consts = FunctionConstantValues::defaults();
             let a = match compile_bitcode(
                 &bc,
@@ -434,7 +422,7 @@ fn every_committed_profile_validates_the_fetch() {
             ) {
                 Ok(a) => a,
                 Err(Error::Unsupported(u)) if u.needs != Needs::NotImplemented => continue,
-                Err(e) => panic!("{stem} {entry} psb={psb} {d:?}: {e}"),
+                Err(e) => panic!("{stem} {entry} {d:?}: {e}"),
             };
             link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
             // The artifact lists every fetched attribute with its descriptor entries.
@@ -482,9 +470,6 @@ fn a_kernel_the_stage_in_region_reaches_is_no_replay_variant() {
     let consts = FunctionConstantValues::defaults();
     let mut checked = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
-        if p.fields().buffer_access != BufferAccess::Addressed {
-            continue;
-        }
         for (entry, d) in [
             ("stage_in_fetch", &fetch),
             ("stage_in_region", &region),
@@ -537,11 +522,13 @@ fn a_kernel_the_stage_in_region_reaches_is_no_replay_variant() {
 
 /// A layout of a fixed stride fetches at it whatever stride the encoder binds its buffer with, so
 /// a kernel whose layouts all have one records no `RuntimeFact::StageInStride`. A layout of
-/// `MTLBufferLayoutStrideDynamic` reads the stride its buffer is bound with: the kernel records
-/// `RuntimeFact::StageInStride` for each dynamic layout it reads, and a constant step's layout reads
-/// no stride.
+/// `MTLBufferLayoutStrideDynamic` that steps by thread position reads the stride its buffer is
+/// bound with, which the encoder pushes: the kernel records `RuntimeFact::StageInStride` of each
+/// such layout it reads, 1 and 2, and none of its constant step's, 3, which reads no stride. Before
+/// the identity domains took that encoder value, the pipeline was their typed refusal naming
+/// `StageInStride(1)`.
 #[test]
-fn a_dynamic_layout_records_its_stride_and_a_fixed_one_none() {
+fn a_fixed_layout_records_no_stride_and_a_dynamic_one_records_its_own() {
     let Some(bc) = fixture() else { return };
     let mut d = fetch_descriptor(
         (StepFunction::ThreadPositionInGridX, 1),
@@ -549,21 +536,24 @@ fn a_dynamic_layout_records_its_stride_and_a_fixed_one_none() {
         IndexType::UInt16,
     );
     let dev = device("moltenvk-m3");
-    let strides = |d: &StageInputDescriptor| -> Vec<u32> {
-        let pipe = pipeline(&dev, &bc, "stage_in_fetch", Some(d)).expect("pipeline");
-        pipe.dependencies
-            .iter()
+    let strides = |pipe: &ComputePipeline| {
+        let mut layouts: Vec<u32> = (pipe.dependencies.iter())
             .filter_map(|f| match f.fact {
                 RuntimeFact::StageInStride { layout } => Some(layout),
                 _ => None,
             })
-            .collect()
+            .collect();
+        layouts.sort_unstable();
+        layouts.dedup();
+        layouts
     };
-    assert!(strides(&d).is_empty(), "fixed strides");
+    let pipe = pipeline(&dev, &bc, "stage_in_fetch", Some(&d)).expect("fixed strides");
+    assert!(strides(&pipe).is_empty(), "fixed strides");
     for layout in [1, 2, 3] {
         d.layouts.get_mut(&layout).expect("layout").stride = None;
     }
-    assert_eq!(strides(&d), [1, 2], "dynamic strides");
+    let pipe = pipeline(&dev, &bc, "stage_in_fetch", Some(&d)).expect("dynamic strides");
+    assert_eq!(strides(&pipe), [1, 2], "dynamic strides");
 }
 
 /// A step by thread position at any rate or through the index buffer reads the stage-in region,
@@ -575,6 +565,7 @@ fn a_step_by_thread_position_records_the_region() {
     for x in [
         (StepFunction::ThreadPositionInGridX, 2),
         (StepFunction::ThreadPositionInGridXIndexed, 1),
+        (StepFunction::ThreadPositionInGridXIndexed, 2),
         (StepFunction::ThreadPositionInGridX, 1),
     ] {
         let d = fetch_descriptor(x, (StepFunction::Constant, 0), IndexType::UInt16);

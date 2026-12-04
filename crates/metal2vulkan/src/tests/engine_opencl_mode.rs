@@ -20,7 +20,7 @@ use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::testing::AssembleError;
 use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 
-use super::engine_argument_tables::device;
+use crate::pipeline::testing::device;
 
 /// `__kernel void k(__global const float *a, __global float *c, __local float *tmp,
 /// __constant uint *n)`: `tmp[l] = a[i]`, a barrier, `c[i] = tmp[l] + get_global_offset(0) +
@@ -215,6 +215,44 @@ attributes #3 = { nounwind willreturn }\n\
 !4 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture1d_array<unknown, read>\", !\"air.arg_name\", !\"b\"}\n\
 !5 = !{i32 2, !\"air.texture\", !\"air.location_index\", i32 2, i32 1, !\"air.write\", !\"air.arg_type_name\", !\"texture1d<unknown, write>\", !\"air.arg_name\", !\"w\"}\n\
 !6 = !{i32 3, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"int\", !\"air.arg_name\", !\"o\"}\n\
+!7 = !{i32 2, i32 9, i32 0}\n\
+!8 = !{!\"Metal\", i32 1, i32 1, i32 0}\n";
+
+/// `__kernel void lr(__read_only image1d_t a, __read_only image1d_array_t b, __global float4 *o)`:
+/// `o[0] = read_imagef(a, 2)` and `o[1] = read_imagef(b, (int2)(1, 1))`, in the shape the OpenCL
+/// compiler writes them (macOS 27.0.1).
+const LINE_READS: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n\
+target triple = \"air64_v29-apple-macosx27.0.0\"\n\
+define void @__entry_lr(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2) #0 {\n\
+entry:\n\
+  tail call fastcc void @lr(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2)\n\
+  ret void\n}\n\
+define internal fastcc void @lr(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %o) #1 {\n\
+entry:\n\
+  %rs = tail call ptr addrspace(2) @air.get_read_sampler() #2\n\
+  %ra = tail call { <4 x float>, i8 } @air.read_texture_1d.v4f32(ptr addrspace(1) %a, ptr addrspace(2) %rs, i32 2, i32 0, i32 1) #2\n\
+  %ta = extractvalue { <4 x float>, i8 } %ra, 0\n\
+  %rb = tail call { <4 x float>, i8 } @air.read_texture_1d_array.v4f32(ptr addrspace(1) %b, ptr addrspace(2) %rs, i32 1, i32 1, i32 0, i32 1) #2\n\
+  %tb = extractvalue { <4 x float>, i8 } %rb, 0\n\
+  store <4 x float> %ta, ptr addrspace(1) %o, align 16\n\
+  %o1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %o, i64 1\n\
+  store <4 x float> %tb, ptr addrspace(1) %o1, align 16\n\
+  ret void\n}\n\
+declare ptr addrspace(2) @air.get_read_sampler() #2\n\
+declare { <4 x float>, i8 } @air.read_texture_1d.v4f32(ptr addrspace(1), ptr addrspace(2), i32, i32, i32) #2\n\
+declare { <4 x float>, i8 } @air.read_texture_1d_array.v4f32(ptr addrspace(1), ptr addrspace(2), i32, i32, i32, i32) #2\n\
+attributes #0 = { nounwind }\n\
+attributes #1 = { nounwind }\n\
+attributes #2 = { nounwind readonly willreturn }\n\
+!air.kernel = !{!0}\n\
+!air.version = !{!7}\n\
+!air.language_version = !{!8}\n\
+!0 = !{ptr @__entry_lr, !1, !2}\n\
+!1 = !{}\n\
+!2 = !{!3, !4, !5}\n\
+!3 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture1d<unknown, read>\", !\"air.arg_name\", !\"a\"}\n\
+!4 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture1d_array<unknown, read>\", !\"air.arg_name\", !\"b\"}\n\
+!5 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_type_align_size\", i32 16, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"o\"}\n\
 !7 = !{i32 2, i32 9, i32 0}\n\
 !8 = !{!\"Metal\", i32 1, i32 1, i32 0}\n";
 
@@ -660,6 +698,152 @@ fn an_opencl_mode_kernel_binds_its_1d_images_as_2d_textures() {
     }
 }
 
+/// Under the identity domains a kernel of OpenCL mode reads each 1D image as the 2D texture Apple's
+/// OpenCL binds for it, with no `RuntimeFact::OpenClLineTexture` and no variant: `__entry_lr`
+/// compiles and passes L3 on every profile the identity domains derive, its images the sampled
+/// float 2D and 2D-array classes' elements. On the CPU interpreter, over a 2D texture of 4 × 1 at
+/// element 3 and a 2D array of 4 × 1 and two layers at element 5, `o[0]` is texel 2 of the
+/// first's row and `o[1]` texel 1 of the second's layer 1. A 1D texture bound there is the
+/// consumer's refusal (the runtime's `Gap::OpenClLineTexture`).
+#[test]
+fn an_opencl_mode_kernels_1d_images_read_their_2d_textures_under_the_identity_domains() {
+    use super::engine_word_phases::{bounds_word, identity_profiles, slot_word, ZERO_UNMAPPED};
+    use crate::lower::dispatch::region_bytes;
+    use crate::pipeline::interface::PushLoc;
+    use crate::pipeline::link::{link, LinkInputs};
+    use crate::pipeline::sym::{
+        HandleClass, ImageAccess, ImageDim, ImageHandleClass, PushField, ResourceKind, SampledType,
+        SlotClass, StorageFormatClass,
+    };
+    use crate::pipeline::testing::{compile_kept_with, link_and_validate};
+    use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Resources};
+    const OUT: u64 = 0x2_0000_0000;
+    const A: u32 = 3;
+    const B: u32 = 5;
+    // The output buffer's index, past the three hidden buffers an OpenCL-mode kernel takes first.
+    const HIDDEN: u32 = 3;
+    let bitcode = match metal2vulkan_devtools::llvm_assemble_text(LINE_READS) {
+        Ok(b) => b,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
+    };
+    let mut inputs = LowerInputs::new();
+    inputs.open_cl_mode = true;
+    let profiles = identity_profiles();
+    assert!(
+        !profiles.is_empty(),
+        "no profile the identity domains derive"
+    );
+    let class = |arrayed| {
+        ResourceKind::Heap(HandleClass::Image(ImageHandleClass {
+            dim: ImageDim::D2,
+            arrayed,
+            multisampled: false,
+            sampled_type: SampledType::Float,
+            depth_compare: false,
+            access: ImageAccess::Sampled,
+            format: StorageFormatClass::NotStorage,
+        }))
+    };
+    let texel = |layer: u32, x: u32| {
+        [
+            100.0 * layer as f32 + x as f32 + 0.5,
+            10.0 + x as f32,
+            20.0,
+            -1.0,
+        ]
+        .map(f32::to_bits)
+    };
+    for (stem, p) in profiles {
+        let (a, plan, module) = compile_kept_with(&bitcode, "__entry_lr", &p, &inputs)
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        assert!(a.facts.contains(&RuntimeFact::OpenClMode), "{stem}");
+        assert!(
+            !(a.facts.iter()).any(|f| matches!(f, RuntimeFact::OpenClLineTexture { .. })),
+            "{stem}: {:?}",
+            a.facts
+        );
+        let linked =
+            link(&[&a], &LinkInputs::standalone(), &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let mut sampled: Vec<_> = (linked.table.bindings.iter())
+            .filter(|(_, b)| **b == (1, 0))
+            .map(|(s, _)| s.kind)
+            .collect();
+        sampled.sort();
+        let mut want = vec![class(false), class(true)];
+        want.sort();
+        assert_eq!(sampled, want, "{stem}: the sampled classes");
+        let (Some(plane), Some(array)) = (
+            (linked.table.bindings.keys()).find(|s| s.kind == class(false)),
+            (linked.table.bindings.keys()).find(|s| s.kind == class(true)),
+        ) else {
+            panic!("{stem}: the classes' slots");
+        };
+        let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+        for f in &plan.push.fields {
+            let PushLoc::Push { offset } = f.loc else {
+                panic!("{stem}: {f:?} spilled");
+            };
+            let o = offset as usize;
+            match f.field {
+                PushField::SlotGuestBase(s) => {
+                    let word = match (s.class, s.index) {
+                        (SlotClass::Texture, 0) => u64::from(A),
+                        (SlotClass::Texture, 1) => u64::from(B),
+                        (SlotClass::Buffer, HIDDEN) => slot_word(OUT),
+                        _ => panic!("{stem}: unexpected slot {s:?}"),
+                    };
+                    push[o..o + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                PushField::SlotBounds(_) => push[o..o + 8].copy_from_slice(&bounds_word(32, 0)),
+                PushField::ZeroAddress => {
+                    push[o..o + 8].copy_from_slice(&ZERO_UNMAPPED.to_le_bytes())
+                }
+                PushField::DispatchRegion => {
+                    let region = region_bytes([0; 3], [1; 3], [1; 3]).expect("packs");
+                    push[o..o + 32].copy_from_slice(&region);
+                }
+                other => panic!("{stem}: unexpected push field {other:?}"),
+            }
+        }
+        let mut images: Vec<Image> = (0..A)
+            .map(|e| Image::new(*plane, [1, 1, 1], 1, 1, 1).at_element(e))
+            .collect();
+        let mut line = Image::new(*plane, [4, 1, 1], 1, 1, 1).at_element(A);
+        line.texels = (0..4).map(|x| texel(0, x)).collect();
+        images.push(line);
+        images.extend((0..B).map(|e| Image::new(*array, [1, 1, 1], 1, 1, 1).at_element(e)));
+        let mut lines = Image::new(*array, [4, 1, 1], 2, 1, 1).at_element(B);
+        lines.texels = (0..2)
+            .flat_map(|l| (0..4).map(move |x| texel(l, x)))
+            .collect();
+        images.push(lines);
+        let res = Resources {
+            buffers: vec![Buffer {
+                slot: None,
+                address: Some(OUT),
+                bytes: vec![0xA5; 32],
+            }],
+            push,
+            spec: std::collections::BTreeMap::from(crate::pipeline::threadgroup_constants([
+                1, 1, 1,
+            ])),
+        };
+        let (got, _) = run_with_images(&module, &Config::default(), res, images)
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let want: Vec<u8> = [texel(0, 2), texel(1, 1)]
+            .iter()
+            .flatten()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(got.buffers[0], want, "{stem}");
+    }
+}
+
 /// `__kernel void vsh(__global const float *a, __global half *o)`: `vstore_half_rtz(a[i], i, o)`,
 /// and `__kernel void trunc(__global const float *a, __global half *o)`: `o[i] = (half)a[i]`, for
 /// `i = get_global_id(0)`, in the shape the OpenCL compiler writes them.
@@ -900,18 +1084,11 @@ fn control_barriers(words: &[u32]) -> Vec<(u32, u32, u32, bool)> {
         .collect()
 }
 
-/// Every committed profile's device under the runtime's policy (`DevicePolicy::default`), by
-/// stem; one the policy refuses is left out.
+/// Every committed profile's device, by stem; one `Device::from_queries` refuses is left out.
 fn runtime_devices() -> Vec<(String, crate::device::Device)> {
     crate::metal::format::tests::committed_descriptions()
         .into_iter()
-        .filter_map(|(stem, desc)| {
-            let policy = crate::device::DevicePolicy::default();
-            Some((
-                stem,
-                crate::device::Device::from_queries(desc, policy).ok()?,
-            ))
-        })
+        .filter_map(|(stem, desc)| Some((stem, crate::device::Device::from_queries(desc).ok()?)))
         .collect()
 }
 
@@ -1036,97 +1213,5 @@ fn an_opencl_mode_simdgroup_barrier_keeps_metals_flags() {
             .map(|(_, _, storage, _)| storage)
             .collect();
         assert_eq!(storage, [0x100], "OpenCL mode {open_cl_mode}");
-    }
-}
-
-/// The barriers our own passes write keep Metal's flags while the program's are read as OpenCL's.
-/// Specialization writes no `air.wg.barrier` before it reads the program's flags (an asynchronous
-/// copy's wait is a simdgroup barrier); the lockstep pass writes its own after specialization, in
-/// Metal's `mem_flags`, where it runs: under the resident-table domains, here on the 780M's
-/// profile. The kernel holds barriers of `CLK_LOCAL_MEM_FENCE`, `CLK_GLOBAL_MEM_FENCE` and both,
-/// then stores to its `__local` slot again right before it reads it: two threads of one simdgroup
-/// share a slot in a threadgroup narrower than 32, and no barrier orders that pair, so the pass
-/// inserts one. In the ordered entry each barrier the program wrote orders what OpenCL's flags name,
-/// and each the pass inserted what its operand names in Metal's `mem_flags`, threadgroup memory
-/// among it.
-#[test]
-fn an_opencl_mode_kernel_keeps_the_flags_of_the_barriers_we_insert() {
-    use crate::air::intrinsics::{AirIntrinsic, MemFlags, Sync};
-    use crate::air::ir::{Callee, Const, InstKind, Value};
-    use crate::device::DevicePolicy;
-    use crate::library::FunctionConstantValues;
-    use crate::pipeline::compile::{specialized_bitcode_entry, EntryRef};
-    use crate::pipeline::testing::{meter, profile};
-    let calls = format!(
-        "{}  store float 2.000000e+00, ptr addrspace(3) %pt, align 4\n",
-        wrapper_calls(&[1, 2, 3])
-    );
-    let text = barrier_kernel(&calls, BARRIER_TWO_OPERANDS);
-    let bitcode = match metal2vulkan_devtools::llvm_assemble_text(&text) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    };
-    let p = profile("amd-780m-radv", DevicePolicy::RESIDENT_TABLES).expect("the 780M's profile");
-    let mut inputs = LowerInputs::new();
-    inputs.open_cl_mode = true;
-    let consts = FunctionConstantValues::defaults();
-    let entry = specialized_bitcode_entry(
-        &bitcode,
-        EntryRef::Name("__entry_b"),
-        (&consts, &[], &inputs),
-        &p,
-        &mut meter(),
-    )
-    .expect("the ordered entry");
-    let body = (entry.module.func(entry.func))
-        .and_then(|f| f.body.as_ref())
-        .expect("the entry's body");
-    let (mut program, mut inserted) = (Vec::new(), Vec::new());
-    for (id, inst) in body.insts.iter() {
-        let InstKind::Call(call) = &inst.kind else {
-            continue;
-        };
-        let Callee::Air {
-            op: AirIntrinsic::Sync(Sync::Barrier { flags, .. }),
-            ..
-        } = call.callee
-        else {
-            continue;
-        };
-        let raw = match call.args.first() {
-            Some(Value::Const(c)) => match entry.module.consts().get(*c).map(|k| &k.value) {
-                Some(Const::Int(v)) => *v,
-                other => panic!("flags {other:?}"),
-            },
-            other => panic!("flags {other:?}"),
-        };
-        if entry.lockstep.inserted(id) {
-            inserted.push((raw, flags));
-        } else {
-            program.push((raw, flags));
-        }
-    }
-    let local = MemFlags {
-        threadgroup: true,
-        ..MemFlags::default()
-    };
-    let global = MemFlags {
-        device: true,
-        ..MemFlags::default()
-    };
-    let both = MemFlags {
-        device: true,
-        threadgroup: true,
-        ..MemFlags::default()
-    };
-    assert_eq!(program, [(1, local), (2, global), (3, both)]);
-    assert!(!inserted.is_empty(), "the lockstep pass inserted nothing");
-    for (raw, flags) in inserted {
-        assert_eq!(Some(flags), MemFlags::from_raw(raw), "an inserted barrier");
-        assert!(flags.threadgroup, "an inserted barrier: {flags:?}");
     }
 }

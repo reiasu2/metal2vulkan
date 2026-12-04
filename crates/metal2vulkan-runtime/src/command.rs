@@ -3,6 +3,7 @@
 
 use crate::alias::{Aliased, Marks, Placement};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
+use crate::capture;
 use crate::coherence::{self, Ranges};
 use crate::complete::Completion;
 use crate::counters::{Metric, Stage, Tally};
@@ -11,8 +12,9 @@ use crate::error::{Error, Refusal};
 use crate::event::{Event, EventInner};
 use crate::fault::DeviceFault;
 use crate::fence::Fences;
+use crate::handed::Handed;
 use crate::hazard::{Access, Hazards};
-use crate::kept::{Lent, Objects};
+use crate::kept::{Handle, Lent, Objects};
 use crate::memory::Block;
 use crate::over::{self, Overs, Reached};
 use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
@@ -21,7 +23,7 @@ use crate::record::{self, Reach, Recorder};
 use crate::render::RenderPipelineState;
 use crate::ring::{Placed, Writes};
 use crate::sampler::SamplerState;
-use crate::texture::{Image, OverCopy, Texture, TextureInner, TextureObject};
+use crate::texture::{Attachment, Image, OverCopy, Texture, TextureInner, TextureObject};
 use crate::times::{self, Pair, Times};
 use crate::visibility::{Queries, Query};
 use ash::vk;
@@ -211,8 +213,8 @@ pub(crate) enum Owed {
     Unbound,
     /// A dispatch over a Private arena records a piece after its first.
     ArenaPiece,
-    /// A memory barrier was asked for, a block was released to another API, or a concurrent
-    /// encoder began after commands that touched anything.
+    /// A memory barrier was asked for, or a concurrent encoder began after commands that touched
+    /// anything.
     Other,
 }
 
@@ -247,12 +249,12 @@ pub(crate) struct Building {
     stamps: Option<Pair>,
     /// A barrier owed before the next command, by the first of its causes in [`Owed`]'s order: an
     /// encoder that wrote ended, a memory barrier was asked for, a dispatch wrote through an
-    /// address outside its resources, a render pass ended, or a block was released to another
-    /// API. The segment's own end barrier pays it too.
+    /// address outside its resources, or a render pass ended. The segment's own end barrier pays
+    /// it too.
     owed: Option<Owed>,
-    /// The barrier owed orders a render pass ([`Building::owe_pass`]) or a release
-    /// ([`Building::release_command`]) before what follows it: it reaches every later command
-    /// ([`Reach::Commands`]), whatever the command that pays it names.
+    /// The barrier owed orders a render pass ([`Building::owe_pass`]) before what follows it: it
+    /// reaches every later command ([`Reach::Commands`]), whatever the command that pays it
+    /// names.
     owed_all: bool,
     /// A dispatch wrote since the last barrier that reached indirect argument reads: a barrier
     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
@@ -287,7 +289,7 @@ pub(crate) struct Building {
 /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
 ///
 /// Every pipeline, compute and graphics, has the device's one layout and its one push range of
-/// [`PUSH_STAGES`](crate::pipeline::PUSH_STAGES), so a push stays across pipeline binds and both
+/// [`PUSH_STAGES`], so a push stays across pipeline binds and both
 /// bind points until the next one: a dispatch or a draw whose push bytes are already there
 /// records none, as a Metal argument set once stays bound for the commands after it.
 #[derive(Default)]
@@ -423,11 +425,11 @@ pub(crate) struct Segment {
     /// upload that leads its submission takes the copies back owed to them by writes submitted
     /// before it (`crate::over::ManagedOvers`).
     pub(crate) managed_reached: Vec<Arc<BufferInner>>,
-    /// The images of the Direct3D 11 planes its commands use (`Device::import_d3d11_surface`, on
-    /// Windows): the `vkQueueSubmit2` that carries it acquires them from
-    /// `VK_QUEUE_FAMILY_EXTERNAL` at its start and releases them to it at its end, before its
-    /// signals (`crate::submit::parts`).
-    pub(crate) planes: Vec<Arc<Image>>,
+    /// What its commands use of memory another API shares (`crate::handed`): the
+    /// `vkQueueSubmit2` part that carries it acquires each from the other API's queue family at
+    /// its start and releases it to that family at its end, before its signals
+    /// (`crate::submit::parts`).
+    pub(crate) handed: Vec<Handed>,
     /// The checks at its head and its writes of heap placements with links (`crate::alias`),
     /// where it has any: staged, a command buffer of moves leads it where the checks find one
     /// owed.
@@ -771,13 +773,16 @@ impl CommandBuffer {
         if work.closed() {
             return Err(Error::Quiesced);
         }
-        // With commands or none, it captures the Managed buffers' ranges named since the last
-        // capture, at its number in the commit order (`crate::capture`). A commit that fails
-        // after its capture leaves the copy-in at that number.
-        self.state().open()?;
-        let mut work = match work.lost() {
-            true => work,
-            false => core.work.capture(&core, work)?,
+        // With commands or none, it captures the ranges named and not yet taken of the Managed
+        // buffers its encoders name, at its number in the commit order (`crate::capture`). A
+        // commit that fails after its capture leaves the copy-in at that number.
+        let mut work = {
+            let mut state = self.state();
+            let kept = &state.open()?.gpu.kept;
+            match work.lost() {
+                true => work,
+                false => core.work.capture(&core, work, &capture::Names::of(kept))?,
+            }
         };
         let mut state = self.state();
         state.open()?;
@@ -881,13 +886,12 @@ impl CommandBuffer {
     /// for one completed or ended, its own handler's command buffer among them, where Metal's
     /// call never returns (Metal's wait is for the command buffer's completion handlers too, the
     /// one it is called from among them). Elsewhere it waits for the command buffer's completed
-    /// handlers to return, as Metal's does: on an Apple M3 Max (macOS 27.0.1, job m3-max-75735), a
-    /// thread that held a lock across the commit and `waitUntilCompleted`, with the command
-    /// buffer's completed handler taking that lock, did not return within 10 s, and the same
-    /// program without the handler's lock ended in 15 to 69 ms. They run on the device's one
-    /// completion thread, which runs every queue's completed handlers and listeners in turn: a
-    /// handler or listener of any queue that runs before them and waits for a lock this call's
-    /// thread holds never lets the call return.
+    /// handlers to return, as Metal's does: on an Apple M3 Max (macOS 27.0.1), a thread that held a
+    /// lock across the commit and `waitUntilCompleted`, with the command buffer's completed handler
+    /// taking that lock, did not return within 10 s, and the same program without the handler's
+    /// lock ended in 15 to 69 ms. They run on the device's one completion thread, which runs every
+    /// queue's completed handlers and listeners in turn: a handler or listener of any queue that
+    /// runs before them and waits for a lock this call's thread holds never lets the call return.
     ///
     /// Err: [`Refusal::InScheduledHandler`] in a scheduled handler; [`Refusal::WaitOnOwnThread`]
     /// in a completed handler or a listener of its device for one not yet completed or ended.
@@ -1002,6 +1006,15 @@ impl CommandBuffer {
     /// writes no timestamp.
     pub fn gpu_end_time(&self) -> u64 {
         self.state().times.gpu_end
+    }
+
+    /// For the device tests: the address of each buffer a commit now would look up among the
+    /// Managed ranges named (`crate::capture::Names::addresses`), in the order it looks them up.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn capture_lookups(&self) -> Vec<usize> {
+        let mut state = self.state();
+        let open = state.open().expect("an open command buffer");
+        capture::Names::of(&open.gpu.kept).addresses().collect()
     }
 
     /// For the device tests: records commands into the current segment with `f`, and keeps each
@@ -1121,6 +1134,21 @@ impl Building {
     /// it gets none, counts it untimed.
     fn begin(&mut self) -> Result<vk::CommandBuffer, Error> {
         let core = self.device.core();
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        {
+            let ordering = Ordering::Relaxed;
+            let fail = |left: u32| left.checked_sub(1);
+            if core
+                .fail_begins
+                .try_update(ordering, ordering, fail)
+                .is_ok()
+            {
+                return Err(Error::Vulkan {
+                    call: "vkBeginCommandBuffer",
+                    result: vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                });
+            }
+        }
         let recorder = match self.gpu.recorder.take() {
             Some(recorder) => recorder,
             None => core.recorders.take(&core.device)?,
@@ -1189,15 +1217,15 @@ impl Building {
         }
     }
 
-    /// Starts a new segment after the last one. A segment that signals passes its Direct3D 11
-    /// planes on: one kept after the signal is kept for the command that splits
+    /// Starts a new segment after the last one. A segment that signals passes what it hands over
+    /// on: one kept after the signal is kept for the command that splits
     /// ([`keep_texture`](Self::keep_texture)).
     fn split(&mut self) -> Result<(), Error> {
         self.close(&[], None)?;
         let last = self.last();
         let mut next = Segment::default();
         if !last.signals.is_empty() {
-            next.planes.clone_from(&last.planes);
+            next.handed.clone_from(&last.handed);
         }
         self.gpu.segments.push(next);
         Ok(())
@@ -1260,6 +1288,22 @@ impl Building {
         self.args_unordered = false;
         self.hazards().clear();
         Ok(command)
+    }
+
+    /// Makes the current segment the next command's, a new one where the last signals, and
+    /// begins its command buffer where it has none, what is owed left owed: called before a
+    /// command marks what it does in its segment ([`managed_reach`], [`wrote_managed`],
+    /// [`wrote_texture_managed`]), so the marks are those of the segment that runs it, and a
+    /// command buffer that cannot begin fails the command before it marks or takes anything.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    ///
+    /// [`managed_reach`]: Self::managed_reach
+    /// [`wrote_managed`]: Self::wrote_managed
+    /// [`wrote_texture_managed`]: Self::wrote_texture_managed
+    pub(crate) fn open_segment(&mut self) -> Result<(), Error> {
+        self.current()?;
+        Ok(())
     }
 
     /// The current segment's command buffer, begun where it has none. Commands after a signal go
@@ -1421,21 +1465,6 @@ impl Building {
     pub(crate) fn owe_pass(&mut self) {
         self.owe(Owed::PassEnd);
         self.owed_all = true;
-    }
-
-    /// The current segment's command buffer, for a release of a block to another API's queue
-    /// family, which the caller records next. A release's own barrier orders every earlier
-    /// command before it, and nothing after it: Vulkan ignores its second scope, and only a
-    /// barrier from every stage waits for it (`VK_PIPELINE_STAGE_ALL_COMMANDS_BIT`, the queue
-    /// family ownership transfer). So the barrier that orders it before later commands is owed,
-    /// as a render pass's is ([`owe_pass`](Self::owe_pass)): recorded first by the segment's next
-    /// command, reaching every later command, or paid by the segment's end barrier where none
-    /// follows.
-    pub(crate) fn release_command(&mut self) -> Result<vk::CommandBuffer, Error> {
-        let command = self.current()?;
-        self.owe(Owed::Other);
-        self.owed_all = true;
-        Ok(command)
     }
 
     /// Whether the next command opens a command buffer of the segments: the last segment has
@@ -1616,9 +1645,30 @@ impl Building {
     }
 
     /// Keeps `buffer`, with its block and its device copy where it has one, until the command
-    /// buffer retires.
+    /// buffer retires. A block another API shares is handed over by the current segment's
+    /// submission part too ([`Segment::handed`]).
     pub(crate) fn keep(&mut self, buffer: &Buffer) {
-        self.gpu.kept.buffers.hold(buffer);
+        if self.gpu.kept.buffers.hold(buffer) {
+            self.name_managed(BufferObject::object(buffer));
+        }
+        self.hand_block(buffer.held().0);
+    }
+
+    /// Lists `buffer`, kept now for the first time by itself or through a texture over it, among
+    /// those the commit looks up for ranges named (`ByKind::managed`) where it is a Managed buffer
+    /// with a device copy.
+    fn name_managed(&mut self, buffer: &Arc<BufferInner>) {
+        if buffer.held().1.is_some() {
+            (self.gpu.kept.managed).push(<Buffer as Handle>::address_of(buffer));
+        }
+    }
+
+    /// Adds `block` to the current segment's hand-overs where another API shares it
+    /// ([`Segment::handed`]).
+    fn hand_block(&mut self, block: &Arc<Block>) {
+        if block.memory.handed_family().is_some() {
+            Handed::Block(Arc::clone(block)).keep(&mut self.last().handed);
+        }
     }
 
     /// Keeps `buffer` as [`keep`](Self::keep) does, and lends it for a binding slot: no count
@@ -1632,9 +1682,14 @@ impl Building {
         {
             self.buffer_lends += 1;
         }
+        self.hand_block(buffer.held().0);
         // SAFETY: the caller uses the borrow only before the commit, and the lists are cleared
         // only once the command buffer retired.
-        unsafe { self.gpu.kept.buffers.keep(buffer) }
+        let (lent, first) = unsafe { self.gpu.kept.buffers.keep_first(buffer) };
+        if first {
+            self.name_managed(BufferObject::object(buffer));
+        }
+        lent
     }
 
     /// Keeps an execution's layout and preprocess region until the command buffer retires.
@@ -1655,8 +1710,10 @@ impl Building {
         self.pushed = Pushed::default();
     }
 
-    /// Keeps `block` until the command buffer retires.
+    /// Keeps `block` until the command buffer retires, handed over by the current segment's
+    /// submission part where another API shares it ([`Segment::handed`]).
     pub(crate) fn keep_block(&mut self, block: &Arc<Block>) {
+        self.hand_block(block);
         let blocks = &mut self.gpu.blocks;
         if !blocks.iter().rev().any(|kept| Arc::ptr_eq(kept, block)) {
             blocks.push(Arc::clone(block));
@@ -1667,6 +1724,15 @@ impl Building {
     /// buffer retires: one count at the recording's first dispatch of it, none at a later one.
     pub(crate) fn hold_variant(&mut self, variant: &Arc<Listed>) {
         self.gpu.kept.variants.hold(variant);
+    }
+
+    /// Keeps the texture's view of `attachment`, which a pass renders through, until the command
+    /// buffer retires: one count at the recording's first pass through it, none at a later one.
+    /// A texture evicts only a view no command buffer keeps (`crate::texture::AttachmentView`).
+    pub(crate) fn hold_attachment_view(&mut self, attachment: &Attachment) {
+        if let Some(view) = &attachment.held {
+            self.gpu.kept.attachment_views.hold(view);
+        }
     }
 
     /// Keeps `content`, a kernel's variant that a dispatch runs, until the command buffer
@@ -1702,14 +1768,17 @@ impl Building {
     }
 
     /// Keeps `texture` until the command buffer retires, as Metal's command buffer retains every
-    /// object its encoders bind: each object once, a view apart from its parent. A Direct3D 11
-    /// plane's image is kept by the current segment too, whose `vkQueueSubmit2` hands it over
-    /// ([`Segment::planes`]).
+    /// object its encoders bind: each object once, a view apart from its parent. What of it lies
+    /// in memory another API shares is kept by the current segment too, whose `vkQueueSubmit2`
+    /// part hands it over ([`Segment::handed`]).
     pub(crate) fn keep_texture(&mut self, texture: &Texture) {
         if self.gpu.kept.textures.hold(texture) {
             self.gpu.managed |= texture.managed_over().is_some();
+            if let Some(buffer) = texture.over_buffer() {
+                self.name_managed(buffer);
+            }
         }
-        texture.keep_plane(&mut self.last().planes);
+        texture.keep_handed(&mut self.last().handed);
     }
 
     /// Keeps `texture` as [`keep_texture`](Self::keep_texture) does, and lends it for a binding

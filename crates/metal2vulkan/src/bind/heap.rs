@@ -22,8 +22,6 @@
 //! - [`storage_conversions`]: the aliases a storage access through a handle converts by (an 8-bit
 //!   sRGB texture's UNORM twin, a blue-first texture's RGBA-order twin), where the handle carries
 //!   the texture's class and red-blue order.
-//! - The bits of `SpecKey::HeapRawTextures` ([`HELD`], [`FILTERED`]) and of
-//!   `SpecKey::HeapNanFamilies` ([`NAN_SIXTEEN`], [`NAN_WIDE`], [`NAN_SMALL`], [`NAN_OTHER`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,10 +59,10 @@ fn bind_error(e: Error) -> BindError {
 pub(crate) enum Fit {
     /// The member is an element of the class's array.
     Holds,
-    /// An unswizzled texture of a form a heap reads (`ExtendedRange::HEAP_READ`, not sparse) in a
-    /// sampled float class: the class's array holds its neutral, and the unsigned integer class
-    /// of its shape holds its raw texels, which a function's read decodes by the form its
-    /// handle's class index names. A stage that samples heap textures does not read it so.
+    /// An unswizzled texture of a form a heap reads (`ExtendedRange::HEAP_READ`) in a sampled
+    /// float class: the class's array holds its neutral, and the unsigned integer class of its
+    /// shape holds its raw texels, which a function's read decodes by the form its handle's class
+    /// index names. A stage that samples heap textures does not read it so.
     Raw,
     /// It fits in everything but its numeric type.
     NumericType,
@@ -218,49 +216,21 @@ fn member_texel_view(
     Ok(m.format)
 }
 
-/// Whether a member of facts `shape` is a texture a heap reads by its raw texels: an unswizzled,
-/// not sparse texture of one sample, of a form of `ExtendedRange::HEAP_READ`.
+/// Whether a member of facts `shape` is a texture a heap reads by its raw texels: an unswizzled
+/// texture of one sample, of a form of `ExtendedRange::HEAP_READ`.
 pub(crate) fn raw_held(shape: &TextureShape) -> bool {
     let TextureShape::Texture {
         pixel_format,
         swizzle,
-        sparse,
         sample_count,
         ..
     } = *shape;
-    !sparse
-        && sample_count <= 1
+    sample_count <= 1
         && swizzle.is_default()
         && crate::metal::format::ExtendedRange::of(pixel_format)
             .and_then(crate::metal::format::ExtendedRange::heap_read)
             .is_some()
 }
-
-/// The bit of `SpecKey::HeapRawTextures`' value that a texture the stage's handles can name is held
-/// by its raw texels alone, whose decode the function's `float` read, sample or
-/// gather takes (`lower::texture::heap_raw`).
-pub(crate) const HELD: u32 = 1;
-
-/// The bit of `SpecKey::HeapRawTextures`' value that such a texture is of a form whose sample the
-/// function filters (`lower::sampler::heap_raw`): every form of `ExtendedRange::HEAP_READ` but a
-/// bfloat one, whose sample reads the nearest texel under either filter.
-pub(crate) const FILTERED: u32 = 2;
-
-/// The bit of `SpecKey::HeapNanFamilies` of a 16-bit float format: its written NaN, a `half`'s or
-/// a `float`'s, is the device's conversion's.
-pub(crate) const NAN_SIXTEEN: u32 = 1;
-
-/// The bit of `SpecKey::HeapNanFamilies` of a 32-bit float format: its written `half` NaN is the
-/// device's widening's.
-pub(crate) const NAN_WIDE: u32 = 2;
-
-/// The bit of `SpecKey::HeapNanFamilies` of a packed small float format (`RG11B10Float`,
-/// `RGB9E5Float`): its written NaN is the device's conversion's.
-pub(crate) const NAN_SMALL: u32 = 4;
-
-/// The bit of `SpecKey::HeapNanFamilies` of a float format of none of those families whose texels
-/// may hold a NaN: its written NaN is the device's.
-pub(crate) const NAN_OTHER: u32 = 8;
 
 /// The format of the view through which the storage heap array of `class` holds a member of
 /// facts `shape` on `profile`: the direct format (an `A8Unorm` texture held in red its

@@ -1,6 +1,6 @@
 //! L0 tests of the memory analysis on test-builder IR: the provenance lattice, `Repr`, windows
 //! against hand-computed ranges, arenas, typed allocas, constant globals and the blob, handle
-//! classification, the Profile-F refusal, and ledger charging.
+//! classification, and ledger charging.
 
 use super::*;
 use crate::air::abi::{
@@ -11,9 +11,7 @@ use crate::air::ir::build::{FunctionBuilder, ModuleBuilder as AirBuilder};
 use crate::air::ir::{
     Align, BlockId, CastOp, DataLayout, FastMath, Global, IntPredicate, Linkage, Module,
 };
-use crate::device::requirements::VkFeature;
-use crate::device::DevicePolicy;
-use crate::error::{Capability, DiagName, Needs};
+use crate::error::{AccessCause, Cause, DiagName, LowerFamily};
 use crate::graph::{Cfg, DomTree};
 use crate::memory::provenance::{Class, PrivForm, Repr, Root};
 use crate::pipeline::testing::{meter, profile};
@@ -21,13 +19,7 @@ use crate::pipeline::testing::{meter, profile};
 const AIR_DL: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
 
 fn addressed() -> DeviceProfile {
-    profile("moltenvk-m3", DevicePolicy::RESIDENT_TABLES).expect("moltenvk-m3")
-}
-
-/// Profile F: a device without device addresses, below the runtime's floor.
-fn floor() -> DeviceProfile {
-    let dev = crate::pipeline::testing::device_f(DevicePolicy::RESIDENT_TABLES).expect("Profile F");
-    dev.profile().clone()
+    profile("moltenvk-m3").expect("moltenvk-m3")
 }
 
 fn slot(index: u32) -> Slot {
@@ -268,7 +260,7 @@ fn a_constant_offset_store_is_a_static_slot_with_its_bytes_as_window() {
         Some(Repr::BufPtr { wide: false, .. })
     ));
     assert_eq!(repr_roots(&plan, p8), vec![Root::Param(0)]);
-    assert!(!plan.needs.dynamic_roots);
+    assert!(!wide_pointers(&plan));
 }
 
 /// GEPs through a struct and an array compose to datalayout offsets, and a negative GEP gives a
@@ -458,14 +450,14 @@ fn ptrtoint_and_cross_root_compares_observe_the_guest_base() {
     // are not accessed.
     let windows: Vec<_> = plan.slots.iter().map(|s| s.window).collect();
     assert_eq!(windows, vec![Some(Window::Whole), None, None]);
-    // Its pointer is wide: it joins the dynamic component.
+    // Its pointer stays static: its converted address is `SlotGuestBase` plus its displacement.
     assert!(matches!(
         plan.repr(Value::Arg(crate::air::ir::ArgIdx::new(0))),
-        Some(Repr::BufPtr { wide: true, .. })
+        Some(Repr::BufPtr { wide: false, .. })
     ));
 }
 
-// ---- Dynamic roots and Profile F ----
+// ---- Dynamic roots ----
 
 fn loaded_pointer_kernel() -> (Entry, Value) {
     let mut k = Kernel::new();
@@ -484,13 +476,21 @@ fn loaded_pointer_kernel() -> (Entry, Value) {
     (e, q)
 }
 
-/// A pointer loaded from memory has the dynamic root: a wide fat pointer, every window `Whole`
-/// (even a sized reference's), and Profile A accepts it.
+/// Whether some buffer pointer of `plan` is wide: some root set holds the dynamic root.
+fn wide_pointers(plan: &MemoryPlan) -> bool {
+    plan.repr
+        .iter()
+        .flatten()
+        .any(|r| matches!(r, Repr::BufPtr { wide: true, .. }))
+}
+
+/// A pointer loaded from memory has the dynamic root: a wide fat pointer, and every window `Whole`
+/// (even a sized reference's).
 #[test]
 fn a_loaded_pointer_is_dynamic_wide_and_makes_every_window_whole() {
     let (e, q) = loaded_pointer_kernel();
     let plan = ok(&e);
-    assert!(plan.needs.dynamic_roots);
+    assert!(wide_pointers(&plan));
     assert!(matches!(
         plan.repr(q),
         Some(Repr::BufPtr { wide: true, .. })
@@ -498,52 +498,6 @@ fn a_loaded_pointer_is_dynamic_wide_and_makes_every_window_whole() {
     assert_eq!(repr_roots(&plan, q), vec![Root::Dynamic]);
     assert_eq!(window_of(&plan, 0), Some(Window::Whole));
     assert_eq!(window_of(&plan, 1), Some(Window::Whole));
-}
-
-/// Profile F refuses the dereference of a dynamic root, naming what it lacks of
-/// `bufferDeviceAddress` and `shaderInt64` (the first, on [`floor`]), at the dereferencing
-/// instruction.
-#[test]
-fn profile_f_refuses_a_dynamic_dereference_naming_buffer_device_address() {
-    let (e, _) = loaded_pointer_kernel();
-    let f = floor();
-    assert_eq!(f.fields().buffer_access, BufferAccess::Floor);
-    match plan(&e, &f) {
-        Err(Error::Unsupported(u)) => {
-            assert_eq!(u.feature, Feature::DereferenceLoadedPointer);
-            assert_eq!(
-                u.needs,
-                Needs::AnyOf(vec![vec![Capability::Feature(
-                    VkFeature::BufferDeviceAddress
-                )]])
-            );
-            assert!(u.location.is_some());
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Profile F accepts a loaded pointer that is never dereferenced (only converted back to an
-/// integer): no device address is needed.
-#[test]
-fn profile_f_accepts_a_loaded_pointer_that_is_never_dereferenced() {
-    let mut k = Kernel::new();
-    k.param(AddrSpace::Device, buffer(0, AddrSpace::Device, None));
-    let e = k.build(|fb| {
-        let i64t = fb.module().int(64);
-        let ptr = fb.module().ptr(AddrSpace::Device);
-        let q = load(fb, ptr, fb.arg(0));
-        let _ = fb.push(
-            i64t,
-            InstKind::Cast {
-                op: CastOp::PtrToInt,
-                v: q,
-            },
-        );
-        fb.ret(None);
-    });
-    let plan = plan(&e, &floor()).expect("analyze");
-    assert!(plan.needs.dynamic_roots);
 }
 
 // ---- Allocas and the private arena ----
@@ -623,6 +577,99 @@ fn typed_allocas_and_the_private_arena() {
     assert_eq!(offsets, vec![(0, 4), (8, 8), (16, 4)]);
     assert_eq!(plan.priv_arena.static_size, 20);
     assert!(!plan.priv_arena.null_word);
+}
+
+/// A GEP into an array field of a stack allocation, whose run-time index steps over the array its
+/// own type path names and whose only use is a load's address, has its offsets bounded to the
+/// array. A flattened index (the array's address, then a run-time pointer index), a GEP whose
+/// result another GEP offsets, a run-time lane of a vector field and the same path over a device
+/// pointer are no GEPs into an array field, and their offsets stay unknown; so does one over a
+/// base that may be null, which is one by structure. A run-time index at a struct level has no IR
+/// form (a struct index is a constant).
+#[test]
+fn a_gep_into_an_array_field_is_bounded_to_the_array() {
+    let mut k = Kernel::new();
+    k.param(AddrSpace::Device, buffer(0, AddrSpace::Device, None));
+    let mut ptrs = Vec::new();
+    let e = k.build(|fb| {
+        let i1 = fb.module().int(1);
+        let i32t = fb.module().int(32);
+        let i64t = fb.module().int(64);
+        let f = fb.module().float();
+        let f4 = fb.module().vector(f, 4);
+        let weights = fb.module().array(f, 4);
+        let p0 = fb.module().ptr(AddrSpace::Thread);
+        // { float4, float[4], thread pointer }: the weights at [16, 32).
+        let st = fb.module().struct_ty(&[f4, weights, p0]);
+        let one32 = fb.module().const_int(i32t, 1);
+        let zero32 = fb.module().const_int(i32t, 0);
+        let (z, one) = (
+            fb.module().const_int(i64t, 0),
+            fb.module().const_int(i64t, 1),
+        );
+        let a = fb.push(
+            p0,
+            InstKind::Alloca {
+                ty: st,
+                count: one32,
+                align: align(16),
+            },
+        );
+        let i = load(fb, i64t, fb.arg(0));
+        let bounded = gep(fb, st, a, &[z, one32, i]);
+        let _ = load(fb, f, bounded);
+        let field = gep(fb, st, a, &[z, one32, z]);
+        let flat = gep(fb, f, field, &[i]);
+        let _ = load(fb, f, flat);
+        let fed = gep(fb, st, a, &[z, one32, i]);
+        let after = gep(fb, f, fed, &[one]);
+        let _ = load(fb, f, after);
+        let lane = gep(fb, st, a, &[z, zero32, i]);
+        let _ = load(fb, f, lane);
+        let device = gep(fb, st, fb.arg(0), &[z, one32, i]);
+        let _ = load(fb, f, device);
+        let c = fb.module().const_int(i1, 0);
+        let null = Value::Const(fb.module().constant(p0, Const::Null));
+        let maybe = fb.push(
+            p0,
+            InstKind::Select {
+                c,
+                t: a,
+                f: null,
+                fmf: FastMath::NONE,
+            },
+        );
+        let nullable = gep(fb, st, maybe, &[z, one32, i]);
+        let _ = load(fb, f, nullable);
+        ptrs.extend([bounded, flat, fed, after, lane, device, nullable]);
+        fb.ret(None);
+    });
+    let plan = ok(&e);
+    let gep_id = |v: Value| match v {
+        Value::Inst(id) => id,
+        other => panic!("not an instruction: {other:?}"),
+    };
+    let [bounded, flat, fed, after, lane, device, nullable] = ptrs[..] else {
+        unreachable!()
+    };
+    // Element 0 at 16, element 3 at 28.
+    assert_eq!(
+        plan.offset(bounded),
+        Some(OffsetRange::Span { lo: 16, hi: 28 })
+    );
+    assert!(plan.is_array_gep(gep_id(bounded)));
+    for (what, v) in [
+        ("flattened", flat),
+        ("fed", fed),
+        ("offset after", after),
+        ("vector lane", lane),
+        ("device", device),
+    ] {
+        assert_eq!(plan.offset(v), Some(OffsetRange::Top), "{what}");
+        assert!(!plan.is_array_gep(gep_id(v)), "{what}");
+    }
+    assert_eq!(plan.offset(nullable), Some(OffsetRange::Top));
+    assert!(plan.is_array_gep(gep_id(nullable)));
 }
 
 /// A private pointer that may be null (a select of an alloca's address and null) puts its alloca
@@ -719,26 +766,25 @@ fn pointer_loads(e: &Entry, space: AddrSpace) -> Vec<InstId> {
 
 /// A thread's array of structs that holds thread pointers into itself at indices only the run
 /// knows, among its data, is a pool: its pointer loads read its pointers (or null), not
-/// `Dynamic` ones, on a profile with device addresses and on one without.
+/// `Dynamic` ones.
 #[test]
 fn an_array_of_structs_holding_thread_pointers_is_a_pool() {
     let Some(e) = pooled_cells("pooled_closures") else {
         return;
     };
-    for p in [addressed(), floor()] {
-        let plan = plan(&e, &p).expect("pooled_closures");
-        assert_eq!(plan.cells.pooled.len(), 1, "{:?}", plan.cells);
-        let loads = pointer_loads(&e, AddrSpace::Thread);
-        assert!(!loads.is_empty());
-        for l in loads {
-            assert_eq!(
-                plan.repr(Value::Inst(l)),
-                Some(Repr::PrivPtr(PrivForm::Arena))
-            );
-            let roots = plan.roots_of(Value::Inst(l)).expect("roots");
-            assert!(roots.contains(&Root::Null), "{roots:?}");
-            assert!(!roots.contains(&Root::Dynamic), "{roots:?}");
-        }
+    let p = addressed();
+    let plan = plan(&e, &p).expect("pooled_closures");
+    assert_eq!(plan.cells.pooled.len(), 1, "{:?}", plan.cells);
+    let loads = pointer_loads(&e, AddrSpace::Thread);
+    assert!(!loads.is_empty());
+    for l in loads {
+        assert_eq!(
+            plan.repr(Value::Inst(l)),
+            Some(Repr::PrivPtr(PrivForm::Arena))
+        );
+        let roots = plan.roots_of(Value::Inst(l)).expect("roots");
+        assert!(roots.contains(&Root::Null), "{roots:?}");
+        assert!(!roots.contains(&Root::Dynamic), "{roots:?}");
     }
 }
 
@@ -771,16 +817,15 @@ fn a_pointer_copied_into_a_pool_as_data_is_among_its_loads() {
         let [vals] = vals[..] else {
             panic!("{stem}: one float[4] alloca, found {vals:?}");
         };
-        for p in [addressed(), floor()] {
-            let plan = plan(&e, &p).expect(stem);
-            assert!(!plan.cells.pooled.is_empty(), "{stem}");
-            let loads = pointer_loads(&e, AddrSpace::Thread);
-            assert!(!loads.is_empty(), "{stem}");
-            for l in loads {
-                let roots = plan.roots_of(Value::Inst(l)).expect("roots");
-                assert!(roots.contains(&Root::Alloca(vals)), "{stem}: {roots:?}");
-                assert!(!roots.contains(&Root::Dynamic), "{stem}: {roots:?}");
-            }
+        let p = addressed();
+        let plan = plan(&e, &p).expect(stem);
+        assert!(!plan.cells.pooled.is_empty(), "{stem}");
+        let loads = pointer_loads(&e, AddrSpace::Thread);
+        assert!(!loads.is_empty(), "{stem}");
+        for l in loads {
+            let roots = plan.roots_of(Value::Inst(l)).expect("roots");
+            assert!(roots.contains(&Root::Alloca(vals)), "{stem}: {roots:?}");
+            assert!(!roots.contains(&Root::Dynamic), "{stem}: {roots:?}");
         }
     }
 }
@@ -788,17 +833,12 @@ fn a_pointer_copied_into_a_pool_as_data_is_among_its_loads() {
 /// A renderer's context struct holding a constant pointer to an argument buffer of textures, beside
 /// a pool: the context's field is written once, ahead of its read, so the argument buffer pointer
 /// read from it is the parameter itself (`canon::forward`) and no constant-space pointer is loaded;
-/// the pool stays. Without device addresses the kernel is refused where it follows the pointer the
-/// argument buffer holds, a pointer loaded from a buffer.
+/// the pool stays.
 #[test]
 fn a_pool_leaves_a_context_s_argument_buffer_pointer_resolved() {
     let Some(e) = pooled_cells("pooled_context") else {
         return;
     };
-    assert_eq!(
-        refused_feature(plan(&e, &floor())),
-        Feature::DereferenceLoadedPointer
-    );
     let plan = plan(&e, &addressed()).expect("pooled_context");
     assert!(!plan.cells.pooled.is_empty());
     assert_eq!(pointer_loads(&e, AddrSpace::Constant), []);
@@ -938,6 +978,7 @@ fn closed_constants_are_private_and_escaping_ones_go_to_the_blob() {
         constant: true,
         init: Some(init),
         externally_initialized: false,
+        thread_local: false,
         visibility: Default::default(),
         unnamed_addr: Default::default(),
         linkage: Linkage::Internal,
@@ -1080,7 +1121,7 @@ fn the_typed_depth_bound_is_unchanged_by_building_each_type_once() {
         alloca::typed_ty(&e, &addressed(), top, false, &mut meter()).expect("no budget stop")
     };
     assert!(shaped(4).is_ok(), "{:?}", shaped(4));
-    assert_eq!(shaped(5).err(), Some(not_lowered()));
+    assert_eq!(shaped(5).err(), Some(not_lowered(AccessCause::PrivateType)));
 }
 
 /// A typed constant's vector lanes are held with its initializer and charged, 8 bytes a lane,
@@ -1128,7 +1169,7 @@ fn a_typed_constant_s_vector_lanes_are_charged() {
         "{v} bytes for the vector's initializer, {s} for the scalar's"
     );
     let (refused, r) = init_bytes(v4, bad);
-    assert_eq!(refused, Err(not_lowered()));
+    assert_eq!(refused, Err(not_lowered(AccessCause::Initializer)));
     assert_eq!(r, 0, "a refused initializer left {r} bytes on the ledger");
 }
 
@@ -1192,7 +1233,7 @@ fn a_private_arena_past_u64_is_past_its_bound() {
             fb.ret(None);
         });
         assert_eq!(
-            plan(&e, &floor()).err(),
+            plan(&e, &addressed()).err(),
             Some(Error::LimitExceeded(Limit::PrivateArenaBytes)),
             "{allocas} allocas of {count}"
         );
@@ -1235,7 +1276,6 @@ fn merged_textures_are_one_handle_over_both_candidates() {
     ));
     assert_eq!(repr_roots(&plan, sel), vec![Root::Param(0), Root::Param(1)]);
     assert!(plan.slots.is_empty());
-    assert_eq!(plan.needs.handle_table, None);
 }
 
 /// A handle reaching a GEP, or merged with a buffer pointer, is `HandleAsPointer`.
@@ -1357,9 +1397,8 @@ fn an_argument_buffer_texture_member_seeds_a_dynamic_handle() {
             ..
         })
     ));
-    assert_eq!(plan.needs.handle_table, Some(vec![HandleClass::Texture]));
     // A dynamic handle is no dynamic buffer root.
-    assert!(!plan.needs.dynamic_roots);
+    assert!(!wide_pointers(&plan));
     let s = plan.slots.first().copied().expect("slot");
     assert!(s.argument_buffer);
     assert_eq!(s.access, AccessSet::READ);
@@ -1403,10 +1442,6 @@ fn the_ledger_holds_the_plan_after_success_and_nothing_after_a_refusal() {
     assert_eq!(m.ledger(), plan.retained_bytes() as u64);
     assert!(m.ledger_peak() >= m.ledger());
 
-    let mut m = meter();
-    assert!(analyze_memory(&e, &floor(), &mut m).is_err());
-    assert_eq!(m.ledger(), 0);
-
     // A buffer array (count 2) is refused after the ledger was charged.
     let mut arrayed = e.clone();
     for b in &mut arrayed.ep.params {
@@ -1417,7 +1452,7 @@ fn the_ledger_holds_the_plan_after_success_and_nothing_after_a_refusal() {
     let mut m = meter();
     assert_eq!(
         analyze_memory(&arrayed, &addressed(), &mut m).err(),
-        Some(not_lowered())
+        Some(not_lowered(AccessCause::BufferArray))
     );
     assert_eq!(m.ledger(), 0);
 }
@@ -1467,9 +1502,9 @@ fn verifying_the_cells_returns_its_tables_to_the_ledger() {
         let mut m = meter();
         let layouts = TypeLayouts::new(&e.layout, e.module.types(), &mut m).expect("layouts");
         let before = m.ledger();
-        let prov = provenance::analyze(&e, &layouts, true, &mut m).expect("provenance");
+        let prov = provenance::analyze(&e, &layouts, &mut m).expect("provenance");
         assert!(
-            prov.dynamic_deref.is_none(),
+            !prov.uses.contains_key(&Root::Dynamic),
             "the cell forwards its pointer"
         );
         m.ledger() - before
@@ -1529,13 +1564,12 @@ fn class_join_is_a_lattice() {
 
 // ---- Fixtures ----
 
-/// Every entry of every public fixture (top level and `engine/`) that decodes and
-/// specializes is analyzed on an Addressed and a Floor profile without an internal error or a
-/// panic; refusals are typed.
+/// Every entry of every public fixture (top level and `engine/`) that decodes and specializes is
+/// analyzed without an internal error or a panic; refusals are typed.
 #[test]
 fn every_public_fixture_analyzes_without_an_internal_error() {
     use crate::pipeline::testing::{engine_dir, fixtures_dir, llvm_assemble, AssembleError};
-    let profiles = [addressed(), floor()];
+    let p = addressed();
     let mut files: Vec<std::path::PathBuf> = Vec::new();
     for dir in [fixtures_dir(), engine_dir()] {
         let mut here: Vec<_> = std::fs::read_dir(&dir)
@@ -1585,27 +1619,20 @@ fn every_public_fixture_analyzes_without_an_internal_error() {
             let Ok(e) = crate::air::specialize(d, &req, &mut meter()) else {
                 continue;
             };
-            for p in &profiles {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    analyze_memory(&e, p, &mut meter())
-                }));
-                match r {
-                    Err(_) => panic!("{}:{name}: analysis panicked", path.display()),
-                    Ok(Err(Error::Internal(i))) => {
-                        panic!("{}:{name}: internal error {i}", path.display())
-                    }
-                    Ok(Err(Error::Unsupported(u))) => {
-                        eprintln!(
-                            "refused {}:{name} ({:?}): {:?}",
-                            path.display(),
-                            p.fields().buffer_access,
-                            u.feature
-                        );
-                        refused += 1;
-                    }
-                    Ok(Err(other)) => panic!("{}:{name}: {other:?}", path.display()),
-                    Ok(Ok(_)) => analyzed += 1,
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analyze_memory(&e, &p, &mut meter())
+            }));
+            match r {
+                Err(_) => panic!("{}:{name}: analysis panicked", path.display()),
+                Ok(Err(Error::Internal(i))) => {
+                    panic!("{}:{name}: internal error {i}", path.display())
                 }
+                Ok(Err(Error::Unsupported(u))) => {
+                    eprintln!("refused {}:{name}: {:?}", path.display(), u.feature);
+                    refused += 1;
+                }
+                Ok(Err(other)) => panic!("{}:{name}: {other:?}", path.display()),
+                Ok(Ok(_)) => analyzed += 1,
             }
         }
     }
@@ -1641,10 +1668,9 @@ fn hand_checked_fixtures() {
     let Some(tg) = spec("threadgroup_32k") else {
         return;
     };
-    for p in [addressed(), floor()] {
-        let plan = plan(&tg, &p).expect("threadgroup_32k");
-        assert_eq!(plan.tg_arena.static_size, 32768);
-    }
+    let p = addressed();
+    let plan = plan(&tg, &p).expect("threadgroup_32k");
+    assert_eq!(plan.tg_arena.static_size, 32768);
 
     let e = spec("buffer_end_byte_load_constant").expect("fixture");
     let plan = ok(&e);
@@ -1727,7 +1753,6 @@ fn a_texture_array_parameter_is_a_pointer_to_its_handles() {
     ));
     assert_eq!(repr_roots(&plan, t), vec![Root::Param(0)]);
     assert_eq!(plan.offset(t).and_then(|o| o.exact()), Some(8));
-    assert_eq!(plan.needs.handle_table, None);
     assert!(plan.slots.is_empty());
 }
 
@@ -1802,7 +1827,6 @@ fn a_handle_array_load_laid_out_before_its_gep_is_not_dynamic() {
     ));
     assert_eq!(repr_roots(&plan, t), vec![Root::Param(0)]);
     assert_eq!(plan.offset(t).and_then(|o| o.exact()), Some(8));
-    assert_eq!(plan.needs.handle_table, None);
 }
 
 /// A chain of `blocks` blocks, each a pointer phi and `triples` offset/load/store triples on

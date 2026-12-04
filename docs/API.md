@@ -36,7 +36,8 @@ differences from Metal. The runtime's own guide is [its README](../crates/metal2
   this crate re-exports are that crate's types.
 
 `scripts/api-docs` renders the reference of exactly this surface (add `--open` to open it); it
-fails when a page links to a hidden or internal item.
+fails when a page links to a hidden or internal item, and when this guide, `docs/VALIDATION.md`,
+`docs/REPLAY-STREAM.md` or the runtime's README names a lab job's id.
 
 ## Run the tour
 
@@ -73,30 +74,28 @@ driver's identity. Three ways to get one:
 
 ```rust
 let description = DeviceDescription::from_khronos_json(&json, None)?;
-let device = Device::from_queries(description, DevicePolicy::default())?;
+let device = Device::from_queries(description)?;
 ```
 
 `Device::from_queries` needs no Vulkan device: it derives the profile from the description's
 queries alone, reading no vendor, device or driver identity. It refuses a device below Vulkan 1.2,
 a description whose `maxPushConstantsSize` is below 128 bytes, Vulkan's least and the least push
 window a stage is lowered for (`Unsupported{PushWindow}`, a `Limit` of `MaxPushConstantsSize`),
-and an inconsistent description or policy. The push window is the device's `maxPushConstantsSize`
+and an inconsistent description. The push window is the device's `maxPushConstantsSize`
 up to 256 bytes (`DeviceProfile::push_window`, section 5). A
 `Device` is cheap to clone; every compile takes it.
 
-The guide's examples are quoted from `examples/api_preview.rs`. Its tour device takes
-`DevicePolicy::default()`, the runtime's policy, which compiles under the identity domains; the
-consumer pushes their fields itself (a texture's or sampler's resource ID in
+The guide's examples are quoted from `examples/api_preview.rs`. Its tour device compiles under
+the identity domains, as every device does; the consumer pushes their fields itself (a texture's or sampler's resource ID in
 `PushField::SlotGuestBase`, `PushField::ConstexprSampler`, `PushField::FetchedColor`,
 `PushField::TessellationFactorAddress`, the indirect commands' `PushField::IndirectRange`,
 `IndirectSequence` and `IndirectBase`, and `ZeroAddress`, `BicubicTexels` and
 `PrivateArenaAddress`).
 
-### The policy
+### The forms
 
-`DevicePolicy` holds your product choices; together with the description they decide everything a
-compile does. `DevicePolicy::default()` is the one constructor: the runtime compiles under it,
-and so do the command line, the compile worker and every validation tool. It holds:
+The description decides everything a compile does; nothing else chooses a form. Every compile,
+the runtime's, the command line's, the compile worker's and every validation tool's, takes:
 
 - **Bounds on a buffer-slot access at a run-time offset.** Such an access stays inside the range
   the consumer supplied: the shader checks it on every device, whatever buffer robustness the
@@ -112,8 +111,7 @@ and so do the command line, the compile worker and every validation tool. It hol
   with no switch: the device's answer is the contract, recorded as `PrecisionNote::DeviceSampling`
   with its measured bound. The device's own `half` rounding and its blend of a `half` color have
   no switch either: each records its note.
-- **The identity domains** (`PointerDomain::Identity` with `HandleDomain::Identity`, taken
-  together; the default, the runtime's form): pointers are device addresses used directly and a
+- **The identity domains** (the only form): pointers are device addresses used directly and a
   texture's or sampler's handle is its `gpuResourceID` ([RESOURCE-ID.md](RESOURCE-ID.md)). They
   need `bufferDeviceAddress` and `shaderInt64`; `Device::from_queries` refuses a device without
   them (`Unsupported{IdentityDomains}`). Under
@@ -121,16 +119,15 @@ and so do the command line, the compile worker and every validation tool. It hol
   pushed less 2^31 as `PushField::SlotGuestBase` (section 5), with no root table and no
   descriptor. The constant blob (the program-scope constants whose address merges, escapes or is
   compared, or that are read through another type than their own) is the module's own there: a
-  `Private` array of its words, zero-padded to 16 bytes, which every load is checked against, and
-  no stage carries a `constant_blob`. A blob past 64 KiB is refused
+  `Private` array of its words, zero-padded to 16 bytes, which every load is checked against. A
+  blob past 64 KiB is refused
   (`Unsupported{IdentityDomains}`, naming the constant data's size). An access of the slot whose byte offset is not a
   translation-time constant is checked against the slot's buffer (`PushField::SlotBounds`), from
   the buffer's start to its end, as Metal's domain is the buffer: an offset before the bind
   offset reads and writes the buffer's bytes there. Outside the buffer, a load reads zero and a
   store or atomic does nothing (section 5). An access at a constant offset is not checked. A
   pointer loaded from memory or made from an integer, null included, is used as given: no binding
-  bounds its accesses, so the bounds the resident-table domains place on an access do not hold
-  for it. A slot
+  bounds its accesses. A slot
   whose argument states an alignment of at least 4 (`air.arg_type_align_size`) is reached from
   that address as it is: each access is at the pushed word plus its 32-bit byte offset plus 2^31,
   modulo 2^32, zero-extended, which is the address plus the offset read as signed, exact as the
@@ -145,7 +142,7 @@ and so do the command line, the compile worker and every validation tool. It hol
   such a slot in `LoweringInputs::word_bound_buffers` states the argument's alignment up to what
   the slot's accesses need, 4, or 8 where a 64-bit atomic may reach it (any slot, where one goes
   through a pointer loaded from memory), and its accesses through the address claim no more
-  `Aligned` than that; the runtime's dispatch of such a bind runs that variant. A slot whose argument states an alignment below 4, or none, is reached the same way where each of
+  `Aligned` than that; the runtime's dispatch or draw of such a bind runs that variant. A slot whose argument states an alignment below 4, or none, is reached the same way where each of
   its accesses is one 1- or 2-byte unit no wider than that alignment (an `i8` access of a `uchar`
   buffer, an `i16` one of a `ushort` buffer) on a device with that width's storage access. Any
   other slot is reached from the word below each access, its offset sign-extended, so an access
@@ -200,28 +197,38 @@ and so do the command line, the compile worker and every validation tool. It hol
   descriptor of its own and declares no specialization constant. A storage cube or cube array slot
   is declared as the 2D array of its faces and written and read by face at layer
   `6 · cube + face`, so the storage element a consumer holds for a cube texture is that 2D-array
-  view of its layers. An argument buffer's texture is
+  view of its layers. A sampled cube or cube array slot read by face is its cube view, which the
+  read samples through element 0 of its numeric type's sampler array (the default sampler,
+  nearest with every level reached) at the texel's centre and the read's level, its operands
+  tested in the shader ([RESOURCE-ID.md](RESOURCE-ID.md)). An argument buffer's texture is
   the element at the index of the `gpuResourceID` its member holds, with no handle table, so a
   slot and a member of one class index one array. No variant is chosen there: a
   texture reads through the plain form whatever texture its ID names, its `float` or `half` reads
   take the device's sRGB decode with `PrecisionNote::SrgbTexelDecode`, and no texture is sparse
-  (the consumer refuses a sparse texture). A texture slot sampled through a runtime sampler slot
+  (the runtime makes none). A texture slot sampled through a runtime sampler slot
   samples set 1's element of the sampler arrays at the index of the sampler's pushed
   `gpuResourceID`, joined to the texture's element by `OpSampledImage`, and reads the sampler's
   word from that ID. One sampled through a constexpr sampler samples the element at the index the
   consumer pushes for it (`PushField::ConstexprSampler`), where the consumer places the device
   sampler `CombinedSampler::constexpr_sampler` describes, normalized: the shader scales a pixel
   sampler's coordinate. An integer write to a storage slot without a format saturates to the channel
-  widths the consumer pushes (`PushField::TextureIntegerChannels`). A sample of a 2D texture
-  slot through a bicubic constexpr sampler, at normalized or pixel coordinates, reads how Metal's
-  bicubic filter treats the bound texture's texels (its inner taps, its clamp and its border
+  widths the consumer pushes (`PushField::TextureIntegerChannels`). A sample of a 1D or 2D
+  texture slot through a bicubic constexpr sampler, at normalized or pixel coordinates, reads how
+  Metal's bicubic filter treats the bound texture's texels (its inner taps, its clamp and its border
   texels) from the word the consumer pushes for that slot (`PushField::BicubicTexels`:
   `metal::format::bicubic_texels_word` of the bound texture's format and swizzle,
-  `metal::format::BICUBIC_TEXELS_UNBOUND` for a slot bound to nothing), the bits the resident-table
-  domains specialize `SpecKey::BicubicTexels` to. `bicubic_texels_word` has no word for a
+  `metal::format::BICUBIC_TEXELS_UNBOUND` for a slot bound to nothing). `bicubic_texels_word` has no word for a
   compressed, YUV, stencil, integer, extended-range or 8-bit sRGB format, so such a texture has
   no bicubic sample there (the runtime refuses the dispatch, `Gap::BicubicTexels`). Its
-  arithmetic is noted `PrecisionNote::BicubicFilterArithmetic`, as on the resident-table domains. A
+  arithmetic is noted `PrecisionNote::BicubicFilterArithmetic`. The bicubic filter is not
+  documented Metal, in 1D or in 2D: what the sample does is Metal's measured answer on an Apple M3
+  Max. A 2D texture's is the Catmull-Rom filter (`a = -1/2`) of 4 by 4 taps, bilinear over the
+  inner 2 by 2 for a 32-bit float format or a level under four texels; a 1D texture's is the
+  bilinear filter of taps `i` and `i + 1` in every format. Both read the texel-space coordinate `x`
+  as `q = floor(256 (x - 1/2) + 1/2)`: base tap `i = q >> 8`, fraction `(q & 255) / 256`, rounded
+  half up. A 1D texture's taps clamp to the edge texel at both ends under `clamp_to_edge` (macOS
+  27.0.1, `RGBA32Float`, `RGBA16Float` and `RGBA8Unorm`: the runtime's device test
+  `bicubic_line`). A
   fragment function under the pipeline's private alpha test
   (`PrivateRenderState::alpha_test_enabled`, a compare function other
   than `Never` or `Always`) compares its color 0's alpha with the code the consumer pushes
@@ -234,7 +241,10 @@ and so do the command line, the compile worker and every validation tool. It hol
   its position (its own sample where the pass is multisampled), level 0, the sampled-texture
   array's element at the index the consumer pushes for that attachment
   (`PushField::FetchedColor { color, texels }`, `texels` the read's numeric class), and a
-  read-only signed-integer attachment joins `signed_color_attachments`. A vertex function that
+  read-only signed-integer attachment joins `signed_color_attachments`. An attachment the
+  consumer reads through an element holding a 2D array view, whose first layer is the slice the
+  pass renders, joins `arrayed_fetches`: the function reads that element as an arrayed image at
+  layer 0, as it reads any other as a 2D image. A vertex function that
   writes `[[render_target_array_index]]` compiles in the variant that writes `Layer`, which stores
   0 for an index at or past the render pass's length the consumer pushes
   (`PushField::RenderTargetArrayLength`, `renderTargetArrayLength` at least 1), and one that writes
@@ -263,30 +273,36 @@ and so do the command line, the compile worker and every validation tool. It hol
   `first` its run's first element, `PushField::TextureLevelBase`:
   [RESOURCE-ID.md](RESOURCE-ID.md)), reads, writes and updates atomically its texture buffers, slots and
   argument buffers' members alike (a uniform texel buffer where it reads one, a storage texel
-  buffer where it writes one, the element of set 1's texel-buffer array at its ID's index), and
+  buffer where it writes one, the element of set 1's texel-buffer array at its ID's index; where
+  the ID's word names a format the profile holds as words for the usage its bit 11 tells,
+  `metal::format::texel_buffer_form`, that element is a view of `R32_UINT` and the function converts its texels itself, under the
+  stage's `SpecKey::TexelBufferWords`, which a binder sets true where such a texture buffer may
+  be reached and under which, false, each access is the element's own view's:
+  RESOURCE-ID.md, the texture buffer word), and
   samples its texture slots
-  through its runtime sampler slots and its constexpr samplers and reads them through those (MSL
-  4.1's `read(sampler, coord)`, its border texel from bits 0-11 of the ID's word). Any other
-  function is refused as `Unsupported{IdentityDomains}`, whose symbol names the first such form
-  the function holds: one that samples through an argument buffer's sampler or samples an
-  argument buffer's texture, emulates a sampler's anisotropy, samples a 1D
-  texture through a bicubic filter, uses a texture buffer's parts or rows
-  form, a slot's swizzle, a two-plane, extended-range or sRGB-twin form, reads an
+  through its runtime sampler slots and its constexpr samplers and reads them, and an argument
+  buffer's textures, through those (MSL 4.1's `read(sampler, coord)`, its border texel from bits
+  0-11 of the ID's word, a slot's pushed and a member's in the argument buffer). Any other
+  function is refused as `Unsupported{IdentityDomains}`, whose cause (`Cause::Identity`) names
+  the family of the first such form the function holds and whose symbol names the form: one that samples through an argument buffer's sampler or samples an
+  argument buffer's texture, uses a slot's swizzle, a two-plane, extended-range or sRGB-twin form, reads an
   argument buffer's texture
   through another numeric type or as raw texels, or uses any other state of a texture or sampler
   beyond its ID.
   An argument buffer's texture reads the element at its ID's index masked to its low 16 bits,
   so a bad ID reads an element of the arrays ([RESOURCE-ID.md](RESOURCE-ID.md)); the change that
   first lowers an argument buffer's sampler masks its index the same way.
-  A function writes an indirect command buffer's render commands, under the identity domains
-  alone, through the `gpuResourceID` an argument buffer's `command_buffer` member holds: the
+  A function writes an indirect command buffer's render commands through the `gpuResourceID` an argument buffer's `command_buffer` member holds: the
   device address of the buffer's records, laid out as `pipeline::IndirectDrawLayout` states. Any
   other access that may reach the member's 8 bytes, such as an index past the structure that
   runs back into it, is a plain access of the argument buffer's memory there, reading or writing
-  that word, as Metal's Tier 2 argument buffer is laid out as the equivalent C structure; under
-  the resident-table domains it is `Unsupported{ArgumentBufferObjects}`. A
-  command's `set_vertex_buffer` and `set_fragment_buffer`, its `draw_indexed_primitives` of
-  triangles and its `reset` write them, each only where the command's index is below the
+  that word, as Metal's Tier 2 argument buffer is laid out as the equivalent C structure. A
+  command's `set_vertex_buffer` and `set_fragment_buffer`, its `draw_primitives` and
+  `draw_indexed_primitives` of triangles (a plain draw's arguments where an indexed draw's go),
+  its `draw_patches` (a plain draw's arguments of patches, and the factors' and the patch
+  indices' addresses in the index token's place), its `draw_indexed_patches` (the same, and the
+  control-point indices' address past that place) and its `reset` write them, each only where the
+  command's index is below the
   buffer's capacity; any other indirect-command operation is
   `Unsupported{GpuEncodedIndirectCommands}`. A render pipeline state made with
   `support_indirect_command_buffers` compiles its vertex function under
@@ -300,6 +316,23 @@ and so do the command line, the compile worker and every validation tool. It hol
   into the parameter block `pipeline::ExecutionCounts` lays out, where each part's
   `sequenceCountAddress` reads it. Its interface is a compiled function's: the one push range,
   holding the block's device address at offset 0, and no descriptor.
+- **A blit's copy between a buffer and a multisample texture's samples.** No Vulkan copy command
+  takes a multisample image, so a runtime moves a stencil's or a 16-bit depth's samples with
+  modules built from no Metal function, in Metal's layout as measured (copy unit `i` of a row of
+  the region is texel `i / n` of the row, sample `i % n`, for `n` samples). Out of the texture,
+  `pipeline::own_kernel(OwnKernel::SamplesToBytes { aspect, arrayed }, profile)`: a compute
+  stage of `SampleBytes::WORKGROUP` invocations a workgroup along x, one a unit, dispatched with
+  `ceil(width * samples / 64)` workgroups along x and one a row of the region along y, which reads
+  each sample through set 1's sampled-image array (binding 0) at the texture's element and stores
+  its unit (a 16-bit depth as the code nearest its value) at a device address. Into it,
+  `pipeline::own_draw(write, profile)`: a vertex stage that draws one triangle over the viewport
+  from `VertexIndex` 0 to 2 and a fragment stage, run once a sample (it reads `SampleId`; the
+  pipeline enables sample shading at 1), that reads its unit at a device address and writes it
+  as `SampleWrite` says: `FragDepth` for a 16-bit depth (`PrecisionNote::RoundedSampleDepthCopy`),
+  `FragStencilRefEXT`, or, on a device without stencil export, no output, the invocation demoted
+  where the bit `SampleBytes::BIT_AT` names is clear in its unit, for a draw a bit. Both take
+  `SampleBytes`' parameter block, its device address the one push field at offset 0
+  (`PushField::ArgumentTableAddress`).
 - **A kernel's bound buffers** (`DeviceProfile::binds_kernel_buffers`). Under the identity
   domains, on a device that answers this query, a kernel reaches each buffer argument through a
   storage buffer of set 0 bound over that buffer, not at its address. The descriptor covers the
@@ -329,10 +362,6 @@ and so do the command line, the compile worker and every validation tool. It hol
   alignment (`LoweringInputs::word_bound_buffers`), as a view's `uvec4` and `uvec2` units take
   the bind offset to be a multiple of that alignment. Every render stage keeps addresses. Of the
   committed profiles, lavapipe's (a `maxStorageBufferRange` of 128 MiB) answers no.
-- **The resident-table domains** (`DevicePolicy::RESIDENT_TABLES`: `PointerDomain::ResidentTable`
-  with `HandleDomain::Table`) exist for the validation executor alone, which builds the resident
-  root and the handle table itself. Besides it, only the translator's own tests of that lowering
-  compile under them.
 
 Loops run as written: no execution bound is translated in.
 
@@ -350,7 +379,7 @@ println!("  Metal properties: {:?}", device.metal_properties());
 - `required_enables()`: everything an artifact compiled for this device can need enabled.
 - `metal_properties()`: the answers to the guest's device queries (thread execution width,
   threadgroup limits, argument-buffer and read-write texture tiers, ...).
-- `profile().fingerprint()`: a hash of every profile field, the policy included. Every cache key
+- `profile().fingerprint()`: a hash of every profile field. Every cache key
   includes it, so an artifact never serves another device. Facts that follow the machine's memory
   (`DeviceDescription::allocation`: `maxMemoryAllocationSize`, `maxBufferSize`) are not profile
   fields, so two machines that differ only there share artifacts.
@@ -370,8 +399,7 @@ as a precision note, or, where the answer decides a capability, its emulation or
 was measured to give it.
 
 Metal semantics the translation keeps on every device, beyond Vulkan's: Metal's 32-lane
-simdgroups (and, under the resident-table domains alone, the order Apple's lockstep gives a
-simdgroup's threadgroup and device accesses within a barrier interval). `fneg` and
+simdgroups. `fneg` and
 `fabs` are the device's `OpFNegate` and `FAbs`, so a NaN's payload and a denormal are the
 device's (`native-nan-encoding`, `device-denormals`). A NaN's bits, the
 operand `fmin`, `fmax`, `min3`, `max3`, `clamp` and `saturate` pick beside a NaN or between two
@@ -434,6 +462,17 @@ for info in sampling.functions() {
   makes of a list of `ArgumentDescriptor`s. Each argument is 8 bytes: a buffer's address plus
   offset, or a resource ID.
 - `function.properties(&budget)` answers what `MTLFunction` states about the function.
+- A library keeps each module in an allocation of its own, which its functions share, and every
+  other loaded byte in one more. `library.bytes()` assembles them into an owned buffer equal to the
+  loaded bytes (of a universal file, its AIR slice), and `library.content_hash()` is their SHA-256.
+  A function keeps its own module and its library's function table, not its library, as Metal's
+  `MTLFunction` names none: `function.library()` is the library while a `Library` value of it lives
+  and `None` after, `function.library_content_hash()` is the library's content hash either way, and
+  `function.bitcode()` is the function's own module (a metallib function's wrapped module, a bare
+  module's whole module, a dynamic library's one module). A holder of functions, such as a pipeline
+  state, therefore keeps their modules alone once the library is released, and the same allocation
+  as the library while it lives. The bytes of `bitcode()` and `bytes()` are the guest's shaders: a
+  file written from them is guest data, never committed or sent anywhere.
 
 ### One entry of a bare module
 
@@ -510,8 +549,7 @@ mode, where each lane's value takes four times the registers of the narrowest on
 entry, inlined, holds more than 256 AIR instructions and whose values are estimated to hold more
 than 36 32-bit words at once (live intervals over the body in layout order, a value read in a loop
 held to the loop's end) takes the emulated simdgroup tier there instead: each simdgroup is 32
-consecutive threads, its operations and lockstep barriers go through workgroup memory and
-workgroup barriers, and its module pins no subgroup size, so the driver chooses the width. Both
+consecutive threads, its operations go through workgroup memory and workgroup barriers, and its module pins no subgroup size, so the driver chooses the width. Both
 forms are exact. The runtime counts such kernels (`WorkCounts::widest_pin_kernels_emulated`). A
 kernel the emulated tier refuses (a 64-bit exchange, or a scratch that does not fit beside its
 threadgroup memory) keeps the pin.
@@ -825,7 +863,10 @@ through buffer arguments it reads at any index.
     (`RuntimeFact::OpenClLineTexture`, `VariantKey::open_cl_lines`): each read, sample and size
     query answers the 1D texture's values, of the layer an array access names, as a Radeon Pro
     5300M (macOS 26.7.1) answers (an Intel UHD Graphics 630 reads layer 0 of the array, an M3 Max
-    texel 0 at every coordinate). Apple's OpenCL binds an image of most
+    texel 0 at every coordinate). Under the identity domains no variant is made: the kernel states
+    no `OpenClLineTexture`, reads each 1D image as the 2D texture, and a consumer refuses a 1D
+    texture bound for it (the runtime's `Gap::OpenClLineTexture`), since no reading of one is
+    documented Metal. Apple's OpenCL binds an image of most
     channel orders as a swizzled view (on an M3 Max, macOS 27.0.1, with `CL_UNORM_INT8`: `CL_R`,
     `CL_RG`, `CL_A`, `CL_RA` and `CL_INTENSITY` as `R8Unorm` or `RG8Unorm` views, `CL_BGRA`,
     `CL_ARGB` and `CL_RGB` as `RGBA8Unorm` views). A read (with a sampler or without) answers the
@@ -845,6 +886,14 @@ through buffer arguments it reads at any index.
     leaves their precision to the implementation, and Metal's devices differ:
     `native_powr(100, 0.5)` is `0x1.400002p+3` on the M3 Max and `0x1.4p+3` on the Radeon Pro
     5300M.
+  - OpenCL C's `mad(a, b, c)` of `float`, `float4` and `half` (`air.mad.f32`, `air.mad.v4f32` and
+    `air.mad.f16`, `MathFn::Mad`; the compiler is measured to spell no other type, and any other
+    stays undecoded) is the product `a * b` and then the sum with `c`, each rounded on its own and
+    neither fused: the module's `fmul` and `fadd` without fast-math flags, each `NoContraction`.
+    OpenCL C leaves how `mad` rounds to the implementation; the M3 Max's GPU, run through the
+    OpenCL framework (macOS 27.0.1), answers `mad(1 + 2^-12, 1 + 2^-12, -(1 + 2^-11))` as 0 on
+    `float` and each lane of `float4` (`fma` answers `2^-24`), and of `half` at `1 + 2^-6` and
+    `-(1 + 2^-5)` 0 (`fma` `2^-12`).
   - OpenCL C's vector data functions (`vload<n>`, `vstore<n>`, `vload_half[<n>]`,
     `vloada_half<n>`, `vstore_half[<n>][_<rounding>]` and `vstorea_half<n>[_<rounding>]`, which
     the compiler spells `air.vload[a][_half].<space>.<type>` and
@@ -1074,7 +1123,13 @@ indirect and indexed forms), with the factors from a tessellation factor buffer.
 orders the triangles (`PrecisionNote::TessellationTriangleOrder` where it is not Apple's).
 
 A device without `tessellationShader` refuses the function (`Unsupported{Tessellation}`, naming
-the feature), and a fragment `[[primitive_id]]` behind it is `NotImplemented(Tessellation)`.
+the feature). A fragment function's `[[primitive_id]]` behind it is the patch's position in its
+draw, which the evaluation stage writes to a flat varying the fragment stage reads
+(`IoRole::PrimitiveId`), on every device: Metal's value, `patchStart` included, the same in every
+instance and for every triangle of the patch, with or without a patch index buffer (measured on
+an Apple M3 Max), where Vulkan's `PrimitiveId` counts the draw's patches from 0 and restarts in
+each instance. A fragment function compiled to read Vulkan's `PrimitiveId` behind it is
+`NeedsInput(PrimitiveId)`.
 
 ### Mesh pipelines
 
@@ -1102,8 +1157,8 @@ measured on the M3 Max) draws nothing: an object function's wrapper launches not
 grid.
 
 An object grid runs at any count Metal runs, past the task stage's limits too, on a device with
-device addresses, `shaderInt64`, `multiDrawIndirect` and `drawIndirectCount` (every committed
-profile with the extension): the object function is compiled folded, its object stage reading the
+`multiDrawIndirect` and `drawIndirectCount` (every committed profile with the extension): the
+object function is compiled folded, its object stage reading the
 threadgroups Metal runs and its grid from a 32-byte region record at its
 `PushField::ReplayRegionAddress`, so a draw runs its grid in pieces within the task limits. Metal's
 threads per grid wrap to 32 bits along each axis, as its builtins report them. The lowering takes
@@ -1148,10 +1203,11 @@ for dependency in &pipeline.dependencies {
 - Under the identity domains (section 1) a buffer slot's `PushField::SlotGuestBase` is its
   address, the bound buffer's `gpuAddress` plus the bind offset (or the address of its
   `setBytes` copy, or of the consumer's nil buffer where nothing is bound), less 2^31, modulo
-  2^64. The translator restores the address using separate low and high words with carry.
-  Loads and stores through the slot add a signed 32-bit byte displacement to the restored
-  64-bit address. Pointer comparisons and conversions also use the restored address. A runtime
-  writes the biased word. A pointer loaded from memory (an argument buffer's pointer member, a `gpuAddress` the
+  2^64. An access through the slot adds its 32-bit byte offset plus 2^31, modulo 2^32,
+  zero-extended, to that word; a pointer compare, a pulled vertex fetch and an access from the
+  word below it add the 2^31 back to read the address itself, and so does a slot pointer
+  converted to an integer or stored, which is the slot's address plus its offset. A runtime
+  writes the word so. A pointer loaded from memory (an argument buffer's pointer member, a `gpuAddress` the
   program stored) and a pointer made from an integer are the device address the word holds,
   unbiased and used directly, unchecked: there is no root table, no `PushField::RootTableAddress`
   and no search. A texture's or sampler's `SlotGuestBase` is its `gpuResourceID`, unbiased. A
@@ -1168,39 +1224,40 @@ for dependency in &pipeline.dependencies {
   are congruent to their Metal addresses modulo 16, as the view's `uvec4` and `uvec2` units take
   them. A consumer writes a descriptor only where a slot's buffer changes: a changed bind offset
   alone is a new push word.
-- Under the identity domains, a buffer slot that an access may reach at a
-  byte offset that is not a translation-time constant (an index the memory plan does not prove
-  one value, a looping `memcpy` or `memset`, a pulled fetch) also reads
-  `PushField::SlotBounds`: a `uvec2`, the bound buffer's bytes before the bind offset (the bind
-  offset), then the buffer's length; 0 and the length of its `setBytes` copy; 0 and 0 where
-  nothing is bound. Each such access whose offset the module does not hold as a constant is
-  checked against the buffer: for an `n`-byte access at its 32-bit byte offset `m` from the bind
-  offset, read as signed, the normative check `(len >= n) && (m + before <= len - n)` in `u32`.
-  The domain is the bound buffer, as Metal's is and as a storage view of a whole window's is
-  (from the buffer's start): an offset before the bind offset is inside where the buffer holds
-  it, and one before the buffer's start wraps to at least 2^31, outside. The module computes it
-  as `m + before < limit`, the slot's limit for `n`-byte accesses `len - min(len, n - 1)` (0 for
-  a slot shorter than one access), made once per slot and size in the function's first block:
-  one add and one compare per access. A load outside reads each of its units at
+- Under the identity domains, a buffer slot that an access may reach at a byte offset that is not a
+  translation-time constant (an index the memory plan does not prove one value, a looping `memcpy`
+  or `memset`, a pulled fetch) also reads `PushField::SlotBounds`: a `uvec2`, the bound buffer's
+  bytes before the bind offset (the bind offset), then the buffer's length; 0 and the length of its
+  `setBytes` copy; 0 and 0 where nothing is bound. Each such access whose offset the module does not
+  hold as a constant is checked against the buffer: for an `n`-byte access at its 32-bit byte offset
+  `m` from the bind offset, read as signed, the normative check `(len >= n) && (m + before <= len -
+  n)` in `u32`. The domain is the bound buffer, as Metal's is and as a storage view of a whole
+  window's is (from the buffer's start): an offset before the bind offset is inside where the buffer
+  holds it, and one before the buffer's start wraps to at least 2^31, outside. The module computes
+  it as `m + before < limit`, the slot's limit for `n`-byte accesses `len - min(len, n - 1)` (0 for
+  a slot shorter than one access), made once per slot and size in the function's first block: one
+  add and one compare per access. A load outside reads each of its units at
   `PushField::ZeroAddress`, a `u64` the consumer pushes: the address of 16 bytes of zeros, a
-  multiple of 16, that nothing writes. That is one select of each unit's address, with no select
-  of the value and no branch, and the load touches nothing of the slot. A store or an atomic
-  outside sits in the check's selection and runs nothing; an atomic's answer there is 0. Nil and a
-  slot shorter than one access push a length that every such access past it fails. An access at
-  a constant offset, and an access through a pointer loaded from memory or made from an integer,
-  is not checked. A runtime writes `SlotBounds` from the bound buffer; `ZeroAddress` is the
-  runtime's own memory.
-  What the check costs, measured on the runtime against the same build with the check
-  removed (release, no validation layer): in the compute harness's GPU time, `wide_bindings`
-  34.7% slower on a Radeon 780M (job m3-max-56485), 38.5% on an RTX 3090 (m3-max-56486) and 68%
-  on an Iris Xe (m3-max-56546); `bind_2000` 17.9%, 32.1% and 11.3%; `constant_managed` and
-  `constant_private` 8.0% and 8.3% on the 780M, 22.2% and 25.8% on the 3090, level on the Iris
-  Xe; `row_cells` level on the 780M and the 3090, 9.5% on the Iris Xe. A recorded replay
-  stream's GPU time a frame, its players built from 653014c278 (the same jobs): 3.3% more on the
-  780M over 438 frames (one round), level on the 3090 over 464 frames, and 5.5% more on the Iris
-  Xe over 200 frames (m3-max-56641). Making two recorded sessions' render pipelines cold takes
-  3.5% and 3.8% more driver time on two RTX 3090s with the check than without it (players built
-  from 84b4f52e4b, jobs m3-max-58076 and m3-max-58098).
+  multiple of 16, that nothing writes. That is one select of each unit's address, with no select of
+  the value and no branch, and the load touches nothing of the slot. A store or an atomic outside
+  sits in the check's selection and runs nothing; an atomic's answer there is 0. Nil and a slot
+  shorter than one access push a length that every such access past it fails. An access at a
+  constant offset, and an access through a pointer loaded from memory or made from an integer, is
+  not checked. A runtime writes `SlotBounds` from the bound buffer; `ZeroAddress` is the runtime's
+  own memory, one block for the device's life that holds at least `pipeline::SEQ_CST_FENCE_WORD`
+  bytes and 4 more: past the zeros, at that offset, lies the device's fence word, which every
+  sequentially consistent fence adds 1 to at `Device` scope, so those fences are totally ordered
+  (Vulkan's memory model has no sequentially consistent order); no load reads it, and it may start
+  at any value. A function with such a fence reads `ZeroAddress` for it whether or not it checks
+  an access. What the check costs, measured on the runtime against the same build with the check
+  removed (release, no validation layer): in the compute harness's GPU time, `wide_bindings` 34.7%
+  slower on a Radeon 780M, 38.5% on an RTX 3090 and 68% on an Iris Xe; `bind_2000` 17.9%, 32.1% and
+  11.3%; `constant_managed` and `constant_private` 8.0% and 8.3% on the 780M, 22.2% and 25.8% on the
+  3090, level on the Iris Xe; `row_cells` level on the 780M and the 3090, 9.5% on the Iris Xe. A
+  recorded replay stream's GPU time a frame, measured the same way: 3.3% more on the 780M over 438
+  frames (one round), level on the 3090 over 464 frames, and 5.5% more on the Iris Xe over 200
+  frames. Making two recorded sessions' render pipelines cold takes 3.5% and 3.8% more driver time
+  on two RTX 3090s with the check than without it.
 - The layout numbers set 0 densely, in `ResourceSlot` order. Set 1 holds the heap arrays (the
   resources reached through argument buffers and resource IDs); `pipeline::heap_sampler_capacity`
   is the most elements a set-1 sampler array has on a profile. A texture buffer reached so is an
@@ -1210,30 +1267,16 @@ for dependency in &pipeline.dependencies {
   `shaderStorageImageWriteWithoutFormat`, and where it is read `shaderStorageImageReadWithoutFormat`
   or, without it, the formats' own read bits, section 10). A heap set the consumer keeps for
   every command holds each live texture at its resource ID, texture buffers among them. Push
-  constants carry the values the runtime writes per command. A stage that writes the command
-  buffer's status (a
-  `seq_cst` fence, an argument buffer's cubic sampler) reaches it by device address, a push hole, where the device addresses buffers
-  (`bufferDeviceAddress` and `shaderInt64`), and through a set-0 storage buffer of its own
-  (`SyntheticBinding::ExecutionStatus`) where it does not. That binding counts against the
-  stage's storage-buffer limits: past one, an absent read or a fence is refused
-  (`DescriptorCount`), and a stage that would bind it only to test its argument samplers for a
-  cubic filter binds nothing.
+  constants carry the values the runtime writes per command.
 - A heap texture sampled through one of several constexpr samplers, the one a sampler handle names
-  at run time (a table of constexpr samplers read at a computed index), samples once through a
-  set-0 array of those samplers (`ResourceKind::SamplerArray`, `BindingSource::SamplerArray`),
-  at the element the handle names. The binding's `immutable_samplers` holds each element's sampler,
-  `count` of them, each made as a heap texture sampled through that sampler alone bakes it; it takes
-  no descriptor write, and a pushed set 0 pushes them. `StageInterface::sampler_arrays` lists each
-  array's constexpr samplers by its slot. The module takes this form where the candidates' handles
-  are consecutive, each candidate's sampling is the same but for its sampler, and the device indexes
-  a sampler array by a value that may differ between invocations
-  (`shaderSampledImageArrayNonUniformIndexing`, which heap textures already need); otherwise it
-  switches over the candidates, one sampling per candidate. Under the identity domains, whose
-  stages bind no set-0 sampler, the same form samples once through the set-1 sampler array of the
-  use, at the index the consumer pushes for the candidate the handle names (one
-  `PushField::ConstexprSampler` per candidate), where the sampling also reads a float class
-  without comparison and in normalized coordinates; otherwise it switches over the candidates,
-  each through the constexpr sampler the consumer pushes.
+  at run time (a table of constexpr samplers read at a computed index), samples once through the
+  set-1 sampler array of the use, at the index the consumer pushes for the candidate the handle
+  names (one `PushField::ConstexprSampler` per candidate), where the candidates' handles are
+  consecutive, each candidate's sampling is the same but for its sampler, the device indexes a
+  sampler array by a value that may differ between invocations
+  (`shaderSampledImageArrayNonUniformIndexing`, which heap textures already need), and the
+  sampling reads a float class without comparison and in normalized coordinates; otherwise it
+  switches over the candidates, each through the constexpr sampler the consumer pushes.
 - Each binding's `variables` is the most variables one stage's entry point uses at it (those its
   `OpEntryPoint` lists): a function that reaches a buffer through several types uses a variable of
   each type at the buffer's binding. A set-0 uniform or storage buffer binding may be created as its dynamic type
@@ -1266,18 +1309,6 @@ for dependency in &pipeline.dependencies {
   takes two pipelines. Other bound values (a slot's presence, a sampler's word) are
   specialization constants. A buffer slot's storage view reads at its residual, its range from
   the buffer's start, so the bytes before a bind offset stay reachable.
-- A texture-buffer slot compiled under `LoweringInputs::texel_buffer_parts` (its function only
-  reads the texture buffer, not through a sampler, writes it, updates it by an atomic or asks its
-  width, on a device that indexes an array of the slot's kind of texel buffer by a `NonUniform`
-  value: `RuntimeFact::TexelBufferParts`) is an array of that many texel buffers, each part but
-  the last of `P` texels, the device's `maxTexelBufferElements` rounded down to a multiple of
-  `minTexelBufferOffsetAlignment`. The function reads texel `i` as texel `i - k · P` of part
-  `k = min(⌊i / P⌋, parts - 1)`; a texel past the last lies past the last part's end, so its
-  read is Metal's out-of-bounds texel and its write is dropped, as through one view, and the
-  width is `(parts - 1) · P` plus the last part's. Each part is the device's own view in the
-  format one view takes, so a read converts its texel as that view does, and no precision note
-  is recorded. The runtime binds a texture buffer as one view and refuses a width past the limit
-  (`Limit::TextureSize`).
 - `interface.reaches_command_buffers` and `interface.texture_writing_stages` say, provably, which
   pipelines may touch an indirect command buffer and which stages may write a texture.
   `interface.command_writes` (`CommandWrites`) says what its functions may write into the
@@ -1310,23 +1341,29 @@ and set 1's heap arrays), the push fields its stages read (`PushField`), its spe
 constants (`SpecKey`), and its `dependencies`. The runtime crate, `metal2vulkan-runtime`, is that
 runtime on every device; its README states what it binds, pushes and refuses.
 
-Textures follow Metal's texel rules: sparse textures report residency where the device can,
-`Depth32Float` texels are the device's depth image's (a value it clamps or a denormal it flushes is
-the device's, `PrecisionNote::DepthDenormals`), a `ulong` texture is an `RG32` unsigned image
-whose two words the function joins and splits (its atomics are refused, `ImageAtomics`), and
-`half` and sRGB reads give Metal's values or record
-their bound (an sRGB texel is the device's own decode wherever the device samples its format,
-`srgb-texel-decode`). A read's, sample's or
-gather's `{T, i8}` result (the texel and its residency word) may pass through phis, selects,
-freezes and member insertions and extractions, Apple's GL code generator's swizzled read among
-them. A function whose effects depend on a bit of the word other than bit 0 (`resident()`'s), or
-that stores, passes or returns a value holding the word, is refused (`Lowering(Texture)`): Metal
+Textures follow Metal's texel rules: a texture's observed residency (`sparse_color::resident()`)
+reads resident, as Metal's does over a texture that is not sparse on the M3 Max and the Radeon Pro
+5300M (the UHD Graphics 630 answers not resident; both are Metal's), and no texture the runtime
+makes is sparse, `Depth32Float` texels are the device's depth image's (a value it clamps or a
+denormal it flushes is the device's, `PrecisionNote::DepthDenormals`), a `ulong` texture is an
+`RG32` unsigned image whose two words the function joins and splits (its atomics are refused,
+`ImageAtomics`), and `half` and sRGB reads give Metal's values or record their bound (an sRGB texel
+is the device's own decode wherever the device samples its format, `srgb-texel-decode`). A read's,
+sample's or gather's `{T, i8}` result (the texel and its residency word) may pass through phis,
+selects, freezes and member insertions and extractions, Apple's GL code generator's swizzled read
+among them. A function whose effects depend on a bit of the word other than bit 0 (`resident()`'s),
+or that stores, passes or returns a value holding the word, is refused (`Lowering(Texture)`): Metal
 establishes no other bit.
 
 ## 6. At bind time
 
 A kernel's dispatch runs as one or more regions, each a group count with its specialization and
-push constants, and each distinct specialization is one `VkPipeline`. A kernel's
+push constants, and each distinct specialization is one `VkPipeline`. A kernel whose simdgroups
+run on subgroups states `RuntimeFact::LocalSizeConstraint { multiple }`: each region's local size
+is a multiple of `multiple`, so every subgroup is full and, in a block every lane executes, a
+simdgroup operation reads its sibling lanes by plain shuffles, none of them inactive. A dispatch
+whose threadgroup size is not such a multiple runs the kernel's `EmulatedSimdgroups` variant, as
+`metal2vulkan-runtime` does, which gives Metal's answers for the partial simdgroup. A kernel's
 partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) runs a grid that is not
 whole threadgroups as the threadgroups its threads fill at the dispatch's threadgroup size, the
 last along an axis Metal's partial threadgroup, so every remainder takes the same `VkPipeline`; a
@@ -1347,8 +1384,8 @@ invocations past it return before the body as a tile's do; an indirect dispatch'
 no grid and is unflagged, and all of its invocations run.
 `Device::kernel_observes_partition(&kernel, &inputs, &budget, &entries)` answers, before any
 lowering, what `CompiledFunction::observes_threadgroup_partition` answers for the compile under the
-same inputs (from the specialized entry `entries` holds, ordered for the device where its
-profile takes the lockstep order), so a runtime lowers only the variant a creation needs.
+same inputs (from the specialized entry `entries` holds), so a runtime lowers only the variant a
+creation needs.
 `CompiledFunction::is_image_only` (`KernelFacts::image_only`) states, from the AIR alone, a kernel
 that samples, gathers or reads a texture and loads, stores and updates atomically nothing through
 a `device` pointer (`constant` loads and texture writes allowed), which a runtime may run in
@@ -1367,25 +1404,13 @@ exception: on a device without maximal reconvergence its precision notes may add
 return before the body and SPIR-V reconverges only over all invocations (section 2.2.5; the
 note's entry in the precision-note catalogue).
 
-### Levels a slot reads
-
-Each texture slot of a stage states the levels of its bound view its reads reach, counted from the
-view's first level (`StageModule::level_reads`, one `LevelReads` a slot): whether some read may
-reach any level (`any`: a level the function computes, a level-count query used beyond the
-containment of a constant level, a level-of-detail query, a sample through no sampler or with a
-minimum level of detail, a storage access, or a use the analysis does not follow), the highest
-constant level a fetch, size query or gather names (`named`) and the lowest whose texels a fetch
-or gather reads (`lowest_read`), and its samples by the sampler each reads through (`sampled`, with the highest
-and the lowest constant level of detail). A sample's level is its sampler's to bound.
-
 ### Indirect command buffers
 
 An indirect command buffer's commands are records in ordinary buffer storage
-(`bind::indirect_commands`): one format whatever the descriptor, written by the CPU. Under the
-resident-table domains a function's encoder operations are refused,
-`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`; under the identity domains a function
+(`bind::indirect_commands`): one format whatever the descriptor, written by the CPU. A function
 writes the render commands section 1 names, into the records `pipeline::IndirectDrawLayout`
-states, and is refused the same way for any other operation.
+states, and is refused any other encoder operation,
+`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`.
 The translator replays no records. For a consumer that replays them, a render pipeline compiles
 as its replay variant (`VariantKey::replay_bindings`), whose vertex and fragment functions read
 each command's buffers from slot tables in memory, and as its merged variant
@@ -1481,7 +1506,7 @@ match floor.compile_function(&min_lod, &LoweringInputs::new(), &Budget::standard
 
 | Variant | Means | Retry |
 |---|---|---|
-| `Unsupported` | The device cannot run this exactly. `feature` names the Metal feature, `needs` what would change it | No |
+| `Unsupported` | The device cannot run this exactly. `feature` names the Metal feature, `needs` what would change it, and `cause`, where the feature covers more than one cause, the structure the translator met (`Cause::Access` names an access's: `AccessCause::PointerStore`, `AccessCause::UnderAligned`, ...; `Cause::Tessellation` a tessellation input's: `TessellationCause::UncountedPatch`, `TessellationCause::SimdGroup`, ...; `Cause::Imageblocks` an imageblock's: `ImageblockCause::TwoImageblocks`, `ImageblockCause::DataOperands`, ...; `Cause::Identity` the form the identity domains do not lower: `IdentityCause::ObjectOrMeshStage`, `IdentityCause::StorageTextureFormat`, ...); its `Display` prints the cause after the feature | No |
 | `NeedsInput` | The compile needs a pipeline input you did not supply | After supplying it |
 | `InvalidInput` | The AIR or container is malformed | No |
 | `InvalidDescriptor` | The descriptor is invalid as Metal would refuse it, or names a missing entry | No |
@@ -1525,11 +1550,7 @@ whether subgroup reconvergence after divergence matches Metal's
 stage holds a group operation or barrier that depends on it; a fragment function's derivative,
 implicit-LOD sample or LOD query, a threadgroup barrier, and a kernel's group operation in a block
 the translator proves uniform for the threadgroup depend on it only in a loop that a back edge
-re-enters from inside a selection). A
-note that holds only under some bound values is in `specialized_notes`;
-`stage.precision_notes_bound(&specialization, &|key| bound(key))` gives the notes a pipeline
-created under `specialization` reaches where a draw or dispatch binds the values `bound` gives.
-Section 9 lists every note.
+re-enters from inside a selection). Section 9 lists every note.
 
 **The runtime's errors** are its own type, `metal2vulkan_runtime::Error`;
 
@@ -1566,10 +1587,10 @@ A note is never fatal: the work runs on every device. The runtime prints and sen
 consumer reads them through these items. The translator's own API gives a stage's notes
 (section 8).
 
-Each entry below is named by a code, `metal2vulkan-degrade-` and the note's name in kebab case
-(`PrecisionNote::NativeFma` is `metal2vulkan-degrade-native-fma`), with its category, and says what
-makes an operation carry the note and what may differ. Each `PrecisionNote`'s rustdoc states its
-bound.
+Each entry below is named by a code (`PrecisionNote::code`), `metal2vulkan-degrade-` and the note's
+name in kebab case (`PrecisionNote::NativeFma` is `metal2vulkan-degrade-native-fma`), with its
+category, and says what makes an operation carry the note and what may differ. Each
+`PrecisionNote`'s rustdoc states its bound.
 
 - `metal2vulkan-degrade-device-rounded-resolve` (precision). `DeviceRoundedResolve`: A multisample
   color resolve averages through Vulkan's `AVERAGE` mode, which leaves the rounding of the average
@@ -1594,12 +1615,16 @@ bound.
   boundary, a float channel in its last bits, and wholly where a sample is a
   NaN or an infinity: Metal's resolve counts a half or small-float NaN as 0 and a half infinity as
   65536 of its sign, and makes any 32-bit float NaN 0x7fc00000, where the device's average may
-  keep them.
-  On `metal2vulkan-runtime` it is the static note `PrecisionNote::DeviceRoundedResolve` of a render
-  pass that resolves a color attachment (`RenderPassDescriptor::precision_note`), by Vulkan's
-  `AVERAGE` in the pass's own rendering, on every device: an extended-range, bfloat or YCbCr
-  attachment's resolve is `Gap::RenderPass` of `RenderPassKind::Resolve`, and an integer one is
-  `Refusal::ResolveFormat`.
+  keep them. Metal's rounding of an average that lies exactly halfway between two codes is the
+  GPU's own: an Apple M3 Max (macOS 27.0.1) rounds it up, as the conformance recordings
+  `sample-positions-default-2x` and `-4x` hold (red 1/255 over half the samples resolves to 1), and
+  an AMD Radeon Pro 5300M (macOS 26.7.1) rounds it to the even code (red 0 there, an alpha of 127.5
+  to 128). Neither is an answer a guest can count on from Metal, so the device's own rounding stands
+  and neither Mac's is emulated. On `metal2vulkan-runtime` it is the static note
+  `PrecisionNote::DeviceRoundedResolve` of a render pass that resolves a color attachment
+  (`RenderPassDescriptor::precision_note`), by Vulkan's `AVERAGE` in the pass's own rendering, on
+  every device: an extended-range, bfloat or YCbCr attachment's resolve is `Gap::RenderPass` of
+  `RenderPassKind::Resolve`, and an integer one is `Refusal::ResolveFormat`.
 - `metal2vulkan-degrade-device-filtered-mipmaps` (precision). `DeviceFilteredMipmaps`:
   `generate_mipmaps` of a filtered format (an integer format's texels are picked as plain Metal
   picks them), the static note `BlitCommandEncoder::GENERATE_MIPMAPS_NOTE` on every device: each
@@ -1667,9 +1692,7 @@ bound.
   Metal Shading Language calls such a pair a data race, and the difference is an accepted one
   (section 10, "The threads of a SIMD-group run in no order between barriers"). It is the static
   note `PrecisionNote::SimdgroupAccessOrder` of every kernel in which the translator finds such a
-  pair, from the AIR's structure alone, on every device under the identity domains
-  (`metal2vulkan-runtime`). The resident-table domains order each pair with barriers of their own
-  and record none.
+  pair, from the AIR's structure alone, on every device.
 - `metal2vulkan-degrade-snorm-minimum-kept` (precision). `SnormMinimumKept`: A draw in a render pass
   that loads a single-sampled color attachment of a signed normalized format (`R8Snorm`, `RG8Snorm`,
   `RGBA8Snorm`, `R16Snorm`, `RG16Snorm`, `RGBA16Snorm`) and does not discard it at the store. Cost:
@@ -1743,12 +1766,21 @@ bound.
   `precise::cos` of a NaN answer `0` on the Apple M3 Max through MoltenVK 1.4.2, where Metal answers
   the NaN).
 - `metal2vulkan-degrade-reduction-order` (precision). `PrecisionNote::ReductionOrder`: Float
-  reductions use the device's association order.
+  reductions use the device's association order: a `float` or `double` simdgroup sum or product,
+  every float simdgroup prefix sum or product, and the multiply-adds of simdgroup matrices. A
+  `half` simdgroup sum or product does not record it: every route computes Metal's tree with
+  `half` rounding at each step, the order measured on an Apple M3 Max over all 32 lanes and over
+  masks of them. Metal's order for a `half` prefix sum is not measured: it matches none of the
+  `float` sum rounded once per lane, a lane-order chain of `half` additions, or a Hillis-Steele
+  scan of them.
 - `metal2vulkan-degrade-device-denormals` (precision). `PrecisionNote::DeviceDenormals`: `float`
-  denormals follow the device: Metal reads an `f32` denormal operand of its float arithmetic,
-  comparisons, and functions as the zero of its sign and flushes a denormal result to one, where a
-  Vulkan device keeps or flushes them by its own float controls (this translation declares no
-  `DenormFlushToZero`). Recorded where the module leaves an operation's denormals to the device,
+  denormals follow the device. Metal's answer at the denormal boundary is per operation (an Apple
+  M3 Max): it flushes before rounding on some (a product, a fused multiply-add, `dot` and `mix`
+  whose exact result lies just below `2^-126` answer a zero, where a device that rounds first
+  answers `2^-126`) and keeps a denormal on others (`sin`, `tan`, `asin`, `sinh`, `asinh` and
+  `atanh` of a denormal operand answer a denormal), where a Vulkan device keeps or flushes
+  denormals by its own float controls (this translation declares no `DenormFlushToZero`): the
+  device may answer either. Recorded where the module leaves an operation's denormals to the device,
   on every device: `+ - *`, the comparisons, `fma`, `dot`, `sqrt`, `rsqrt`, `trunc`, `rint` and
   `ldexp` on `float` (by the device's products); `fneg`, `fabs`, `floor` and `ceil` on `float`;
   the divisions and the remainder, the device's maths functions (`fast::fmod`'s fused
@@ -1766,26 +1798,24 @@ bound.
   reads it as the zero of its sign, texel 0 (an Apple M3 Max). An address mode that reads texel -1
   as texel 0 (clamp to edge, mirror clamp to edge, mirrored repeat) answers alike, so the sample
   records it only where its `s` or `t` mode is repeat, clamp to zero or clamp to the border: through
-  a constexpr sampler of such a mode; through a runtime sampler slot only under a pipeline made for
-  a nearest pixel state (`SpecKey::NearestPixelSampler`), never under a normalized one, and there
-  where the bound state is of such a mode (`SpecKey::BoundSamplerWord`); through an argument
+  a constexpr sampler of such a mode; through a runtime sampler slot wherever its word may state
+  pixel coordinates, the bound state's modes not known at the compile; through an argument
   buffer's sampler
   `argument-pixel-sampler-scaling` records it instead. A pixel fetch under an offset records it
   outright.
-- `metal2vulkan-degrade-pixel-sampler-scaling` (precision). `PrecisionNote::PixelSamplerScaling`:
-  A pixel-coordinate sampler's coordinate reaches the device's normalized sampler divided by the
+- `metal2vulkan-degrade-pixel-sampler-scaling` (precision). `PrecisionNote::PixelSamplerScaling`: A
+  pixel-coordinate sampler's coordinate reaches the device's normalized sampler divided by the
   texture's level-0 size in the shader, and the device reads its texels and weights from that
   coordinate in its own arithmetic: within a few units in the last place of the edge of a linear
   filter's pair of texels, a gather's block or one of the filter's sub-texel steps it may read the
   neighbouring pair, block or step, where Metal's sampler reads the coordinate as given. Recorded
-  for a linear sample, a gather and a level query through a constexpr pixel sampler of an array, a
-  3D texture or a texture whose residency the function observes, and through a runtime sampler
-  slot (where the bound state reads pixel coordinates, and for a sample or comparison where it is
-  not a nearest one of one isotropic level). Measured: the device's normalized
-  sampler's answer within one `f32` ulp of the quotient on MoltenVK and at the quotient on
-  lavapipe; a linear downscale by 8 within 1/255 of Metal's on MoltenVK and 2/255 on lavapipe.
-  Under the identity domains it is also recorded for a linear sample and a gather through any
-  constexpr pixel sampler, whose device sampler the consumer makes normalized. Nothing is
+  for a linear sample, a gather and a level query through a constexpr pixel sampler of an array or a
+  3D texture, and through a runtime sampler slot (where the bound state reads pixel coordinates, and
+  for a sample or comparison where it is not a nearest one of one isotropic level). Measured: the
+  device's normalized sampler's answer within one `f32` ulp of the quotient on MoltenVK and at the
+  quotient on lavapipe; a linear downscale by 8 within 1/255 of Metal's on MoltenVK and 2/255 on
+  lavapipe. Under the identity domains it is also recorded for a linear sample and a gather through
+  any constexpr pixel sampler, whose device sampler the consumer makes normalized. Nothing is
   recorded where Metal's texel or footprint follows from the coordinate itself: elsewhere a
   constexpr pixel sampler's sample or gather of a 1D or 2D texture that is no array hands the
   coordinate, moved by its offset, to the device's unnormalized sampler; a nearest sample elsewhere
@@ -1880,11 +1910,10 @@ bound.
   each fetching draw after the earlier draws of its pass by a barrier between them (the runtime's
   `Metrics::attachment_loop_reads`, or its copies into the attachment's shadow on a device without
   the attachment feedback loop). Vulkan orders nothing between the overlapping fragments of one draw
-  there, where Metal orders them in primitive order: a fragment that covers a pixel an earlier
-  fragment of its own draw covered may read the texel from before that fragment's write. Exact for a
-  draw whose primitives do not overlap at a pixel; otherwise each such pixel holds the result of
-  some order of the draw's fragments there. A raster order group on the color input, or on a color
-  output of an attachment the function reads, takes the same form.
+  there, where Metal orders them in primitive order: a fetch may read the texel from before its
+  draw, so overlapping read-modify-writes of one draw may leave one application. Exact for a draw
+  whose primitives do not overlap at a pixel. A raster order group on the color input, or on a
+  color output of an attachment the function reads, takes the same form.
 - `metal2vulkan-degrade-fp8-value` (precision). `PrecisionNote::Fp8Value`: An 8-bit float converts
   to an integer from the format's documented value with Metal's saturating float-to-integer rule,
   where Metal's device here answers otherwise: Metal on Apple M3 compiles these reads but extends
@@ -1915,7 +1944,15 @@ bound.
   filter choice, level and clamps are Metal's. Metal's fixed-point weights, exact grid sums, float
   accumulators and sixty-fourth level fractions are not reproduced: a lane may differ by a few grid
   steps (`1/4080` at 8 bits), by up to `2.1e-3` on an extended-range sRGB texture's bicubic sample,
-  and by up to `1/64` of the two levels' difference under a linear mip filter. Measured for the
+  and by up to `1/64` of the two levels' difference under a linear mip filter. An extended-range
+  3D texture's linear mip filter blends its two levels' 3D filters as a 2D texture's do, where
+  Metal's blend of a 3D texture's levels fits no rule tried (the XR mip probe, an Apple M3 Max on
+  macOS 27.0.1: the closest rule 284 of 8,192 samples apart). The conformance crate's probe
+  `extended_linear_mip_blends` (the M3 Max, 16,384 lanes per form, filter and shape) puts Metal's
+  own two levels' samples, blended by `mix` at the fraction on sixty-fourths, within `0.031` of
+  its linear-mip sample of a `BGR10_XR` or `BGRA10_XR` 2D texture, within `0.033` of a 3D one's,
+  and within `0.0157` of a padded form's 2D one (`R10Unorm_X6`, `RG10Unorm_X12` and their `_sRGB`
+  twins). Measured for the
   bicubic filter by the conformance case `bicubic-texel-classes` (Metal on an Apple M3 Max, macOS
   27.0.1): Metal's results lie on the format's grid, a sixteenth of a code for `RGBA8Unorm`,
   `R8Unorm` and `RGBA8Snorm`, a whole code for `RGBA16Unorm` and an exact `half` for
@@ -1927,19 +1964,11 @@ bound.
   (`4.73e-4` on lavapipe in the authored bicubic edge cases, at values in `[1, 2)` where a `half`
   step is `9.77e-4`, at normalized and at pixel coordinates alike), `RGBA16Unorm` `2.16e-4` on lavapipe, KosmicKrisp and the 3090 and `7.8e-6` elsewhere (lavapipe's
   `half` results keep their `f32` values). Through a runtime sampler slot it holds only where the
-  bound sampler filters (a linear minification or magnification filter, anisotropy, a cubic filter
-  or a linear mip filter): a nearest sampler's sample is the decoded texel at Metal's position.
+  bound sampler filters (a linear minification or magnification filter, anisotropy or a linear
+  mip filter): a nearest sampler's sample is the decoded texel at Metal's position.
   Through an argument buffer it holds only where the command can name a texture held by its raw
   texels in a form the function filters (`BGR10_XR`, `BGRA10_XR`, the padded forms; not a bfloat
   one).
-- `metal2vulkan-degrade-sparse-residency` (precision). `PrecisionNote::SparseResidency`: A stage
-  samples or gathers a texture whose residency it observes (`sparse_color::resident`) through the
-  slot's sparse form, which the module has where the profile enables `shaderResourceResidency`:
-  the word is the device's `OpImageSparse*` residency, whose footprint may count a texel of zero
-  weight Metal does not or call a footprint of the border alone not resident where Metal answers
-  resident, and an unmapped texel's lanes the device's non-resident value. Where the
-  device has no residency of its own, the slot's tile map answers Metal's footprint rule exactly,
-  unrecorded.
 - `metal2vulkan-degrade-device-nan-encoding` (precision). `PrecisionNote::DeviceNanEncoding`: A
   `float` NaN result's bit pattern follows the device: Metal answers the canonical `0x7fc00000` for
   the NaN results of its float arithmetic and functions, and Vulkan states no encoding, so a device
@@ -1997,12 +2026,24 @@ bound.
   before the draw, where Metal tests a later fragment against the depth an earlier one wrote. A
   draw whose fragments reach each sample at most once (a quad of two triangles, one fullscreen
   triangle) stores Metal's values.
+- `metal2vulkan-degrade-rounded-sample-depth-copy` (precision).
+  `PrecisionNote::RoundedSampleDepthCopy`: A copy of bytes into the 16-bit depth
+  (`Depth16Unorm`) of a multisample texture by a blit's copy from a buffer, on every device. On
+  `metal2vulkan-runtime` it is the static note `Texture::SAMPLE_DEPTH_COPY_NOTE` of
+  `copy_from_buffer_with_options` into one, decided by the format, never by the bytes. No Vulkan
+  copy command writes a multisample image, so the runtime draws the bytes in
+  (`pipeline::own_draw` of `SampleWrite::Depth16`): each sample's fragment writes the code `c` it
+  reads as `FragDepth`, `(c + 1/4) / 65535` (1 for 65535), and the device converts that `float` to
+  a code, which Vulkan's fixed-point conversion lets be either of the two codes nearest it
+  (`convertFloatToUint`). A device that rounds to nearest, as Vulkan says implementations should,
+  or toward zero stores `c`, Metal's code: the `float`'s error is far below a quarter code. Cost:
+  a device that rounded up would store `c + 1`, one code above Metal's, which a later depth test
+  or read sees.
 - `metal2vulkan-degrade-cube-gradient-footprint` (precision).
   `PrecisionNote::CubeGradientFootprint`: An explicit-gradient sample of a cube texture takes
   Metal's footprint in the form Vulkan's rule reads, in every stage on every device. Cost: the
   sample takes the device's logarithm of Metal's footprint and, if anisotropic, the device's taps,
-  so a level or blend near a boundary can differ from Metal's. Where the shader takes Metal's level
-  and taps itself (`PrecisionNote::AnisotropicFilter`) this note is not recorded.
+  so a level or blend near a boundary can differ from Metal's.
 - `metal2vulkan-degrade-half-texel-conversion` (precision). `PrecisionNote::HalfTexelConversion`:
   The module reads, gathers, or samples a texture with a `half` result, the device's `float` texel
   rounded to nearest even on every device: within one `half` ulp of Metal's, but a 32-bit float
@@ -2018,11 +2059,13 @@ bound.
   format, or the sRGB form of a BC, PVRTC, ETC2, EAC or ASTC format, through the texture's or its
   decoded twin's sRGB view), so it holds where a command binds such a texture, at an argument
   buffer's texture access, and for a render pipeline that reads an sRGB color attachment as an
-  input attachment, on every device. Where the
-  device holds the format as its UNORM twin, or a storage texture holds it through its UNORM
+  input attachment, on every device. Where a storage texture holds the format through its UNORM
   alias (at a slot, or held by an argument buffer), the module decodes the codes (or the
   device's filter of them) by the MSL transfer through the device's `Pow`, at every such access on
-  every device.
+  every device. A `float` read of a texture buffer held as words decodes an 8-bit sRGB colour code
+  the same way, and records the note where the profile holds an 8-bit sRGB format's texture
+  buffers of some usage as words (`metal::format::texel_buffer_form`): its routine reads every
+  format the profile holds so for some usage.
 - `metal2vulkan-degrade-function-storage-assumed` (precision).
   `PrecisionNote::FunctionStorageAssumed`: A vertex or fragment function keeps more private memory
   (its `alloca`s, a call stack among them, or constants held as `Private` variables) than the floor,
@@ -2051,7 +2094,14 @@ bound.
   half-float format, or `ARGB8Unorm`; an integer texel written into a storage texture of
   the float class that may hold a half-float or small-float format, which Metal rounds to nearest
   even and the device's store as it rounds a `float` (toward zero on every measured driver, one
-  unit in the last place, a finite value past 65504 stored as 65504); and a fragment function's
+  unit in the last place, a finite value past 65504 stored as 65504); a fragment function's
+  `float` texel written, in a pipeline of `TextureWriteRoundingMode::NearestEven`, to a storage
+  texture that may hold a half-float or `RG11B10Float` format, which Metal's mode 2 rounds to
+  nearest even (`RG11B10Float` held at its largest finite value) and the device's store as at the
+  default mode, with the same bound (a `half` texel's `RG11B10Float` channel too; measured on an
+  Apple M3 Max, macOS 27.0.1, by the conformance crate's probe `texture_write_rounding_storage`:
+  262,112 half-float channels and 196,583 `RG11B10Float` channels of each texel type, each within
+  one code of the default's); and a fragment function's
   blend into an `ARGB8Unorm` attachment over its input attachment where no Vulkan blend state on its rotated
   image gives Metal's (a destination alpha in a color factor, say), whose result the attachment's
   write converts; and a render pipeline's private logic operation that the fragment function
@@ -2104,8 +2154,9 @@ bound.
 - `metal2vulkan-degrade-quads-split-by-clipping` (precision). `PrecisionNote::QuadsSplitByClipping`:
   A fragment function runs a quad or simdgroup operation, recorded on every device: a device may
   shade a triangle it clips as several triangles, and then a quad a seam between the pieces crosses
-  runs once per piece, each run with the other piece's pixels as helper invocations, so the
-  operation counts or combines fewer active lanes than Metal's, whose quad holds all four.
+  runs once per piece, each run with the other piece's pixels as helper invocations, so a helper
+  query in either run names the other piece's covered pixels as helpers, where Metal's quad,
+  shaded once, names none.
 - `metal2vulkan-degrade-fragment-simdgroup-grouping` (precision).
   `PrecisionNote::FragmentSimdgroupGrouping`: A fragment function runs a simdgroup operation (a
   reduction, scan, vote, ballot, shuffle, broadcast or AGX multiply-add) or reads its
@@ -2120,8 +2171,12 @@ bound.
   quad's other covered pixels as helpers, where the device shades them as one quad: a ballot of the
   helper query names covered pixels as helpers on the M3 Max (3 of the 16 quads of an 8x8 target, 2
   to 4 of the 12 of a 7x5 one, under the full-screen triangle with every third pixel discarded) and
-  none on the device. A device whose fragment subgroup holds fewer than two quads combines the
-  one quad's pixels alone, so a reduction ahead of a `discard_fragment` counts no quad the discard
+  none on the device. A device whose fragment subgroup holds fewer than 32 lanes runs it as a
+  partly occupied simdgroup, its upper lanes inactive: a fill from past the subgroup reads an
+  inactive lane, which Metal leaves undefined (MSL 4.1 section 6.10.2: a thread needs to only read
+  data from another active thread in the SIMD-group), and the device reads the calling lane in its
+  place. Where the subgroup holds fewer than two quads, the device combines the one quad's pixels
+  alone, so a reduction ahead of a `discard_fragment` counts no quad the discard
   drops, where an Apple GPU's simdgroup counts the dropped quads of its 8x4 pixel block; the
   device states one fragment subgroup size, so no required size widens it, and no exact form
   exists there.
@@ -2159,14 +2214,19 @@ bound.
   framebuffer coordinates"). Metal, measured over 639 alphas a sample count on an Apple M3 Max under
   macOS 27.0.1, covers a pixel at one sample above an alpha of 1/2, and at two and four samples
   `ceil(alpha * n - t)` samples, `t` a 2x2 ordered dither of the pixel's window coordinates (1/8,
-  5/8; 7/8, 3/8), either count within an `f32` ulp of a threshold. Recorded bound, pixel by pixel
-  against Metal's reading: on lavapipe (Mesa 26.0.8, arm64) every pixel covers `floor(alpha * n)` or
-  `ceil(alpha * n)` samples, so within one sample of Metal's and Metal's where `alpha * n` is an
-  integer; at one sample, where lavapipe dithers too, a whole fragment is stored or dropped where
+  5/8; 7/8, 3/8), either count within an `f32` ulp of a threshold. Metal's rule is the GPU's own: an
+  AMD Radeon Pro 5300M under macOS 26.7.1 covers a pixel at one sample at an alpha of 1/2 or above,
+  and at two, four and eight samples `floor(alpha * n + 1 - t)` samples (1/8, 3/8; 5/8, 3/8);
+  on both, every pixel covers `floor(alpha * n)` or `ceil(alpha * n)`. Recorded bound, pixel by
+  pixel against Metal's reading: on lavapipe (Mesa 26.0.8, arm64) every pixel covers `floor(alpha *
+  n)` or `ceil(alpha * n)` samples, so within one sample of Metal's and Metal's where `alpha * n` is
+  an integer; at one sample, where lavapipe dithers too, a whole fragment is stored or dropped where
   its alpha lies between its own threshold and 1/2 (2,560 of the sweep's 10,224 pixels); at four
   samples a pixel is one sample apart only within an `f32` ulp of a threshold (96 of 10,224). An
   NVIDIA RTX 5080 Laptop GPU stores a fragment of alpha 1/2 at one sample, where Metal drops it;
-  every other device and count is unmeasured.
+  every other device and count is unmeasured. At eight samples: the 5300M is measured (above); the
+  M3 Max renders no eight samples, so it has no answer there; no device the runtime runs on is
+  measured.
 - `metal2vulkan-degrade-rotated-blend-rounding` (precision). `PrecisionNote::RotatedBlendRounding`:
   A fragment function writes an attachment held with its channels rotated (`ARGB8Unorm`) whose blend
   is not exact by construction (`LoweringInputs::rotated_blends`): every blend but a minimum, a
@@ -2196,28 +2256,6 @@ bound.
   some channel written (`StageIo::half_blend_colors`, which the pipeline's stage reads), or its
   module names no math mode (under fast math the pipeline's stage records
   `PrecisionNote::HalfOutputFastMathBlend` instead).
-- `metal2vulkan-degrade-anisotropic-filter` (precision). `PrecisionNote::AnisotropicFilter`: The
-  module samples a texture through an anisotropic sampler with Metal's anisotropic filter emulated
-  by the device's samples at explicit levels (`lower::sampler::anisotropic`), on a device without
-  `samplerAnisotropy`, every Vulkan sampler being isotropic there, each tap the device's isotropic
-  filter: a sample without comparison of a 2D texture or 2D array at the fragment's implicit
-  level or with explicit gradients, or of a cube or cube array with explicit gradients, through a
-  constexpr sampler of `maxAnisotropy` above 1, or through a runtime sampler slot whose word states
-  anisotropy (under that word alone). A device with the feature samples with its own anisotropic
-  filter. The footprint's logarithms and powers are the device's `Log2` and `Exp2`, its level and
-  spacing unrounded, and a linear mip filter's two levels the device's own blend at the fractional
-  level, where Metal takes a piecewise-linear `log2`, 256ths and 4096ths. Cost: a
-  cube's taps step across its face by Metal's face gradients, and a tap past the face's edge reads
-  the next face as the device projects it, which Metal's own is not measured against.
-- `metal2vulkan-degrade-device-anisotropic-filter` (precision).
-  `PrecisionNote::DeviceAnisotropicFilter`: The module samples a texture through a sampler whose
-  anisotropy is known where Metal's anisotropic filter is not emulated
-  (`PrecisionNote::AnisotropicFilter`'s reach), on a device without `samplerAnisotropy`, which
-  filters it isotropically: a cube, a 3D texture, a comparison, a sample whose residency the
-  function observes, or a texture of another class than its declared one, at an implicit level or
-  with explicit gradients, through a constexpr sampler of `maxAnisotropy` above 1 or a runtime
-  sampler slot whose word states anisotropy (under that word alone). An argument buffer's
-  anisotropic sampler, which the function cannot record, is refused there (`SamplerAnisotropy`).
 - `metal2vulkan-degrade-device-point-size` (precision). `PrecisionNote::DevicePointSize`: A vertex
   function writes `[[point_size]]`, or a mesh function that outputs points `set_point_size`, on a
   device whose `pointSizeRange` ends below Metal's largest point, 511 pixels
@@ -2287,7 +2325,11 @@ bound.
   device that computes `half` in 16 bits under the 16-bit float controls, a `half` one is the
   device's 16-bit `Fma` on the `half` operands. Recorded bound: a `half` result
   held in `float` within one `half` ulp of Metal's; a `float` one, and a 16-bit one, within half an
-  ulp of the product plus half an ulp of the result, in its own format.
+  ulp of the product plus half an ulp of the result, in its own format, but where the unfused
+  product overflows: an unfused `half` product can overflow where Metal's fused result is finite,
+  and the overflow is the device's answer (a 16-bit product of magnitude `65520` or more is the
+  infinity of its sign, so `fma(256.0h, 256.0h, -65504.0h)` answers `inf` on lavapipe where Metal
+  answers 32).
 - `metal2vulkan-degrade-device-texel-conversion` (precision).
   `PrecisionNote::DeviceTexelConversion`: Native device sampling (a texel conversion): the module
   hands a read, sample or gather with a `float` result the device's own conversion of the texel's
@@ -2331,19 +2373,52 @@ bound.
   `half` operation's, a function's, a conversion from `float`'s, a texel's) by the device's
   conversion of the `float` to 16 bits and its widening, on every device with `shaderFloat16`.
   Without the float controls that make that conversion Metal's `half(float)` (`RoundingModeRTE`,
-  `DenormPreserve` and `SignedZeroInfNanPreserve` for 16 bits) the conversion is the device's own.
-  Under them it is Metal's by the Vulkan spec, but a driver's compiler may fold the conversion's
-  round trip into the value it started from (NVIDIA's does) or fuse the `float` addition,
-  subtraction, multiply or fused multiply-add computing the value into the narrowing and round its
-  exact result once (RADV's does, one `half` ulp from Metal's where the `float` result lies on a
-  `half` midpoint), so a pipeline that rounds through the pair records the note there too, a
-  static note of the rounding. Under those controls a `half` `+`, `-`, `*`, `/` and `sqrt` are the
-  device's 16-bit instructions, whose results take no such rounding. Also recorded where a `half`
-  read from its bits is the device's widening, or a `half` encoded to its bits (where they are not
-  the bits it was read from) is the device's narrowing, and that conversion is not under those
-  controls: the device's conversion without them, and `GLSL.std.450 UnpackHalf2x16` and
-  `PackHalf2x16` on every device without `shaderFloat16`. A half denormal may read or encode as the
-  zero of its sign.
+  `DenormPreserve` and `SignedZeroInfNanPreserve` for 16 bits; on a device without 16-bit
+  `DenormPreserve`, the other two, with `metal2vulkan-degrade-device-half-denormals`) the conversion
+  is the device's own. The conversion and its widening are each decorated `NoContraction` with or
+  without those controls: Vulkan assumes `AllowTransform` on an operation without it ("Precision and
+  Operation of SPIR-V Instructions"), which reaches a conversion though the SPIR-V specification
+  words `NoContraction` for an arithmetic instruction, and Mesa's compiler folds an undecorated pair
+  into the value it started from. A driver that folds a decorated pair leaves the device's own
+  answer, within this note. Under them it is Metal's by the Vulkan spec, but a driver's compiler may
+  fold the conversion's round trip into the value it started from (NVIDIA's does) or fuse the
+  `float` addition, subtraction, multiply or fused multiply-add computing the value into the
+  narrowing and round its exact result once (RADV's does, one `half` ulp from Metal's where the
+  `float` result lies on a `half` midpoint), so a pipeline that rounds through the pair records the
+  note there too, a static note of the rounding. Under those controls a `half` `+`, `-`, `*`, `/`
+  and `sqrt` are the device's 16-bit instructions between exact conversions, Metal's by the Vulkan
+  spec, but a driver's compiler may compute them in `float` and leave them unrounded, so a pipeline
+  holding a 16-bit `+`, `-`, `*`, `/` or fused multiply-add records the note too, on every device, a
+  static note of the rounding (a `sqrt` alone does not). Intel's Windows driver 101.2145 on a UHD
+  Graphics 630 does so: a tree of three 16-bit `OpFAdd`s, or `Fma`s of a product, each decorated
+  `NoContraction` under all three 16-bit controls, on 4,096 invocations, matched neither the `half`
+  tree nor the `float` tree rounded once on 2,284 sums and 4,080 products, each printed one a
+  `float` of more significant bits than a `half` holds (the Iris Xe under Mesa ANV 26.2.6 gave the
+  `half` tree on every one). A chain the program then stores as `half` is the `float` chain rounded
+  once: in the runtime's quad test there, 112 of its 1,536 compared halves, by 1 code at 100 of them
+  and by up to 40 where the operands cancel. Also recorded where a `half` read from its bits is the
+  device's widening, or a `half` encoded to its bits (where they are not the bits it was read from)
+  is the device's narrowing, and that conversion is not under those controls: the device's
+  conversion without them, and `GLSL.std.450 UnpackHalf2x16` and `PackHalf2x16` on every device
+  without `shaderFloat16`. A half denormal may read or encode as the zero of its sign.
+- `metal2vulkan-degrade-device-half-denormals` (precision). `PrecisionNote::DeviceHalfDenormals`:
+  half denormals may flush to zero where Metal preserves them. The module computes `half` under
+  the 16-bit float controls on a device that offers `shaderFloat16` with 16-bit `RoundingModeRTE`
+  and `SignedZeroInfNanPreserve` but not 16-bit `DenormPreserve`, so its entry declares
+  those two and no denormal mode: a `half` `+`, `-`, `*`, `/`, `sqrt` and fused multiply-add are
+  the device's 16-bit instructions, its `half` values are held at 16 bits, a `float` rounds to
+  `half` through the conversion and its widening, and a `half` widens from and narrows to its bits
+  by the device's conversion, each Metal's but for a half denormal (a magnitude below `2^-14`),
+  operand or result, which the device may read or answer as the zero of its sign (and but for the
+  rounding `metal2vulkan-degrade-native-half-conversion` records for the 16-bit arithmetic and
+  the conversion pair). Recorded by
+  every module that declares those controls on such a device, and by no other: a device with
+  16-bit `DenormPreserve` declares it too and records nothing, and a device lacking another
+  control computes `half` in `float` (`metal2vulkan-degrade-native-half-conversion`,
+  `metal2vulkan-degrade-native-half-quantize`). Run on lavapipe (Mesa 26.2.4 in the pinned
+  lavapipe image), whose controls have this shape. Turnip on an Adreno GPU before the 8xx series
+  reports the same controls (Mesa 26.3.1's `tu_device.cc`): not measured on a tile-based phone
+  GPU; no such device in the lab.
 - `metal2vulkan-degrade-native-half-quantize` (precision). `PrecisionNote::NativeHalfQuantize`:
   Native half rounding (a quantize): the module rounds a `half` result it computes in `float` (a
   `half` operation's, a function's, a conversion from `float`'s, a texel's) by the device's
@@ -2379,7 +2454,9 @@ bound.
   `fadd`, `fsub`, `fmul`, `fdiv` or fused multiply-add whose other operands only the run knows:
   Metal keeps its bits, and the device's move of it as a `float` may quiet it (an RTX 3090 stores
   `0x7fc00321` where Metal stores `0x7f800321`; the other cards in the runs so far kept the bits).
-  A `half` constant moves as its bits and records nothing; `double` is not measured.
+  A `half` constant moves as its bits and records nothing; `double` is not measured. The note
+  covers a NaN's payload moved through loads, stores and selects as well as one an operation
+  computes.
 - `metal2vulkan-degrade-native-min-max` (precision). `PrecisionNote::NativeMinMax`: Native device
   maths: Metal's `fmin`, `fmax`, `min3`, `max3`, `clamp` or `saturate` (its `clamp(x, +0, 1)`) on
   `float` or `half` is the device's `GLSL.std.450` `NMin`, `NMax` or `NClamp`, and `median3`
@@ -2485,13 +2562,21 @@ bound.
   two below `0.0031308`, where Metal rounds the value to `2^-13` before its table, a step there
   spanning 1.6 codes), an sRGB twin's decoded value within half a `2^-13` step of Metal's table
   (`R10Unorm_X6_sRGB`'s and `RGB10A2Unorm_sRGB`'s colour 1.64 steps) beyond the `Pow`'s bound, a
-  `half` result within one `half` ulp. A texture a heap holds by its raw texels alone
-  (`BGR10_XR`, `BGRA10_XR`, `R10Unorm_X6`, `RG10Unorm_X12` and the bfloat formats), whose
-  `float` read, sample or gather through an argument buffer the
-  function decodes the same way: such a stage records the note as a specialized note, holding
-  where a texture its handles can name is one (`SpecKey::HeapRawTextures`, which a runtime gives
-  from the textures the command makes resident or binds), so a reading of the module alone
-  holds it, and so does a command that can name one.
+  `half` result within one `half` ulp. A texture buffer held as words converts its
+  extended-range texels the same way, and encodes a write's 8-bit sRGB colour by
+  `unorm4x8_srgb`'s pack; its `float` read and write record the note where the profile holds an
+  extended-range format's texture buffers as words, and its write where it holds an 8-bit sRGB
+  one's so, the routine converting every format the profile holds as words. Its other
+  conversions are exact: a normalized code to its correctly rounded quotient, a value to the exact
+  product's code rounded to nearest even, a half or small float exactly, and a write's half or
+  small float toward zero, as Metal's kernel writes. A fragment function's write in a pipeline of
+  `TextureWriteRoundingMode::NearestEven` rounds a half or small float to nearest even instead (a
+  half-float channel's finite value past the largest to the infinity, an `RG11B10Float` channel's
+  held at the largest finite value) and an `RGB9E5Float` word's mantissas half up, as Metal's
+  texture buffer stores them at that mode (an Apple M3 Max, macOS 27.0.1, by the conformance
+  crate's probe `texture_buffer_write_rounding`: every channel that is not a NaN, 262,112
+  half-float and 196,583 `RG11B10Float` channels of each texel type, and 65,536 `RGB9E5Float`
+  texels).
 - `metal2vulkan-degrade-device-fragment-runs` (precision). `PrecisionNote::DeviceFragmentRuns`: A
   fragment function that writes memory (`StageInterface::writes_memory`) in a render pipeline of
   more than one sample, which the pipeline's compile records on its fragment stage, decided by the
@@ -2544,12 +2629,11 @@ named states the rule in full.
   crosses is. Measured (the conformance case `fractional-viewport-coverage`), Metal on an Apple M3
   Max covers every pixel the viewport overlaps, a pixel it holds only part of included, and so do
   RADV on an RX 7900 XTX, two Radeon 780Ms (1002:15bf, 1002:1900) and an RX 550, and NVIDIA's driver
-  on an RTX 3090, an RTX 2080 and an RTX 5080 (m3-max-64279, 64288, 64280, 64323, 64286, 64287,
-  64282). Two devices differ. lavapipe covers such a pixel only where its sample lies in the
-  primitive clipped to the viewport (344 elements). The Iris Xe (ANV) covers every pixel the
-  viewport's near edges cross, as Metal does, and no pixel its far edges cross (m3-max-64281): where
-  that pixel's sample lies outside the viewport or on its edge, this is the difference (240
-  elements); where the sample lies inside, it is a driver bug, a known gap of the runtime (its
+  on an RTX 3090, an RTX 2080 and an RTX 5080. Two devices differ. lavapipe covers such a pixel only
+  where its sample lies in the primitive clipped to the viewport (344 elements). The Iris Xe (ANV)
+  covers every pixel the viewport's near edges cross, as Metal does, and no pixel its far edges
+  cross: where that pixel's sample lies outside the viewport or on its edge, this is the difference
+  (240 elements); where the sample lies inside, it is a driver bug, a known gap of the runtime (its
   README, Known gaps of render encoders).
 - **A line's tie-break is the device's own.** Lines draw by Bresenham's rule, which is Metal's
   (`bresenhamLines`, the runtime's floor): the pixels whose diamond the line exits, each within
@@ -2559,6 +2643,14 @@ named states the rule in full.
   driver covers there. Measured, where a line of the conformance case
   `primitive-type-restart-indices` runs through the boundary point (3.5, 1.0), Metal on an Apple M3
   Max covers the lower pixel and NVIDIA's driver on an RTX 5080 the upper.
+- **The triangle fill mode of raw value 2 fills the triangle, on every device.**
+  `MTLTriangleFillMode` declares `Fill` (0) and `Lines` (1) alone (`MTLRenderCommandEncoder.h`),
+  and Apple's OpenGL renderer sends 2 for `glPolygonMode(GL_POINT)`. Measured, Metal draws a
+  triangle's vertices as points of one pixel under it on an Apple M3 Max and an Intel UHD Graphics
+  630, and fills the triangle on an AMD Radeon Pro 5300M. The runtime takes it as `Fill`
+  (`RenderCommandEncoder::set_triangle_fill_mode`), the answer that needs no device feature and no
+  pipeline of its own. A form that draws the vertices as points waits for a guest's report that the
+  points answer matters.
 - **A memory-writing fragment function runs as many times as the device runs it.** Metal's GPUs
   were measured to run a memory-writing fragment once per covered sample; documented Metal names
   no count; here the count is the device's, for its memory writes and for anything it derives from
@@ -2572,6 +2664,18 @@ named states the rule in full.
   same precise count as `Counting`, nonzero exactly where a sample passed
   (`RenderCommandEncoder::VISIBILITY_NOTE`, section 9). The conformance cases `visibility-boolean-*`
   compare its word as nonzero alone.
+- **A pass whose `visibilityResultType` is `Accumulate` writes its results as a `Reset` pass
+  does, on every device.** `MTLRenderPass.h` documents `MTLVisibilityResultTypeAccumulate` in
+  one sentence: "Accumulate visibility results data across multiple render passes." Measured (the
+  conformance cases `visibility-*-accumulate*`), Metal on an Apple M3 Max (macOS 27.0.1) adds a
+  `Counting` result into the word's low 32 bits, wrapping there and keeping its high 32 bits, and
+  ORs a `Boolean` one into it, while Metal on an AMD Radeon Pro 5300M and an Intel UHD Graphics
+  630 (macOS 26.7.1) writes the result in place of the word, as `Reset` does. The runtime writes
+  each result in place of its word (`RenderCommandEncoder::set_visibility_result_mode`). The
+  documented sum needs an add of a query's count into a buffer word, a pass of the runtime's own
+  after the rendering, which is not built; once built it replaces this answer on every device. A
+  count that a command ending the rendering would split is refused until then
+  (`DrawKind::VisibilityResultInterrupt`), as its answer needs the same add.
 - **A render pipeline state whose fragment function writes depth, with no depth attachment format,
   is made, and its depth output goes nowhere**, where the driver of an Apple M3 Max (macOS
   27.0.1) refuses it outside the private OpenGL mode with "depthAttachmentPixelFormat is not valid
@@ -2631,15 +2735,30 @@ named states the rule in full.
   `Device::heap_texture_size_and_align`, its README's textures): the device's own image
   requirements, not Metal's, the size rounded up to and the alignment raised to the device's
   `bufferImageGranularity`, so a buffer placed by the same answers never shares a granularity page
-  with the texture. The answers differ by device, so the consumer places by this device's. The
-  conformance suite does not compare the two numbers with Metal's; it holds each answer to three
-  steps: (1) the alignment is a power of two; (2) a Private descriptor's texture is made at offset
-  `align` in a heap of `align + size` bytes; (3) there, level 0's first slice written from a buffer
-  reads back unchanged. A Shared, Managed or Memoryless descriptor is held to step 1 alone, as the
-  runtime places heap textures in Private blocks only. A descriptor whose bytes the runtime does not
-  move (depth and stencil both, multisample, `Depth32Float`) is held to steps 1 and 2.
+  with the texture. The answers differ by device, so the consumer places by this device's. A texture
+  buffer's are Metal's: its texels' bytes, the width times a texel's, at an alignment of 16, raised
+  to the device's texel-buffer offset alignment for the format where that is larger
+  (`Device::minimum_texture_buffer_alignment`). The conformance suite does not compare the two
+  numbers with Metal's; it holds each answer to three steps: (1) the alignment is a power of two;
+  (2) a Private descriptor's texture is made at offset `align` in a heap of `align + size` bytes;
+  (3) there, level 0's first slice written from a buffer reads back unchanged. A Shared descriptor
+  is held to the same steps in a heap of a Shared block where the runtime makes it there (on a
+  device without unified memory always, as an image of its own; on one with it where the
+  device's image takes the Shared memory type), and to step 1 where its placement there is
+  `Gap::HeapTexture`. A Managed or
+  Memoryless descriptor is held to step 1 alone, as no heap of either mode is made. A descriptor
+  whose bytes the runtime does not move (depth and stencil both, multisample, `Depth32Float`) is
+  held to steps 1 and 2.
 - **Apple's private texture usage bits are kept** in `TextureUsage` (`NO_CONCURRENT_ACCESS`,
   `VIDEO`, `BLOCK_WRITES_ONLY`).
+- **A pipeline state's `allocatedSize` is the bytes of its translated SPIR-V**
+  (`metal2vulkan-runtime`'s `ComputePipelineState::allocated_size` and
+  `RenderPipelineState::allocated_size`): a compute state's kernel module, a render state's
+  stages' modules summed, taken as a number when the state's content is made. It is our code's
+  size, not the driver's compiled binary, which the runtime does not measure, so it is not Metal's
+  number for the same state, and the conformance suite does not compare the two. No variant the
+  runtime makes later for a dispatch or a pass counts, so a state's answer never changes once it
+  is made.
 - **A heap's buffer and texture over the same bytes alias them, in the device's layout**, not
   Apple's tiled or compressed one.
 - **The runtime's Managed copies read the consumer's bytes when the GPU reaches them**
@@ -2686,8 +2805,8 @@ named states the rule in full.
   an AMD Radeon Pro 5300M and an Intel UHD Graphics 630 under macOS 27.0.1. On the M3 Max a
   kernel's store of it writes nothing, `float` and `half` alike, and the memory keeps what it
   held, while the same kernel's store of the run value is written (the fixture
-  `sfold_fast_poison`, case `2d9a7e3091e1f9d9`, job m3-max-12877; the case stays out of the
-  corpus, whose comparisons are exact).
+  `sfold_fast_poison`, case `2d9a7e3091e1f9d9`; the case stays out of the corpus, whose comparisons
+  are exact).
 - **A linked function's constant without a value reads as zero too**, where the function was made
   specialized (section 3, "Linked functions: names and constants"). Metal makes that pipeline,
   and its read is undefined: a kernel storing `x * scale + 1` of such a function stored nothing on
@@ -2701,6 +2820,20 @@ named states the rule in full.
   where a loop's trip count is computed from it, the kernel stores nothing at all (the probe
   `static_init_division.m`). A vector division with a zero lane is still
   `Unsupported{StaticInitializer}`.
+
+**Samplers**
+
+- **A sampler of `minFilter` or `magFilter` 2 filters as nearest.** 2 is
+  `MTLSamplerMinMagFilterCubic`, which the SDK headers, Apple's `MTLSamplerMinMagFilter` page and
+  the Metal Shading Language specification do not declare, and no family, feature set or property
+  tells a program about it. Metal makes a sampler state of it on every Mac measured, and what a
+  sample through it reads is the Mac's: an Apple M3 Max (macOS 27.0.1) filters it over a footprint
+  wider than one texel, and a Radeon Pro 5300M and an Intel UHD Graphics 630 (macOS 26.7.1) read
+  the nearest texel (the conformance case `sampler-cubic-filter`). The runtime makes the state and
+  filters it as nearest on every device, the x86 Macs' answer: its device sampler and its sampler
+  word are the nearest filter's (`SamplerMinMagFilter::Cubic`). A guest's raw 2 reaches the
+  runtime as that variant. A constexpr sampler of `filter::bicubic` is another path, sampled
+  through Metal's bicubic filter (section 1, `PushField::BicubicTexels`).
 
 **Linked functions**
 
@@ -2726,8 +2859,8 @@ named states the rule in full.
   Apple's OpenCL compiler spells these on every `convert_<type>[_sat][_<mode>]`.
 
   In OpenCL mode (`ComputePipelineDescriptor::open_cl_mode_enabled`) Metal honors them. Measured
-  over OpenCL C of our own, one work-item per operand (probe jobs m3-max-15651 on a Radeon Pro
-  5300M and m3-max-15652 on a UHD Graphics 630, both macOS 26.7.1):
+  over OpenCL C of our own, one work-item per operand (probes on a Radeon Pro 5300M and a UHD
+  Graphics 630, both macOS 26.7.1):
 
   | Form, OpenCL mode | Radeon Pro 5300M | UHD Graphics 630 | Runtime |
   |---|---|---|---|
@@ -2747,9 +2880,9 @@ named states the rule in full.
   side of the integer.
 
   Outside OpenCL mode Metal's compilers do not answer them alike. Measured over the owned fixture
-  `kernel_convert_rounding_modes`'s edge values, one kernel per form (probe jobs m3-max-14380 on a
-  Radeon Pro 5300M and m3-max-14381 on a UHD Graphics 630, both macOS 26.7.1; m3-max-14382 on the
-  M3 Max, macOS 27.0.1), the runtime differs from a Mac in three places:
+  `kernel_convert_rounding_modes`'s edge values, one kernel per form (probes on a Radeon Pro 5300M
+  and a UHD Graphics 630, both macOS 26.7.1, and on the M3 Max, macOS 27.0.1), the runtime differs
+  from a Mac in three places:
 
   | Form | M3 Max | Radeon Pro 5300M | UHD Graphics 630 | Runtime |
   |---|---|---|---|---|
@@ -2763,28 +2896,27 @@ named states the rule in full.
   wraps (the M3 Max creates none), and a float to an integer by `.rtp` or `.rtn` truncates on the
   5300M (the others create none). The M3 Max's compiler service exits on the forms it does not
   compile, where the runtime compiles them all.
-- **`vstore_half` and `vstorea_half` with a rounding (`_rtz`, `_rtp`, `_rtn`) store each lane as
-  the device converts a `float` to `half`, to nearest even.** Measured over 32 values among them
-  ties, overflows past the largest `half`, subnormals and zeros, with the `vstore_half4` forms alike
-  (probe jobs m3-max-15563 on the M3 Max, macOS 27.0.1; m3-max-15564 on a Radeon Pro 5300M and
-  m3-max-15584 on a UHD Graphics 630, macOS 26.7.1):
+- **`vstore_half` and `vstorea_half` with a rounding (`_rtz`, `_rtp`, `_rtn`) store each lane as the
+  device converts a `float` to `half`, to nearest even.** Measured over 32 values among them ties,
+  overflows past the largest `half`, subnormals and zeros, with the `vstore_half4` forms alike
+  (probes on the M3 Max, macOS 27.0.1, and on a Radeon Pro 5300M and a UHD Graphics 630, macOS
+  26.7.1):
 
   | Form | M3 Max | Radeon Pro 5300M | UHD Graphics 630 | Runtime |
   |---|---|---|---|---|
   | `vstore_half_rtz`, `_rtp`, `_rtn` (`70000.0` by `_rtz`) | as named (`0x7bff`) | nearest even (`0x7c00`) | nearest even (`0x7c00`) | nearest even (`0x7c00`) |
-- **A float past an integer's range converts to the integer's nearest bound, a `long` of an
-  infinity too, where Metal's is 0.** MSL states two answers of a conversion from a floating-point
-  type to an integer (MSL 8.6): it rounds toward zero, and a NaN converts to 0. Metal's compiler
-  spells every such conversion of MSL as an `air.convert` call (measured over `int`, `uint`,
-  `static_cast` and two-lane vector forms of `float` and `half`, in a kernel and in fragment
-  functions, with fast math on and off: probe job m3-max-55309, Metal compiler 32023.922), which
-  the runtime converts so, and which takes a value past the destination's range to its nearest
-  bound. Metal on the M3 Max (macOS 27.0.1) answers the same at every width from `char` to
-  `ulong`, from `float` and from `half`, but converts either infinity to a `long` as 0, where
-  `ulong` of +inf is its maximum (conformance case `nan-to-integer-conversions`). A plain LLVM
-  `fptosi` or `fptoui`, which Metal's compiler does not emit, is Vulkan's `OpConvertFToS` or
-  `OpConvertFToU`, whose result for a NaN or a value its integer cannot hold SPIR-V leaves
-  undefined: the device's own.
+- **A float past an integer's range converts to the integer's nearest bound, a `long` of an infinity
+  too, where Metal's is 0.** MSL states two answers of a conversion from a floating-point type to an
+  integer (MSL 8.6): it rounds toward zero, and a NaN converts to 0. Metal's compiler spells every
+  such conversion of MSL as an `air.convert` call (measured over `int`, `uint`, `static_cast` and
+  two-lane vector forms of `float` and `half`, in a kernel and in fragment functions, with fast math
+  on and off: a probe, Metal compiler 32023.922), which the runtime converts so, and which takes a
+  value past the destination's range to its nearest bound. Metal on the M3 Max (macOS 27.0.1)
+  answers the same at every width from `char` to `ulong`, from `float` and from `half`, but converts
+  either infinity to a `long` as 0, where `ulong` of +inf is its maximum (conformance case
+  `nan-to-integer-conversions`). A plain LLVM `fptosi` or `fptoui`, which Metal's compiler does not
+  emit, is Vulkan's `OpConvertFToS` or `OpConvertFToU`, whose result for a NaN or a value its
+  integer cannot hold SPIR-V leaves undefined: the device's own.
 
 **Inline assembly**
 
@@ -2822,8 +2954,9 @@ named states the rule in full.
   A function kernel's argument of 8- or 16-byte alignment bound at a multiple of 4 below it is not
   refused: that rule reaches each of its elements at its own address, and the dispatch runs a
   variant of the kernel that reaches them there (section 1, `LoweringInputs::word_bound_buffers`),
-  though Metal's API validation refuses that bind offset too. Such a buffer that a 64-bit atomic
-  may reach off a multiple of 8, a draw's, and a consumer-compiled kernel's are still refused.
+  though Metal's API validation refuses that bind offset too; a draw's vertex or fragment
+  function bound so runs the state's content lowered the same way. Such a buffer that a 64-bit
+  atomic may reach off a multiple of 8, and a consumer-compiled function's, are still refused.
 - **A bound kernel buffer's out-of-bounds reach is its descriptor's, a few bytes wider than the
   buffer** on a device that binds a kernel's buffers (section 1,
   `DeviceProfile::binds_kernel_buffers`). Out-of-bounds accesses of a buffer are undefined in
@@ -2889,6 +3022,53 @@ named states the rule in full.
   0xcc)` through an `RGBA8Unorm` view of `(Blue, Green, Red, Alpha)` leaves `(0xb3, 0x66, 0x33,
   0xcc)`, `crates/metal2vulkan-conformance/probes/swizzled_view_stores.m`) and Metal's validation
   refuses the write, the view reporting no `ShaderWrite` usage.
+- **A kernel's or vertex function's `calculate_clamped_lod` through a sampler argument answers
+  from the sampler's resource ID word** under the identity domains (the runtime): 0 where the
+  sampler has no mip filter, else the level a nearest mip filter reads at its `lodMinClamp`,
+  bounded by the texture's last level; `calculate_unclamped_lod` there answers 0. The MSL
+  specification leaves both undefined outside a fragment function (section 6.13, "otherwise, the
+  behavior is undefined"). An Apple M3 Max and an M4 were measured to answer the same, except
+  under a linear mip filter with an `lodMinClamp` between whole levels, where they answer the
+  clamp truncated onto sixty-fourths of a level (0.3 reads 19/64).
+
+**Textures**
+
+- **A depth texture read through a colour texture slot reads (d, 0, 0, 1)**, where `d` is the
+  depth: Vulkan's answer for a view of the depth aspect (its conversion to RGBA and component
+  substitution). Metal states no channels for a depth texture bound to a `texture2d<float>`
+  argument, and its GPU families answer three ways; the red channel is the depth on every Mac.
+  Measured with the owned fixture `dvw_depth_views` on a `Depth32Float` and a `Depth16Unorm`
+  texture (an Apple M3 Max under macOS 27.0.1; an AMD Radeon Pro 5300M and an Intel UHD Graphics
+  630 under macOS 26.7.1; the conformance case `depth-colour-reads`):
+
+  | Read | M3 Max | Radeon Pro 5300M | UHD Graphics 630 | Runtime |
+  |---|---|---|---|---|
+  | a sample | `(d, d, d, 1)` | `(d, d, d, d)` | `(d, 0, 0, 1)` | `(d, 0, 0, 1)` |
+  | a sample past the edge, opaque white border | `(1, 1, 1, 1)` | `(1, 1, 1, 1)` | `(1, 0, 0, 1)` | `(1, 0, 0, 1)` |
+  | a gather of green | `d` | `d` | `0` | `0` |
+  | a gather of alpha | `1` | `d` | `1` | `1` |
+
+  Each composes a view's swizzle over its own answer, as the runtime does: through a view
+  swizzled `(Green, Red, One, Zero)` a sample reads `(d, d, 1, 0)` on the M3 Max and the 5300M and
+  `(0, d, 1, 0)` on the 630. A `depth2d` sample and comparison of the same texture answer alike on
+  all three and on the runtime. No one answer is every Mac's (the 5300M's alpha is the depth, the
+  others' 1), and another base mapping of a depth view would be a non-identity component mapping,
+  whose opaque black border Vulkan defines only with `borderColorSwizzle`, outside the runtime's
+  floor.
+
+**Thread memory**
+
+- **An index past the end of an array field of a local struct does not reach its neighbouring
+  fields; undefined in MSL.** Where a function indexes an array of its own thread-space variable
+  (a field of a struct, or the whole variable) at an index only the run knows, through a
+  `getelementptr` whose run-time index steps over that array's elements and whose address is
+  only loaded from or stored to, the translator takes the access to stay inside the array, as the
+  Metal Shading Language leaves an index past an array's end undefined. So a struct that holds
+  such an array beside pointers or texture and sampler handles keeps them apart from it, and is
+  translated where it was refused. A read past the end reads zero and a write is dropped, in the
+  private arena as in a variable of its own, as an access past a private array is: the access
+  reaches no word, the array's own or another's. Metal's own access past the end reaches whatever
+  bytes follow the array: a neighbouring field or another variable.
 
 **Queues and command buffers**
 
@@ -2929,7 +3109,7 @@ named states the rule in full.
   buffer in flight. That is the order Apple describes for a tracked resource: the framework
   prevents subsequent commands from running until write operations finish. Metal's 0 words there
   is measured, not documented: on an M3 Max with macOS 27.0.1, the copy on the other queue ran
-  before the fill and read none of it in 5 runs of 5 (job m3-max-52432), and behind three busy
-  command buffers likewise (job m3-max-52415); Metal's tracking ordered the copy only against work
-  it had already submitted. The runtime's README states what was measured
-  (`crates/metal2vulkan-runtime/README.md`, "Queues, command buffers and events").
+  before the fill and read none of it in 5 runs of 5, and behind three busy command buffers
+  likewise; Metal's tracking ordered the copy only against work it had already submitted. The
+  runtime's README states what was measured (`crates/metal2vulkan-runtime/README.md`, "Queues,
+  command buffers and events").

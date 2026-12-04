@@ -10,7 +10,9 @@ use crate::air::abi::{
 use crate::air::intrinsics::{AirIntrinsic, Fragment as AirFragment, InterpolateAt};
 use crate::air::ir::{ArgIdx, Callee, InstKind, Type, TypeId as AirTypeId, Value};
 use crate::device::requirements::{VkExtension, VkFeature, VkLimit, VkProperty};
-use crate::error::{Attachment, Capability, Error, Feature, Unsupported};
+use crate::error::{
+    Attachment, Capability, Error, Feature, ImageblockCause, TessellationCause, Unsupported,
+};
 use crate::lower::arith::legal::{form_on, refuse_bfloat_color, refuse_int64_interface};
 use crate::lower::arith::{Form, Held};
 use crate::lower::select::SelectCx;
@@ -957,7 +959,7 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
             }
         }
         (ParamRole::PatchInput(PatchInput::ControlPoints { .. } | PatchInput::Patch { .. }), _) => {
-            return Err(Unsupported::not_implemented(Feature::Tessellation).into())
+            return Err(Unsupported::tessellation(TessellationCause::PatchInterface).into())
         }
         _ => return Err(cx.invariant("a stage-IO parameter of another stage")),
     };
@@ -1503,16 +1505,21 @@ fn first_vertex(cx: &mut SelectCx<'_>) -> super::FirstVertex {
 /// [`super::PrimitiveIdStore`]): its varying, the vertex index it divides, the draw's first
 /// vertex (the `BaseVertex` builtin with `shaderDrawParameters`, lane 0 of
 /// `PushField::BaseVertexInstance` without, as for `[[base_vertex]]`), and
-/// `PushField::VerticesPerPrimitive`. A post-tessellation vertex function's vertices are the
-/// tessellator's, whose primitive IDs are not built: `NotImplemented(Tessellation)`, as for a
-/// fragment function that reads `[[primitive_id]]` behind one (`link::tessellation`). A form
-/// that reads its draw's indices at their address ([`captured_index_type`]) draws them as
+/// `PushField::VerticesPerPrimitive`. A post-tessellation vertex function writes the patch's
+/// position, its patch input (`lower::tessellation`), which Metal's `[[primitive_id]]` behind it
+/// is: the patch's position in its draw, patch start included, the same in every instance and at
+/// every triangle the tessellator makes of the patch, with or without a patch index buffer
+/// (measured on an Apple M3 Max).
+/// A form that reads its draw's indices at their address ([`captured_index_type`]) draws them as
 /// `index count` vertices from vertex 0: its first vertex is 0
 /// ([`super::FirstVertex::Zero`]). The private list form draws its list from its first vertex,
 /// as a draw without indices does.
 fn primitive_id_output(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if matches!(cx.entry.ep.stage, AirStage::Vertex { patch: Some(_) }) {
-        return Err(Unsupported::not_implemented(Feature::Tessellation).into());
+        crate::lower::tessellation::read_patch_position(cx)?;
+        let object = primitive_id(&mut cx.families.stage_io, IoDir::Output)?;
+        cx.families.stage_io.primitive_id = Some(super::PrimitiveIdStore::Patch { object });
+        return Ok(());
     }
     cx.push.insert(PushField::VerticesPerPrimitive);
     let first = match captured_index_type(cx).is_some() && !listed(cx) {
@@ -1528,7 +1535,7 @@ fn primitive_id_output(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         StageBuiltin::VertexIndex,
     );
     let object = primitive_id(sp, IoDir::Output)?;
-    sp.primitive_id = Some(super::PrimitiveIdStore {
+    sp.primitive_id = Some(super::PrimitiveIdStore::Vertex {
         vertex,
         first,
         object,
@@ -1767,7 +1774,7 @@ fn input_builtin(
         }
         Bi::AmplificationCount => return Err(cx.invariant("an amplification count as a builtin")),
         Bi::PositionInPatch | Bi::PatchId => {
-            return Err(Unsupported::not_implemented(Feature::Tessellation).into())
+            return Err(Unsupported::tessellation(TessellationCause::PatchInterface).into())
         }
         Bi::Position(i) if !vertex => {
             // Metal's fragment position is the pixel-center, non-perspective position; another
@@ -2092,7 +2099,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         }
         // An imageblock output is not implemented.
         if let OutputRole::ImageblockData(_) = &o.role {
-            return Err(Unsupported::not_implemented(Feature::Imageblocks).into());
+            return Err(Unsupported::imageblocks(ImageblockCause::FragmentData).into());
         }
         // A stencil output on a device without stencil export is no output: each return keeps
         // the fragment only where the output holds the bit the draw pushes, and the consumer
@@ -2333,7 +2340,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         primitive_id_output(cx)?;
     }
     if cx.inputs.indirect_range && cx.stage == Stage::Vertex {
-        indirect_range(cx)?;
+        indirect_range(cx);
     }
     // The pass's colors the pipeline lacks, which plain Metal zeroes where a draw covers them.
     if cx.stage == Stage::Fragment {
@@ -2412,50 +2419,23 @@ fn indices_feature(cx: &SelectCx<'_>) -> Feature {
 /// Plan the execution range test of a vertex function compiled under
 /// `LoweringInputs::indirect_range` ([`super::StageIoPlan::indirect_range`]): its range's address
 /// and its command, pushed, and its `Position` output, where it has one. The range is read by
-/// address: a device without device addresses refuses it.
-fn indirect_range(cx: &mut SelectCx<'_>) -> Result<(), Error> {
-    let f = cx.profile.fields();
-    if f.buffer_access != crate::device::profile::BufferAccess::Addressed || !f.leaf.int64 {
-        return Err(Unsupported::needs_any_of(
-            Feature::GpuEncodedIndirectCommands,
-            vec![cx.profile.addressed_needs()],
-        )
-        .into());
-    }
+/// address.
+fn indirect_range(cx: &mut SelectCx<'_>) {
     cx.push.insert(PushField::IndirectRange);
     cx.push.insert(PushField::IndirectSequence);
     cx.push.insert(PushField::IndirectBase);
     let sp = &mut cx.families.stage_io;
     sp.indirect_range = Some(sp.invariant);
-    Ok(())
-}
-
-/// Refuse the de-indexed or private list form ([`indices_feature`]) on a device without device
-/// addresses, naming what it needs: the indices are reached by address.
-fn refuse_unaddressed(cx: &SelectCx<'_>) -> Result<(), Error> {
-    if cx.profile.fields().buffer_access != crate::device::profile::BufferAccess::Addressed {
-        return Err(Unsupported::needs_any_of(
-            indices_feature(cx),
-            vec![cx.profile.addressed_needs()],
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Plan the index read of type `ty` of the de-indexed form or the private list form once
 /// ([`super::CapturedIndex`]): its address push field, the de-indexed form's layout, the private
-/// list form's first vertex (as the primitive ID's,
-/// [`first_vertex`]) and its fact, and the vertex index builtin. Refused ([`indices_feature`]) on
-/// a device without device addresses.
-pub(super) fn captured_index(
-    cx: &mut SelectCx<'_>,
-    ty: crate::metal::IndexType,
-) -> Result<(), Error> {
+/// list form's first vertex (as the primitive ID's, [`first_vertex`]) and its fact, and the vertex
+/// index builtin.
+pub(super) fn captured_index(cx: &mut SelectCx<'_>, ty: crate::metal::IndexType) {
     if cx.families.stage_io.captured_index.is_some() {
-        return Ok(());
+        return;
     }
-    refuse_unaddressed(cx)?;
     cx.push.insert(PushField::CaptureIndexAddress);
     let first = match listed(cx) {
         true => {
@@ -2476,7 +2456,6 @@ pub(super) fn captured_index(
         StageBuiltin::VertexIndex,
     );
     sp.captured_index = Some(super::CapturedIndex { vertex, ty, first });
-    Ok(())
 }
 
 /// Plan builtin parameter `b` of AIR type `ty`, a scalar integer, of a vertex function in the
@@ -2495,12 +2474,12 @@ fn captured_param(
     int_scalar(f)?;
     let source = match index {
         Some(index) => {
-            captured_index(cx, index)?;
+            captured_index(cx, index);
             Source::CapturedVertex(f)
         }
         // The private list form's base vertex lies before its list, found from its first vertex.
         None if listed(cx) => {
-            captured_index(cx, crate::metal::IndexType::UInt32)?;
+            captured_index(cx, crate::metal::IndexType::UInt32);
             Source::CapturedBaseVertex(f)
         }
         None => {

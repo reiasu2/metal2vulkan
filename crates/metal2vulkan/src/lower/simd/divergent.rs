@@ -15,7 +15,10 @@
 //!   multiply-add, and control barrier (a simdgroup barrier is a workgroup barrier in the
 //!   emulated tier; a threadgroup barrier after an early return must be reached by the returned
 //!   invocations too, or the barriers of the live ones would pair with the returned ones' next
-//!   exchange). A block that holds one is a sync block.
+//!   exchange), and an imageblock slice write every invocation shares, which ends in a workgroup
+//!   barrier (`texture::shared_slice`: the invocations live there write its cells among them). A
+//!   block that holds one is a sync block. The shared slice is never itself the reason a function
+//!   is walked: its guard's branch, at a workgroup-uniform point, is taken by every invocation.
 //! - **Uniform facts** for the walk: the blocks `uniform::Uniformity` proves workgroup uniform
 //!   (every invocation is live there, so the walk emits them as they are), and the branch
 //!   conditions and switch selectors it proves uniform (a construct that branches on one in a
@@ -48,22 +51,26 @@
 //! threadgroup's threads (`dispatch::KernelDecl::live`, which answers every invocation of a
 //! threadgroup that is not partial), so the invocations past them walk to each barrier as
 //! invocations that returned at entry, executing nothing else of the body: no store, load or
-//! atomic of theirs is made. Outside the emulated tier only the workgroup barriers are synchronizations
-//! ([`SyncSet::WorkgroupBarriers`]): a subgroup operation runs where `live` holds, so it sees the
-//! live invocations that execute it, its tangle in the source under maximal reconvergence. A loop
-//! vote there uses a workgroup word of its own (`RuntimeFact::PredicationVote`), declared when a
-//! synchronization lies in a loop.
+//! atomic of theirs is made. A kernel of the emulated tier is walked so where it holds any of the
+//! tier's synchronizations (`workgroup::check`), and its exchanges take the lanes past its
+//! threadgroup's threads as outside it (`workgroup::Emu`). Outside the emulated tier only the
+//! workgroup barriers and the shared slices are synchronizations ([`SyncSet::WorkgroupBarriers`]):
+//! a subgroup operation
+//! runs where `live` holds, so it sees the live invocations that execute it, its tangle in the
+//! source under maximal reconvergence. A loop vote there uses a workgroup word of its own
+//! (`RuntimeFact::PredicationVote`), declared when a synchronization lies in a loop.
 
 use std::collections::BTreeMap;
 
 use crate::air::ir::{BlockId, Idx, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::device::subgroup::Tier;
-use crate::error::{Error, Feature, Location, Needs, Unsupported};
+use crate::error::{Cause, Error, Feature, Location, Needs, PartialThreadgroupsCause, Unsupported};
 use crate::graph::LoopForest;
 use crate::lower::select::SelectCx;
 use crate::lower::strategy::{FamilyStrategy, Strategy};
 use crate::lower::sync::barrier::{self, BarrierStrategy};
+use crate::lower::texture;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::Stage;
 use crate::spirv::ids::DemoteTy;
@@ -82,7 +89,8 @@ pub enum SyncSet {
     #[default]
     Emulated,
     /// Every other tier: the control barriers emitted at `Workgroup` scope
-    /// (`barrier::is_workgroup_barrier`, which knows the function's `stage` and `tier`). A
+    /// (`barrier::is_workgroup_barrier`, which knows the function's `stage` and `tier`), and the
+    /// imageblock slice writes every invocation shares (`texture::shared_slice`). A
     /// subgroup or quad operation, a multiply-add, and a subgroup-scope barrier run where `live`
     /// holds, like any other instruction.
     WorkgroupBarriers { stage: Stage, tier: Tier },
@@ -94,7 +102,7 @@ impl SyncSet {
         match self {
             SyncSet::Emulated => is_sync(s),
             SyncSet::WorkgroupBarriers { stage, tier } => {
-                barrier::is_workgroup_barrier(s, stage, tier)
+                barrier::is_workgroup_barrier(s, stage, tier) || texture::shared_slice(s)
             }
         }
     }
@@ -154,7 +162,7 @@ pub fn is_sync(s: &Strategy) -> bool {
                     | SimdStrategy::Matrix(MatrixStrategy::Mac(_))
                     | SimdStrategy::Agx(AgxStrategy::MatMad(_))
             )
-    )
+    ) || texture::shared_slice(s)
 }
 
 /// Plan the predicated walk of the kernel of `cx` with synchronizations `set`: the uniform and sync
@@ -259,8 +267,8 @@ pub const VOTE_BYTES: u32 = 4;
 /// barriers are uniform and whose word does not fit runs no partial threadgroup instead
 /// (`MeshPlan::partial_groups` cleared, so the binder refuses such a draw), and a kernel's
 /// partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) is refused,
-/// `Unsupported{PartialThreadgroups}` needing the `Limit` of `maxComputeSharedMemorySize` its
-/// arena and word pass.
+/// `Unsupported{PartialThreadgroups}` of cause `VoteWord` needing the `Limit` of
+/// `maxComputeSharedMemorySize` its arena and word pass.
 pub fn barriers(
     cx: &mut SelectCx<'_>,
     strategy: &[Option<Strategy>],
@@ -299,7 +307,7 @@ pub fn barriers(
                         .inst(id)
                         .and_then(|v| strategy.get(v.index()))
                         .and_then(Option::as_ref)
-                        .is_some_and(|s| set.holds(s))
+                        .is_some_and(|s| set.holds(s) && !texture::shared_slice(s))
                 })
         });
         if !divergent && !partial {
@@ -333,9 +341,12 @@ pub fn barriers(
                 ..
             })) if !divergent => {
                 if cx.stage == Stage::Kernel {
-                    return Err(
-                        Unsupported::needs_any_of(Feature::PartialThreadgroups, limit).into(),
-                    );
+                    let cause = PartialThreadgroupsCause::VoteWord;
+                    return Err(Unsupported {
+                        cause: Some(Cause::PartialThreadgroups(cause)),
+                        ..Unsupported::needs_any_of(Feature::PartialThreadgroups, limit)
+                    }
+                    .into());
                 }
                 cx.families.mesh.partial_groups = false;
                 return Ok(());

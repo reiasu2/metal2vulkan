@@ -10,7 +10,10 @@
 //! (where the device imports host memory). A copied one moves the totals by its one copy in, its
 //! texels' bytes, its cause's pair and its buffer's memory class's bytes alike, every other
 //! cause's pair and the other class's bytes still; one in place moves nothing. On lavapipe each is
-//! copied for the cause it was made for: pitch (twice), alignment, render reach and host memory.
+//! copied for the cause it was made for: pitch (twice), alignment and render reach. The one over
+//! host memory's import is in place there, a CPU device whose external image query offers its
+//! linear image: its move home's save and write-back, which its make runs, move the restore pair
+//! (`OverCause::HostMemoryRestore`) by two copies and no other.
 //! lavapipe's linear tiling has its optimal tiling's features for every color format (Mesa's
 //! `lvp_formats.c`), so no texture here is copied for a format or usage.
 
@@ -18,8 +21,9 @@ use crate::counters::{Counters, OverCause, OverCopyKind, OVER_COPY_KINDS};
 use crate::{MemoryClass, Metrics, PixelFormat, TextureUsage};
 
 /// Every cause.
-const CAUSES: [OverCause; 12] = [
+const CAUSES: [OverCause; 14] = [
     OverCause::HostMemory,
+    OverCause::HostMemoryRestore,
     OverCause::DmaBuf,
     OverCause::DmaBufs,
     OverCause::Dedicated,
@@ -27,6 +31,7 @@ const CAUSES: [OverCause; 12] = [
     OverCause::Spilled,
     OverCause::Linear,
     OverCause::LinearFeatures,
+    OverCause::ViewStorage,
     OverCause::Pitch,
     OverCause::RenderReach,
     OverCause::Alignment,
@@ -38,6 +43,10 @@ fn pair(metrics: &Metrics, cause: OverCause) -> (u64, u64) {
     let m = metrics;
     match cause {
         OverCause::HostMemory => (m.over_copies_host_memory, m.over_copy_bytes_host_memory),
+        OverCause::HostMemoryRestore => (
+            m.over_copies_host_memory_restore,
+            m.over_copy_bytes_host_memory_restore,
+        ),
         OverCause::DmaBuf => (m.over_copies_dma_buf, m.over_copy_bytes_dma_buf),
         OverCause::DmaBufs => (m.over_copies_dma_bufs, m.over_copy_bytes_dma_bufs),
         OverCause::Dedicated => (m.over_copies_dedicated, m.over_copy_bytes_dedicated),
@@ -48,10 +57,32 @@ fn pair(metrics: &Metrics, cause: OverCause) -> (u64, u64) {
             m.over_copies_linear_features,
             m.over_copy_bytes_linear_features,
         ),
+        OverCause::ViewStorage => (m.over_copies_view_storage, m.over_copy_bytes_view_storage),
         OverCause::Pitch => (m.over_copies_pitch, m.over_copy_bytes_pitch),
         OverCause::RenderReach => (m.over_copies_render_reach, m.over_copy_bytes_render_reach),
         OverCause::Alignment => (m.over_copies_alignment, m.over_copy_bytes_alignment),
         OverCause::ImageMemory => (m.over_copies_image_memory, m.over_copy_bytes_image_memory),
+    }
+}
+
+/// `cause`'s copies of a kind the counters did not keep, of `metrics`.
+fn unkept(metrics: &Metrics, cause: OverCause) -> u64 {
+    let m = metrics;
+    match cause {
+        OverCause::HostMemory => m.over_copies_unkept_kind_host_memory,
+        OverCause::HostMemoryRestore => m.over_copies_unkept_kind_host_memory_restore,
+        OverCause::DmaBuf => m.over_copies_unkept_kind_dma_buf,
+        OverCause::DmaBufs => m.over_copies_unkept_kind_dma_bufs,
+        OverCause::Dedicated => m.over_copies_unkept_kind_dedicated,
+        OverCause::Surface => m.over_copies_unkept_kind_surface,
+        OverCause::Spilled => m.over_copies_unkept_kind_spilled,
+        OverCause::Linear => m.over_copies_unkept_kind_linear,
+        OverCause::LinearFeatures => m.over_copies_unkept_kind_linear_features,
+        OverCause::ViewStorage => m.over_copies_unkept_kind_view_storage,
+        OverCause::Pitch => m.over_copies_unkept_kind_pitch,
+        OverCause::RenderReach => m.over_copies_unkept_kind_render_reach,
+        OverCause::Alignment => m.over_copies_unkept_kind_alignment,
+        OverCause::ImageMemory => m.over_copies_unkept_kind_image_memory,
     }
 }
 
@@ -130,7 +161,8 @@ fn each_memory_class_counts_its_copies_bytes_alone() {
 
 /// The counters name each kind once, at its first copy, in that order, up to 256 kinds; a read
 /// from a number answers the kinds from it on. Filled past the bound, a copy of a kind first
-/// copied after the 256th counts as unkept, each time, and a copy of a kept kind never does.
+/// copied after the 256th counts as unkept, each time, under its cause too, and a copy of a kept
+/// kind never does.
 #[test]
 fn the_counters_name_each_copied_kind_once_up_to_their_bound() {
     let counters = Counters::new();
@@ -154,6 +186,20 @@ fn the_counters_name_each_copied_kind_once_up_to_their_bound() {
     let m = counters.metrics();
     assert_eq!(m.over_copies_unkept_kind, 4);
     assert_eq!(m.over_copies, kinds.len() as u64 + 5);
+    // The three unkept kinds' causes, the first of them copied twice.
+    let causes: Vec<(OverCause, u64)> = (CAUSES.iter())
+        .map(|&cause| (cause, unkept(&m, cause)))
+        .filter(|&(_, copies)| copies > 0)
+        .collect();
+    let cause = |at: usize| kinds[at].cause;
+    let expected: [(OverCause, u64); 3] = [
+        (cause(OVER_COPY_KINDS), 2),
+        (cause(OVER_COPY_KINDS + 1), 1),
+        (cause(OVER_COPY_KINDS + 2), 1),
+    ];
+    assert_eq!(causes, expected);
+    let sum: u64 = CAUSES.iter().map(|&cause| unkept(&m, cause)).sum();
+    assert_eq!(sum, m.over_copies_unkept_kind);
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -392,7 +438,24 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: an import: {error}"));
                 let imported = (device.new_buffer(import.id, 0, len, None)).expect("a buffer");
                 let usage = TextureUsage::SHADER_READ;
+                let counters = device.counters();
+                let before = counters.metrics();
                 let texture = over(name, &imported, (height, usage), first + 3, (0, pitch));
+                let after = counters.metrics();
+                // In place, its make runs its move home's save and write-back, so that the read
+                // counts none.
+                if texture.copied_over().is_none() {
+                    for (other, (copies, _)) in moved(&before, &after) {
+                        let expected = match other {
+                            OverCause::HostMemoryRestore => 2,
+                            _ => 0,
+                        };
+                        assert_eq!(
+                            copies, expected,
+                            "{name}: host memory's move home: {other:?}"
+                        );
+                    }
+                }
                 let cause = read_once(
                     (name, "host memory"),
                     &device,
@@ -400,7 +463,9 @@ mod on_device {
                     &texture,
                     (height, true, MemoryClass::Shared),
                 );
-                assert_eq!(cause, Some(OverCause::HostMemory), "{name}: host memory");
+                if lavapipe {
+                    assert_eq!(cause, None, "{name}: host memory, in place");
+                }
                 found.push(("host memory", cause));
                 drop((texture, imported, import));
                 wait_until(&device, "the release", || released.load(Ordering::SeqCst));

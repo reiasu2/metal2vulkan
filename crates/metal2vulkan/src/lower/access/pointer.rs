@@ -34,17 +34,16 @@
 //!   function form from the argument (C++ pointer arithmetic stays within `[b, b + size]`, and a
 //!   descriptor slot's range is at most `maxStorageBufferRange`), else the 2³² bytes from the
 //!   window's start (every pointer an access reaches). A slot whose address only a compare observes
-//!   is a `Whole` window. A wide pointer's address is its root entry's `guest + bind_offset +
-//!   offset`. With `shaderInt64` the address is a `u64`; without it, two `u32` words compared high
-//!   word first, and `SlotGuestBase` is placed as a `uvec2` on every profile (the same eight
-//!   bytes).
+//!   is a `Whole` window. A wide pointer's address is the `u64` it holds. Every address is a
+//!   `u64`, and `SlotGuestBase` is placed as a `uvec2` (the same eight bytes).
 //!
-//! **Stored and converted pointers on Profile F and under the identity domains**
-//! ([`PointerValue::ToInt`], [`PointerValue::StorePointer`]). Without root entries an escaping
-//! slot root stays static (`memory::plan`), so `ptrtoint` of a static fat pointer (or of the null
-//! constant) is its Metal address as above, truncated to the integer's width (a `bool` its low
-//! bit), and a stored one is that address as an 8-byte leaf through a static-root destination
-//! (stored pointers are guest addresses). On Profile A's resident table such a pointer is wide.
+//! **Stored and converted pointers** ([`PointerValue::ToInt`], [`PointerValue::StorePointer`]).
+//! An escaping slot root stays static (`memory::plan`), so `ptrtoint` of a static fat pointer is
+//! its Metal address as above, truncated to the integer's width (a `bool` its low bit), and a
+//! stored one is that address as an 8-byte leaf (stored pointers are guest addresses) through its
+//! destination, as `dynamic` stores a wide pointer's: a static-root pointer, a wide pointer (a
+//! pointer loaded from memory or made from an integer, at the address it holds), or a pointer cell
+//! in an arena (an open cell, whose bytes are read at an offset only the run knows).
 //!
 //! **Handles of the other families.** A command buffer, pipeline state, acceleration structure, or
 //! function table loaded from an argument buffer, or any access-family instruction on one, is
@@ -57,11 +56,9 @@ use crate::air::ir::{
     Align, CastOp, Const, Inst, InstId, InstKind, IntPredicate, Type, TypeId, Value, ValueId,
 };
 use crate::budget::Meter;
-use crate::device::profile::BufferAccess;
-use crate::error::{Error, Feature, Unsupported};
-use crate::lower::arith::wide::{self, Pair};
+use crate::error::{AccessCause, Error, Feature, Unsupported};
 use crate::lower::arith::{Form, Held};
-use crate::lower::emit::EmitCx;
+use crate::lower::emit::{EmitCx, SlotMemo};
 use crate::lower::select::SelectCx;
 use crate::memory::leaf::{k32, Leaf, Path};
 use crate::memory::provenance::{HandleClass, OffsetRange, Repr};
@@ -73,9 +70,10 @@ use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, Value as SValue};
 use crate::spirv::ir::{BinOp, ConstBits, Constant, ConvOp, Type as SType};
 
+use super::dynamic::Source;
 use super::emit::fat_part;
 use super::local::{self, Home, LocalPtr};
-use super::{blob, buffer_roots, dynamic, operand, psb, refuse, statics, Access, AccessPlan};
+use super::{blob, buffer_roots, dynamic, operand, psb, refuse, statics, AccessPlan};
 
 /// Bytes a `u32` offset tells apart.
 const SPAN: i128 = 1 << 32;
@@ -125,36 +123,30 @@ pub enum PointerValue {
         start: Option<i64>,
         slot: Option<usize>,
     },
-    /// `icmp` of Metal addresses, in two words without `shaderInt64` (`words`).
+    /// `icmp` of Metal addresses.
     CompareAddresses {
         pred: IntPredicate,
         a: Addr,
         b: Addr,
-        words: bool,
     },
-    /// `ptrtoint` of a static fat pointer or the null constant to `i<bits>` (Profile F).
-    ToInt { of: Addr, bits: u8, words: bool },
-    /// A static fat pointer or the null constant stored as its 8-byte Metal address through a
-    /// static-root destination (Profile F).
-    StorePointer {
-        to: Box<Access>,
-        value: Addr,
-        words: bool,
-    },
+    /// `ptrtoint` of a static fat pointer to `i<bits>`.
+    ToInt { of: Addr, bits: u8 },
+    /// A static fat pointer stored as its 8-byte Metal address through a static-root pointer, a
+    /// wide pointer, or an arena's pointer cell.
+    StorePointer { to: Box<Source>, value: Addr },
 }
 
 /// SPIR-V words of one candidate's address: the guest base, the displacement, the sum, and the
-/// root select (twice that in two words).
+/// root select.
 const CANDIDATE_WORDS: u32 = 48;
 
 impl Addr {
-    fn words(&self, two: bool) -> u32 {
-        let per = if two { 2 } else { 1 };
+    fn words(&self) -> u32 {
         match self {
             Addr::Null => 4,
             Addr::Static(s) => (s.targets.len() as u32 + u32::from(s.null))
                 .saturating_add(1)
-                .saturating_mul(CANDIDATE_WORDS * per),
+                .saturating_mul(CANDIDATE_WORDS),
             Addr::Wide(_) => 80,
         }
     }
@@ -165,33 +157,28 @@ impl PointerValue {
     /// Metal address carry `Volatile`; the refusal of any other strategy.
     pub(super) fn volatile(self) -> Result<PointerValue, Error> {
         match self {
-            PointerValue::StorePointer { to, value, words } => Ok(PointerValue::StorePointer {
-                to: Box::new(Access {
-                    volatile: true,
-                    ..*to
-                }),
+            PointerValue::StorePointer { to, value } => Ok(PointerValue::StorePointer {
+                to: Box::new((*to).volatile()),
                 value,
-                words,
             }),
-            _ => Err(refuse()),
+            _ => Err(refuse(AccessCause::Volatile)),
         }
     }
 
     /// The census name (`access.pointer.<op>`) in the finished plan `slots`: a pointer store
-    /// qualified by the reach of its destination ([`BufferReach`](super::BufferReach)).
+    /// through a static-root pointer qualified by the reach of its destination
+    /// ([`BufferReach`](super::BufferReach)); through a wide pointer or an arena cell it is named
+    /// apart.
     pub fn name(&self, slots: &AccessPlan) -> Cow<'static, str> {
         match self {
             PointerValue::CompareOffsets { .. } => "access.pointer.compare_offsets".into(),
-            PointerValue::CompareAddresses { words: false, .. } => {
-                "access.pointer.compare_addresses".into()
-            }
-            PointerValue::CompareAddresses { words: true, .. } => {
-                "access.pointer.compare_addresses.words".into()
-            }
+            PointerValue::CompareAddresses { .. } => "access.pointer.compare_addresses".into(),
             PointerValue::ToInt { .. } => "access.pointer.ptrtoint".into(),
-            PointerValue::StorePointer { to, .. } => {
-                to.reach(slots).qualify("access.pointer.store_pointer")
-            }
+            PointerValue::StorePointer { to, .. } => match &**to {
+                Source::Static(a) => a.reach(slots).qualify("access.pointer.store_pointer"),
+                Source::Wide(_) => "access.pointer.store_pointer.wide".into(),
+                Source::Arena(_) => "access.pointer.store_pointer.arena".into(),
+            },
         }
     }
 
@@ -199,15 +186,13 @@ impl PointerValue {
     pub fn words(&self) -> u32 {
         match self {
             PointerValue::CompareOffsets { .. } => 24,
-            PointerValue::CompareAddresses { a, b, words, .. } => a
-                .words(*words)
-                .saturating_add(b.words(*words))
-                .saturating_add(if *words { 48 } else { 8 }),
-            PointerValue::ToInt { of, words, .. } => of.words(*words).saturating_add(16),
-            PointerValue::StorePointer { to, value, words } => to
-                .words()
-                .saturating_add(value.words(*words))
-                .saturating_add(8),
+            PointerValue::CompareAddresses { a, b, .. } => {
+                a.words().saturating_add(b.words()).saturating_add(8)
+            }
+            PointerValue::ToInt { of, .. } => of.words().saturating_add(16),
+            PointerValue::StorePointer { to, value } => {
+                to.words().saturating_add(value.words()).saturating_add(8)
+            }
         }
     }
 }
@@ -309,7 +294,7 @@ fn kind(cx: &SelectCx<'_>, v: Value) -> Result<Kind, Error> {
         },
         _ => match local::home_of(cx, v) {
             Some(Home::Constant(k)) => Ok(Kind::Constant(k)),
-            _ => Err(refuse()),
+            _ => Err(refuse(AccessCause::PointerForm)),
         },
     }
 }
@@ -341,7 +326,7 @@ fn address(cx: &mut SelectCx<'_>, v: Value, k: &Kind, m: &mut Meter) -> Result<A
             let (targets, null, in_blob) = buffer_roots(cx, v, m)?;
             // The blob has no Metal address the function can read.
             if in_blob {
-                return Err(refuse());
+                return Err(refuse(AccessCause::ConstantAddress));
             }
             let mut out = Vec::with_capacity(targets.len());
             for t in &targets {
@@ -362,7 +347,7 @@ fn address(cx: &mut SelectCx<'_>, v: Value, k: &Kind, m: &mut Meter) -> Result<A
                 start: range_start(cx, v),
             }))
         }
-        Kind::Blob | Kind::Constant(_) => Err(refuse()),
+        Kind::Blob | Kind::Constant(_) => Err(refuse(AccessCause::ConstantAddress)),
     }
 }
 
@@ -413,53 +398,37 @@ fn compare(
             }
         }
         (Kind::Null | Kind::Fat | Kind::Wide, Kind::Null | Kind::Fat | Kind::Wide) => {
-            let words = !cx.profile.fields().leaf.int64;
-            let x = address(cx, a, &ka, m)?;
-            let y = address(cx, b, &kb, m)?;
-            if words && (matches!(x, Addr::Wide(_)) || matches!(y, Addr::Wide(_))) {
-                // A wide pointer implies Profile A, which implies `shaderInt64`.
-                return Err(cx.invariant("a wide pointer on a profile without shaderInt64"));
-            }
             PointerValue::CompareAddresses {
                 pred,
-                a: x,
-                b: y,
-                words,
+                a: address(cx, a, &ka, m)?,
+                b: address(cx, b, &kb, m)?,
             }
         }
-        _ => return Err(refuse()),
+        _ => return Err(refuse(AccessCause::PointerCompare)),
     }))
 }
 
-/// Whether stored or converted pointer `v` takes the static form here: a static fat pointer
-/// (which escapes only without root entries: on Profile F and under the identity domains), or the
-/// null constant on a profile without device addresses.
-/// Every other pointer is `dynamic`'s (or refused there).
+/// Whether stored or converted pointer `v` takes the static form here: a static fat pointer, whose
+/// root stays static where it escapes (`memory::plan`). Every other pointer is `dynamic`'s (or
+/// refused there).
 fn static_escape(cx: &SelectCx<'_>, v: Value) -> Result<Option<Kind>, Error> {
     if !buffer_space(cx, v) {
         return Ok(None);
     }
-    let addressed = cx.profile.fields().buffer_access == BufferAccess::Addressed;
     Ok(match kind(cx, v) {
         Ok(Kind::Fat) => Some(Kind::Fat),
-        Ok(Kind::Null) if !addressed => Some(Kind::Null),
         _ => None,
     })
 }
 
-/// The 8-byte leaf of a stored Metal address of AIR pointer type `ty` (a `u64`, or two words
-/// without `shaderInt64`).
+/// The 8-byte leaf of a stored Metal address of AIR pointer type `ty` (a `u64`).
 fn address_leaf(cx: &SelectCx<'_>, ty: TypeId, align: Option<Align>) -> Result<Leaf, Error> {
     if cx.memory.layouts.store_size(ty) != Some(8) {
-        return Err(refuse());
+        return Err(refuse(AccessCause::PointerSize));
     }
-    let held = if cx.profile.fields().leaf.int64 {
-        Held::Int {
-            bits: 64,
-            container: 64,
-        }
-    } else {
-        Held::Wide { bits: 64 }
+    let held = Held::Int {
+        bits: 64,
+        container: 64,
     };
     Ok(Leaf {
         form: Form { held, lanes: 1 },
@@ -473,8 +442,9 @@ fn address_leaf(cx: &SelectCx<'_>, ty: TypeId, align: Option<Align>) -> Result<L
 }
 
 /// A store of pointer `val` (taking the static form) through `ptr`: a leaf store of its
-/// address through a static-root destination. A destination in the blob, an arena, or behind a
-/// wide pointer is refused (on Profile A's resident table a wide one makes `val` wide too).
+/// address through a static-root destination, at the address a wide one holds, or into an arena's
+/// pointer cell (`dynamic::store_destination`). A destination in the blob, a typed object or a
+/// constant global is refused.
 fn store_pointer(
     cx: &mut SelectCx<'_>,
     val: Value,
@@ -487,16 +457,21 @@ fn store_pointer(
         .value_ty(val)
         .ok_or_else(|| cx.invariant("a stored pointer without a type"))?;
     let leaf = address_leaf(cx, ty, align)?;
-    let (targets, null, in_blob) = buffer_roots(cx, ptr, m)?;
-    if in_blob {
-        return Err(refuse());
-    }
-    let to = super::access_with_leaf(cx, ptr, None, leaf, targets, null, false)?;
-    let words = !cx.profile.fields().leaf.int64;
+    let to = match cx.memory.repr(ptr) {
+        Some(Repr::BufPtr { wide: false, .. }) => {
+            let (targets, null, in_blob) = buffer_roots(cx, ptr, m)?;
+            if in_blob {
+                return Err(refuse(AccessCause::ConstantAddress));
+            }
+            Source::Static(super::access_with_leaf(
+                cx, ptr, None, leaf, targets, null, false,
+            )?)
+        }
+        _ => dynamic::store_destination(cx, ptr, leaf)?,
+    };
     Ok(PointerValue::StorePointer {
         to: Box::new(to),
         value: address(cx, val, &k, m)?,
-        words,
     })
 }
 
@@ -528,13 +503,11 @@ pub fn select(
             };
             let bits = match cx.entry.module.types().get(inst.ty) {
                 Some(Type::Int(b @ 1..=64)) => *b,
-                _ => return Err(refuse()),
+                _ => return Err(refuse(AccessCause::PointerInteger)),
             };
-            let words = !cx.profile.fields().leaf.int64;
             Ok(Some(PointerValue::ToInt {
                 of: address(cx, *v, &k, m)?,
                 bits,
-                words,
             }))
         }
         InstKind::Store {
@@ -559,10 +532,9 @@ pub fn null_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option
     if *ty == DemoteTy::Address {
         return super::psb::k64(fb, 0).map(Some);
     }
-    // A narrow fat pointer `(root, offset)`; a wide one `(root, at, host, size)`.
+    // A fat pointer `(root, offset)`.
     let (width, len) = match ty {
-        DemoteTy::FatPtr { wide: false } => (32, 2),
-        DemoteTy::FatPtr { wide: true } => (64, 4),
+        DemoteTy::FatPtr => (32, 2),
         _ => return Ok(None),
     };
     let elem = fb.module().ty(SType::Int {
@@ -611,7 +583,7 @@ pub fn null_operand(
     if !null_source(cx, v) {
         return Ok(None);
     }
-    null_value(fb, &DemoteTy::FatPtr { wide: false })
+    null_value(fb, &DemoteTy::FatPtr)
 }
 
 /// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a null
@@ -622,6 +594,10 @@ pub fn phi_incoming(
     phi: ValueId,
     src: ValueId,
 ) -> BResult<SValue> {
+    // A handle phi's constant handle, or a handle word's.
+    if let Some(x) = super::handle::phi_constant(cx, fb, phi, src)? {
+        return Ok(x);
+    }
     // A null thread pointer into an arena that keeps its first word for null is offset 0
     // (`memory::plan::ArenaLayout::null_word`); the families whose offsets have no null refuse
     // a phi with a constant incoming value (`access::local::lowered_pointer`).
@@ -672,135 +648,91 @@ fn null_thread_source(cx: &EmitCx<'_>, v: ValueId) -> bool {
         )
 }
 
-/// A 64-bit Metal address: a `u64`, or its two words without `shaderInt64`.
-#[derive(Clone, Copy, Debug)]
-enum Address {
-    U64(SValue),
-    Words(Pair),
-}
-
-fn zero(fb: &mut FunctionBuilder<'_>, words: bool) -> BResult<Address> {
-    Ok(if words {
-        let z = k32(fb, 0)?;
-        Address::Words(Pair { lo: z, hi: z })
-    } else {
-        Address::U64(k64(fb, 0)?)
-    })
-}
-
-fn mismatch(cx: &mut EmitCx<'_>) -> crate::spirv::error::BuildError {
-    cx.fail("a Metal address in two forms")
-}
-
-fn add(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    a: Address,
-    b: Address,
-) -> BResult<Address> {
-    match (a, b) {
-        (Address::U64(x), Address::U64(y)) => Ok(Address::U64(fb.binary(BinOp::IAdd, x, y)?)),
-        (Address::Words(x), Address::Words(y)) => Ok(Address::Words(wide::add(fb, x, y)?)),
-        _ => Err(mismatch(cx)),
-    }
-}
-
-fn pick(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    c: SValue,
-    a: Address,
-    b: Address,
-) -> BResult<Address> {
-    match (a, b) {
-        (Address::U64(x), Address::U64(y)) => Ok(Address::U64(fb.select(c, x, y)?)),
-        (Address::Words(x), Address::Words(y)) => Ok(Address::Words(wide::sel(fb, c, x, y)?)),
-        _ => Err(mismatch(cx)),
-    }
-}
-
-/// The displacement `start + zext((m − start) mod 2³²)` the `u32` offset `m` stands for.
-fn displacement(
-    fb: &mut FunctionBuilder<'_>,
-    m: SValue,
-    start: i64,
-    words: bool,
-) -> BResult<Address> {
-    if !words {
-        return Ok(Address::U64(psb::displacement(fb, m, start)?));
-    }
-    let z = k32(fb, 0)?;
-    if start == 0 {
-        return Ok(Address::Words(Pair { lo: m, hi: z }));
-    }
-    // The two's-complement bits of `start` are its value modulo 2³² and 2⁶⁴.
-    let low = k32(fb, start as u32)?;
-    let rel = fb.binary(BinOp::ISub, m, low)?;
-    let high = k32(fb, ((start as u64) >> 32) as u32)?;
-    Ok(Address::Words(wide::add(
-        fb,
-        Pair { lo: low, hi: high },
-        Pair { lo: rel, hi: z },
-    )?))
-}
-
-/// Buffer slot `slot`'s Metal address ([`slot_address`]) in the address form.
-fn guest_base(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    slot: SlotRef,
-    words: bool,
-) -> BResult<Address> {
-    if !words {
-        return Ok(Address::U64(slot_address(cx, fb, slot)?));
-    }
-    let word = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
-    Ok(Address::Words(slot_address_words(cx, fb, word)?))
-}
-
-/// Recover the two address words from a slot's push value. An explicit carry keeps the bias from
-/// becoming a signed 32-bit offset to a physical storage buffer access.
-fn slot_address_words(
-    cx: &EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    value: SValue,
-) -> BResult<Pair> {
-    let word = wide::split(fb, value)?;
-    if !biased(cx) {
-        return Ok(word);
-    }
-    let bias = Pair {
-        lo: k32(fb, super::SLOT_ADDRESS_BIAS as u32)?,
-        hi: k32(fb, 0)?,
-    };
-    wide::add(fb, word, bias)
-}
-
 /// Whether buffer slots' `SlotGuestBase` words are their Metal addresses less
-/// [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS): under the identity domains, where the runtime
-/// pushes them. A replay variant reads each slot's address itself from its root entry.
+/// [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS), as the runtime pushes them. A replay variant
+/// reads each slot's address itself from its root entry.
 fn biased(cx: &EmitCx<'_>) -> bool {
-    cx.plan.families.access.identity && !cx.plan.families.access.replay
+    !cx.plan.families.access.replay
 }
 
-/// Buffer slot's Metal address, the bound buffer's device address plus the bind offset.
+/// Buffer slot `slot`'s `SlotGuestBase` word (a `uvec2`, low word first) as a `u64`.
+fn slot_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, slot: SlotRef) -> BResult<SValue> {
+    let v = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
+    let u64_ = fb.module().ty(SType::Int {
+        width: 64,
+        signed: false,
+    })?;
+    fb.convert(ConvOp::Bitcast, v, u64_)
+}
+
+/// Buffer slot `slot`'s Metal address, the bound buffer's `gpuAddress` plus the bind offset, as a
+/// `u64`: its `SlotGuestBase` word, plus
+/// [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS) where the word is biased ([`biased`]), added to
+/// the low word with the carry into the high word (`psb::add_slot_offset`). Made once, before the
+/// body ([`make_ahead`]). What a pointer compare, a converted or stored pointer, and an access
+/// from the word below it read.
 pub(super) fn slot_address(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     slot: SlotRef,
 ) -> BResult<SValue> {
-    let word = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
-    let address = if biased(cx) {
-        let words = slot_address_words(cx, fb, word)?;
-        wide::join(fb, wide::wide_form(64, 1), words)?
-    } else {
-        word
+    let key = SlotMemo::Address(slot);
+    if let Some(address) = cx.recall_slot(fb, key) {
+        return Ok(address);
+    }
+    let address = match biased(cx) {
+        false => slot_word(cx, fb, slot)?,
+        true => {
+            let base = direct_base(cx, fb, slot)?;
+            let bias = k32(fb, super::SLOT_ADDRESS_BIAS as u32)?;
+            psb::add_slot_offset(fb, base, bias)?
+        }
     };
-    let u64_ = fb.module().ty(SType::Int {
-        width: 64,
-        signed: false,
-    })?;
-    fb.convert(ConvOp::Bitcast, address, u64_)
+    cx.remember_slot(fb, key, address);
+    Ok(address)
+}
+
+/// Make buffer slot `slot`'s direct base ([`direct_base`]) and Metal address ([`slot_address`])
+/// in the open block, where every later block recalls them: `EmitCx::load_push_fields` makes them
+/// in the function's first block, before the body, so no application of a function the body
+/// repeats makes them inside itself.
+pub(crate) fn make_ahead(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    slot: SlotRef,
+) -> BResult<()> {
+    direct_base(cx, fb, slot)?;
+    slot_address(cx, fb, slot)?;
+    Ok(())
+}
+
+/// Buffer slot `slot`'s Metal address less [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS), as its
+/// low and high words: its biased `SlotGuestBase` word ([`biased`]). The base an access reached
+/// from the slot's own address adds its biased offset to (`psb::prepare_direct`), made once,
+/// before the body ([`make_ahead`]), so each access adds its offset to the low word and the carry
+/// to the high word, and no more. Only the identity domains reach a slot so, and they refuse a
+/// device-replay variant, whose word is not biased (`select::identity_admits`): an unbiased word
+/// here is an invariant error.
+pub(super) fn direct_base(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    slot: SlotRef,
+) -> BResult<psb::Pair> {
+    let (lo, hi) = (
+        SlotMemo::DirectBase(slot, false),
+        SlotMemo::DirectBase(slot, true),
+    );
+    if let (Some(lo), Some(hi)) = (cx.recall_slot(fb, lo), cx.recall_slot(fb, hi)) {
+        return Ok(psb::Pair { lo, hi });
+    }
+    if !biased(cx) {
+        return Err(cx.fail("a direct access of a slot whose SlotGuestBase word is not biased"));
+    }
+    let v = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
+    let base = psb::split(fb, v)?;
+    cx.remember_slot(fb, lo, base.lo);
+    cx.remember_slot(fb, hi, base.hi);
+    Ok(base)
 }
 
 /// The start of the 2³² bytes a pointer into plan slot `slot` whose offset range the analysis
@@ -825,42 +757,32 @@ fn window_start(cx: &mut EmitCx<'_>, slot: usize) -> BResult<(SlotRef, i64)> {
     Ok((choice.slot, start))
 }
 
-/// The Metal address of `a` in the open block.
-fn emit_address(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    a: &Addr,
-    words: bool,
-) -> BResult<Address> {
+/// The Metal address of `a` (a `u64`) in the open block.
+fn emit_address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &Addr) -> BResult<SValue> {
     match a {
-        Addr::Null => zero(fb, words),
-        Addr::Wide(p) => {
-            if words {
-                return Err(cx.fail("a wide pointer's address in two words"));
-            }
-            let p = cx.operand(fb, *p)?;
-            Ok(Address::U64(dynamic::guest_address(cx, fb, p)?))
-        }
+        Addr::Null => k64(fb, 0),
+        // A wide pointer is the address it holds.
+        Addr::Wide(p) => cx.operand(fb, *p),
         Addr::Static(s) => {
             let fat = cx.operand(fb, s.ptr)?;
             let root = fat_part(fb, fat, 0)?;
             let m = fat_part(fb, fat, 1)?;
             let mut acc = if s.null {
-                Some(displacement(fb, m, s.start.unwrap_or(0), words)?)
+                Some(psb::displacement(fb, m, s.start.unwrap_or(0))?)
             } else {
                 None
             };
             for &(slot, r) in &s.targets {
                 let (slot, window) = window_start(cx, slot)?;
-                let base = guest_base(cx, fb, slot, words)?;
-                let d = displacement(fb, m, s.start.unwrap_or(window), words)?;
-                let here = add(cx, fb, base, d)?;
+                let base = slot_address(cx, fb, slot)?;
+                let d = psb::displacement(fb, m, s.start.unwrap_or(window))?;
+                let here = fb.binary(BinOp::IAdd, base, d)?;
                 acc = Some(match acc {
                     None => here,
                     Some(prev) => {
                         let rk = k32(fb, r)?;
                         let is = fb.binary(BinOp::IEqual, root, rk)?;
-                        pick(cx, fb, is, here, prev)?
+                        fb.select(is, here, prev)?
                     }
                 });
             }
@@ -898,32 +820,21 @@ fn offset_value(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, o: Offset) ->
     }
 }
 
-/// Address `a` truncated to `i<bits>`, held as its value family holds it: an `i1` as a `bool` (the
-/// low bit), up to 32 bits zero-extended in a `u32`, a wider integer masked in a `u64` or, in two
-/// words, as `Held::Wide`.
-fn truncated(fb: &mut FunctionBuilder<'_>, a: Address, bits: u8) -> BResult<SValue> {
-    let low = match a {
-        Address::U64(x) if bits > 32 => {
-            if bits == 64 {
-                return Ok(x);
-            }
-            let m = k64(fb, (1u64 << bits) - 1)?;
-            return fb.binary(BinOp::BitwiseAnd, x, m);
+/// Address `x` (a `u64`) truncated to `i<bits>`, held as its value family holds it: an `i1` as a
+/// `bool` (the low bit), up to 32 bits zero-extended in a `u32`, a wider integer masked in a `u64`.
+fn truncated(fb: &mut FunctionBuilder<'_>, x: SValue, bits: u8) -> BResult<SValue> {
+    if bits > 32 {
+        if bits == 64 {
+            return Ok(x);
         }
-        Address::Words(p) if bits > 32 => {
-            let f = wide::wide_form(bits, 1);
-            let p = wide::mask_top(fb, f, p)?;
-            return wide::join(fb, f, p);
-        }
-        Address::U64(x) => {
-            let u32_ = fb.module().ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
-            fb.convert(ConvOp::UConvert, x, u32_)?
-        }
-        Address::Words(p) => p.lo,
-    };
+        let m = k64(fb, (1u64 << bits) - 1)?;
+        return fb.binary(BinOp::BitwiseAnd, x, m);
+    }
+    let u32_ = fb.module().ty(SType::Int {
+        width: 32,
+        signed: false,
+    })?;
+    let low = fb.convert(ConvOp::UConvert, x, u32_)?;
     match bits {
         1 => {
             let one = k32(fb, 1)?;
@@ -936,14 +847,6 @@ fn truncated(fb: &mut FunctionBuilder<'_>, a: Address, bits: u8) -> BResult<SVal
             let m = k32(fb, (1u32 << bits) - 1)?;
             fb.binary(BinOp::BitwiseAnd, low, m)
         }
-    }
-}
-
-/// Address `a` as the register value of an 8-byte address leaf.
-fn address_value(fb: &mut FunctionBuilder<'_>, a: Address) -> BResult<SValue> {
-    match a {
-        Address::U64(x) => Ok(x),
-        Address::Words(p) => wide::join(fb, wide::wide_form(64, 1), p),
     }
 }
 
@@ -978,30 +881,25 @@ pub fn emit(
             }
             fb.binary(predicate_op(*pred), x, y)?
         }
-        PointerValue::CompareAddresses { pred, a, b, words } => {
-            let x = emit_address(cx, fb, a, *words)?;
-            let y = emit_address(cx, fb, b, *words)?;
-            match (x, y) {
-                (Address::U64(x), Address::U64(y)) => fb.binary(predicate_op(*pred), x, y)?,
-                (Address::Words(x), Address::Words(y)) => {
-                    let f = wide::wide_form(64, 1);
-                    let x = wide::join(fb, f, x)?;
-                    let y = wide::join(fb, f, y)?;
-                    wide::int_compare(fb, *pred, f, x, y)?
-                }
-                _ => return Err(mismatch(cx)),
-            }
+        PointerValue::CompareAddresses { pred, a, b } => {
+            let x = emit_address(cx, fb, a)?;
+            let y = emit_address(cx, fb, b)?;
+            fb.binary(predicate_op(*pred), x, y)?
         }
-        PointerValue::ToInt { of, bits, words } => {
-            let a = emit_address(cx, fb, of, *words)?;
+        PointerValue::ToInt { of, bits } => {
+            let a = emit_address(cx, fb, of)?;
             truncated(fb, a, *bits)?
         }
-        PointerValue::StorePointer { to, value, words } => {
-            let a = emit_address(cx, fb, value, *words)?;
-            let v = address_value(fb, a)?;
-            let p = cx.operand(fb, to.ptr)?;
-            let m = fat_part(fb, p, 1)?;
-            super::emit::access_at(cx, fb, to, p, m, Some(v))?;
+        PointerValue::StorePointer { to, value } => {
+            let v = emit_address(cx, fb, value)?;
+            match &**to {
+                Source::Static(to) => {
+                    let p = cx.operand(fb, to.ptr)?;
+                    let m = fat_part(fb, p, 1)?;
+                    super::emit::access_at(cx, fb, to, p, m, Some(v))?;
+                }
+                to => dynamic::emit_store_word(cx, fb, to, v)?,
+            }
             return Ok(());
         }
     };

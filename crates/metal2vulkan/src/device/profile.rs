@@ -1,8 +1,8 @@
 //! `DeviceProfile` and its translation-relevant fields.
 //!
-//! `Device::from_queries(desc, policy)` is the only producer of a [`DeviceProfile`]. The profile is the
-//! normalized projection of a device description plus the policy; lowering selects representations
-//! from it and nothing else. Derivation lives in `device::derive`, the fingerprint in
+//! `Device::from_queries(desc)` is the only producer of a [`DeviceProfile`]. The profile is the
+//! normalized projection of a device description; lowering selects representations from it and
+//! nothing else. Derivation lives in `device::derive`, the fingerprint in
 //! [`DeviceProfile::fingerprint`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,8 +144,7 @@ impl DeviceProfile {
             l.max_descriptor_set_update_after_bind_storage_buffers,
             l.max_per_stage_resources,
         ];
-        f.pointer_domain == PointerDomain::Identity
-            && f.enabled.features.contains(&VkFeature::PipelineRobustness)
+        f.enabled.features.contains(&VkFeature::PipelineRobustness)
             && l.robust_buffer_access2
             && l.robust_buffer_access_update_after_bind
             && buffers.iter().all(|&limit| limit >= KERNEL_BUFFER_BINDINGS)
@@ -268,23 +267,6 @@ impl DeviceProfile {
         needs
     }
 
-    /// What this profile lacks of Profile A's device-address requirements: `bufferDeviceAddress`
-    /// and `shaderInt64`, whichever are missing, in that order. Empty exactly when the profile
-    /// reaches buffers by device address (Profile A). A Profile F refusal that device addresses
-    /// would lift needs this one conjunct, so a device that has one of the two features is never
-    /// told it needs that feature.
-    pub fn addressed_needs(&self) -> Vec<Capability> {
-        let f = &self.fields;
-        let mut needs = Vec::new();
-        if !f.descriptors.buffer_device_address {
-            needs.push(Capability::Feature(VkFeature::BufferDeviceAddress));
-        }
-        if !f.leaf.int64 {
-            needs.push(Capability::Feature(VkFeature::ShaderInt64));
-        }
-        needs
-    }
-
     /// What `spirv-val` validates a module compiled for this profile under (the L3): each of the
     /// target environments with the relaxations. Every module the crate returns for the profile has
     /// requirements within it ([`DeviceProfile::check`]) and is valid under each; the crate's own
@@ -315,7 +297,7 @@ impl DeviceProfile {
         }
     }
 
-    /// A SHA-256 over **every** field, policy included.
+    /// A SHA-256 over **every** field.
     ///
     /// The encoding is the derived `Debug` rendering of the profile's fields under a versioned
     /// domain tag: it is total by construction (a new field is hashed without further code) and
@@ -333,22 +315,27 @@ impl DeviceProfile {
 /// Count one derivation ([`FINGERPRINTS_DERIVED`]).
 #[cfg(test)]
 fn note_fingerprint_derived() {
-    FINGERPRINTS_DERIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FINGERPRINTS_DERIVED.with(|count| count.set(count.get() + 1));
 }
 
 /// Count one derivation; nothing outside the crate's own tests.
 #[cfg(not(test))]
 fn note_fingerprint_derived() {}
 
-/// The profile fingerprints derived in this process, which `tests::profile`'s count reads: a
-/// device's compiles must add none to what its own making derived.
 #[cfg(test)]
-static FINGERPRINTS_DERIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// The profile fingerprints derived on this thread, which `tests::profile_fingerprint_derived`'s
+    /// count reads: a device's compiles must add none to what its own making derived. Per thread,
+    /// because a test harness that runs tests as threads of one process runs others beside it,
+    /// and their devices derive fingerprints of their own; the device's making and its compiles
+    /// run on the test's thread.
+    static FINGERPRINTS_DERIVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// [`FINGERPRINTS_DERIVED`].
 #[cfg(test)]
 pub(crate) fn fingerprints_derived() -> u64 {
-    FINGERPRINTS_DERIVED.load(std::sync::atomic::Ordering::Relaxed)
+    FINGERPRINTS_DERIVED.with(std::cell::Cell::get)
 }
 
 /// The fingerprint of `fields` ([`DeviceProfile::fingerprint`]): the rendering streams into the
@@ -383,13 +370,9 @@ pub const KERNEL_BUFFER_BINDINGS: u32 = 31;
 /// whose accesses add 32-bit offsets read as signed to its address (`docs/API.md` section 1).
 pub const IDENTITY_BUFFER_BYTES: u64 = 1 << 31;
 
-/// Every field of a profile, policy included. The fingerprint hashes all of them.
+/// Every field of a profile. The fingerprint hashes all of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileFields {
-    /// Memory's A/F split.
-    pub buffer_access: BufferAccess,
-    pub pointer_domain: PointerDomain,
-    pub handle_domain: HandleDomain,
     pub leaf: LeafCaps,
     pub subgroup: SubgroupModel,
     pub images: ImageCaps,
@@ -474,60 +457,11 @@ impl EnabledCaps {
     }
 }
 
-/// Memory profile: Profile A (`Addressed`, buffer device address available) or Profile F
-/// (`Floor`, descriptors only).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BufferAccess {
-    Addressed,
-    Floor,
-}
-
-/// How pointer values are resolved to resources. A device takes `Identity` only with
-/// [`HandleDomain::Identity`], and the other two together.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum PointerDomain {
-    /// The sorted resident set of bound arguments and used resources. It exists for the
-    /// validation executor only
-    /// ([`DevicePolicy::RESIDENT_TABLES`](crate::device::DevicePolicy::RESIDENT_TABLES)), which
-    /// builds the resident root itself.
-    ResidentTable,
-    /// Pointers are device addresses used directly: a `device` or `constant` pointer is the
-    /// 64-bit Vulkan device address of the byte it names, as Metal's `gpuAddress` is, and a
-    /// buffer slot is reached at its own address, pushed, and a pointer loaded from
-    /// memory or made from an integer is the address it holds, used directly. Needs
-    /// `bufferDeviceAddress` and `shaderInt64`. So far it lowers a kernel that reaches memory
-    /// only through its buffer slots and such addresses, and, on `Device::from_queries`' profile,
-    /// a vertex or fragment function that does; any other function is refused as
-    /// [`Feature::IdentityDomains`](crate::error::Feature::IdentityDomains).
-    Identity,
-}
-
-/// How resource handles are resolved. A device takes `Identity` only with
-/// [`PointerDomain::Identity`], and the other two together.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum HandleDomain {
-    /// The handle table plus the set-1 heap. It exists for the validation executor only
-    /// ([`DevicePolicy::RESIDENT_TABLES`](crate::device::DevicePolicy::RESIDENT_TABLES)), which
-    /// builds the handle table itself.
-    Table,
-    /// A texture's or sampler's handle is its `gpuResourceID`: the low 32 bits index the
-    /// pipeline's descriptor arrays and the high 32 bits are the word of its Metal descriptor
-    /// (`docs/RESOURCE-ID.md`). A texture or sampler use with no form under it is refused as
-    /// [`Feature::IdentityDomains`](crate::error::Feature::IdentityDomains).
-    Identity,
-}
-
 /// Leaf arithmetic, storage, and atomic capabilities.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LeafCaps {
     pub int8: bool,
     pub int16: bool,
-    pub int64: bool,
     pub float16: bool,
     pub float64: bool,
     pub storage_buffer_8bit: bool,
@@ -536,7 +470,6 @@ pub struct LeafCaps {
     pub shared_int64_atomics: bool,
     pub vertex_stores_and_atomics: bool,
     pub fragment_stores_and_atomics: bool,
-    pub zero_initialize_workgroup_memory: bool,
 }
 
 /// Image and sampler capabilities ([`DeviceProfile::images`]). Each field without its own note is
@@ -680,14 +613,12 @@ pub struct Limits {
     pub max_per_stage_descriptor_storage_buffers: u32,
     pub max_per_stage_descriptor_sampled_images: u32,
     pub max_per_stage_descriptor_storage_images: u32,
-    pub max_per_stage_descriptor_input_attachments: u32,
     pub max_per_stage_resources: u32,
     pub max_descriptor_set_samplers: u32,
     pub max_descriptor_set_uniform_buffers: u32,
     pub max_descriptor_set_storage_buffers: u32,
     pub max_descriptor_set_sampled_images: u32,
     pub max_descriptor_set_storage_images: u32,
-    pub max_descriptor_set_input_attachments: u32,
     pub max_descriptor_set_update_after_bind_samplers: u32,
     pub max_descriptor_set_update_after_bind_sampled_images: u32,
     pub max_descriptor_set_update_after_bind_storage_images: u32,

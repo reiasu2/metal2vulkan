@@ -21,8 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::ir::InstKind;
-use crate::device::profile::{DeviceProfile, HandleDomain, PointerDomain};
-use crate::device::{Device, DevicePolicy, VkFeature};
+use crate::device::profile::DeviceProfile;
+use crate::device::{Device, VkFeature};
 use crate::library::FunctionConstantValues;
 use crate::lower::dispatch::region_bytes;
 use crate::lower::select::LowerInputs;
@@ -44,14 +44,6 @@ use metal2vulkan_devtools::vector_word_phases::{
 
 /// `MemoryAccess`'s `Aligned` bit.
 const ALIGNED: u32 = 0x2;
-
-fn identity() -> DevicePolicy {
-    DevicePolicy {
-        pointer_domain: PointerDomain::Identity,
-        handle_domain: HandleDomain::Identity,
-        ..DevicePolicy::RESIDENT_TABLES
-    }
-}
 
 fn bitcode() -> Option<Vec<u8>> {
     match llvm_assemble(&engine_dir().join(format!("{FIXTURE}.ll"))) {
@@ -111,7 +103,7 @@ fn identity_profiles_with(bound: bool) -> Vec<(String, DeviceProfile)> {
             if !bound {
                 desc.features.remove(&VkFeature::PipelineRobustness);
             }
-            let device = Device::from_queries(desc, identity()).ok()?;
+            let device = Device::from_queries(desc).ok()?;
             Some((stem, device.profile().clone()))
         })
         .collect()
@@ -122,7 +114,7 @@ fn identity_profiles_with(bound: bool) -> Vec<(String, DeviceProfile)> {
 fn proven(bc: &[u8], name: &str, p: &DeviceProfile) -> BTreeSet<u64> {
     let m = &mut meter();
     let consts = FunctionConstantValues::defaults();
-    let e = specialized_entry(bc, name, p, &consts, &[], m).expect("entry");
+    let e = specialized_entry(bc, name, &consts, &[], m).expect("entry");
     let memory = crate::memory::plan::analyze_memory(&e, p, m).expect("memory plan");
     let body = e
         .module
@@ -181,8 +173,10 @@ pub(super) fn device_alignments(words: &[u32]) -> Vec<u32> {
 /// translator proves for its address: 4 where the buffer is a `uint` one Metal binds at any
 /// multiple of 4, whatever the `align 16` of the AIR's `uint4` and `float4` accesses through it,
 /// and 16 where it is a `float4` one, where the access is one `uvec4`: a slot held to at least 4
-/// is reached from its address as it is, whatever its window. Each argument states its alignment
-/// (`RuntimeFact::AddressAlignment`). Each module passes L3.
+/// is reached from its address as it is, whatever its window. The one exception is the 16-byte
+/// store of each of `vwp_words`'s two runs of four word stores (`lower::access::quad`), which
+/// claims 16 in the arm where its address tests a multiple of 16. Each argument states its
+/// alignment (`RuntimeFact::AddressAlignment`). Each module passes L3.
 #[test]
 fn device_accesses_claim_at_most_the_proven_alignment() {
     let Some(bc) = bitcode() else {
@@ -210,7 +204,11 @@ fn device_accesses_claim_at_most_the_proven_alignment() {
             );
             let a = compile(&bc, name, p).unwrap_or_else(|e| panic!("{what}: {e}"));
             link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
-            let claimed = device_alignments(&a.module.words);
+            let (tested, claimed): (Vec<u32>, Vec<u32>) = device_alignments(&a.module.words)
+                .into_iter()
+                .partition(|&c| u64::from(c) > align);
+            let quads = if name == WORDS { 2 } else { 0 };
+            assert_eq!(tested, vec![16; quads], "{what}: tested 16-byte stores");
             assert!(!claimed.is_empty(), "{what}: no device-address access");
             assert!(
                 claimed.iter().all(|&c| (4..=align).contains(&u64::from(c))),

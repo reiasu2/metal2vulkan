@@ -13,11 +13,11 @@
 //!   region's origin to the thread position in the grid"), the quotient clamped to the region's
 //!   last element, its size less 1: a thread past the region reads the region's last element.
 //!   The size less 1 is a 32-bit difference, so a region of size 0 on the axis clamps nothing.
-//! - `...Indexed` at rate 1: the index the index buffer holds at the thread's position clamped
-//!   the same way, of the descriptor's `indexType` at its `indexBufferIndex`, plus the region's
-//!   origin (the origin is added after the lookup, as MoltenVK's tessellation relies on, and not
-//!   to the position looked up). An indexed step at a rate other than 1 is not implemented: how
-//!   the rate meets the index lookup is not established.
+//! - `...Indexed` at step rate `n`: the index the index buffer holds at the thread's position
+//!   divided by `n` and clamped the same way, of the descriptor's `indexType` at its
+//!   `indexBufferIndex`, plus the region's origin (the origin is added after the lookup, as
+//!   MoltenVK's tessellation relies on, and not to the position looked up). An M3 Max read the
+//!   index at `min(x / n, size - 1)` at rates 2 and 3.
 //! - A step rate of 0 on a thread-position step is an invalid descriptor (no element is every
 //!   0th thread), and so is a vertex or tessellation step in a compute layout
 //!   (`StageInFetch::of`): Metal's compute pipeline creation stops at an assertion for one.
@@ -38,13 +38,9 @@
 //! (`fetch::within_reach`), which is what `MTLAttributeStrideStatic`'s `2^32 - 1` gives every
 //! element past the first.
 //!
-//! **The reach check** of a thread-position step reads `SpecKey::StageInReach` ([`reach_key`]).
-//! Where the binder finds that no element of the dispatch region lies past those bytes, at the
-//! layout's stride and its attributes' ends (`bind::dispatch`'s `element_end`), it sets the key
-//! to false. The check
-//! then holds for every element and is dropped, so a dispatch that cannot reach takes the
-//! `VkPipeline` without it, and only one that can reach takes a second. An indexed step's element
-//! is whatever its index buffer holds, so it runs its check whatever the key says.
+//! **The reach check** runs for every step with an element, in every dispatch: one `VkPipeline`
+//! serves every region, and an element past the first `2^32` bytes from its bind offset reads
+//! zero.
 //!
 //! **Formats** decode as a vertex format of the same raw value (`MTLAttributeFormat` and
 //! `MTLVertexFormat` list the same formats), and they meet the attribute's numeric class exactly
@@ -53,7 +49,7 @@
 //! stage-in fetch and its fixed-function vertex fetch answer the same bits for.
 
 use crate::air::abi::{AbiInt, ParamBinding, Slot};
-use crate::error::{DescriptorError, Error, Feature, RuntimeInput, Unsupported};
+use crate::error::{DescriptorError, Error, RuntimeInput};
 use crate::lower::arith::Form;
 use crate::lower::dispatch::Projection;
 use crate::lower::emit::EmitCx;
@@ -61,24 +57,14 @@ use crate::lower::select::SelectCx;
 use crate::metal::{AttributeFormat, IndexType, StepFunction, VertexFormat};
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::stage_io::{StageInFetch, StageInInput};
-use crate::pipeline::sym::{PushField, SpecKey, Stage};
+use crate::pipeline::sym::{PushField, Stage};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{ConstBits, Type};
 
 use super::fetch::{self, IndexRead, PulledRead, Step, Stride};
 use super::plan::{io_form, io_type, param_ty};
 use super::{not_lowered, PlannedParam, Source};
-
-/// The `SpecKey::StageInReach` of the kernel's thread-position fetches: a `bool`, true by
-/// default, false where the binder finds that no element of the region lies past the first
-/// `2^32` bytes from its bind offset, so the fetch's reach check holds everywhere and is dropped.
-pub(super) fn reach_key(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-    let ty = fb.module().ty(Type::Bool)?;
-    let c = fb.module().spec(SpecKey::StageInReach, ty, ConstBits(1))?;
-    fb.module().const_value(c)
-}
 
 /// Record that the kernel reads the stage-in region, which the binder writes into
 /// `PushField::StageInRegion`.
@@ -167,9 +153,7 @@ fn select(
         }
         StepFunction::ThreadPositionInGridXIndexed | StepFunction::ThreadPositionInGridYIndexed => {
             let axis = u8::from(f.step_function == StepFunction::ThreadPositionInGridYIndexed);
-            if rate(f.step_rate)? != 1 {
-                return Err(Unsupported::not_implemented(Feature::KernelStageIn).into());
-            }
+            let rate = rate(f.step_rate)?;
             let Some((index_type, buffer)) = f.index else {
                 return Err(cx.invariant("an indexed stage-input fetch without its index buffer"));
             };
@@ -179,6 +163,7 @@ fn select(
             };
             Step::Indexed {
                 axis,
+                rate,
                 index: IndexRead { buffer, bytes },
             }
         }

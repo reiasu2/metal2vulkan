@@ -1104,7 +1104,7 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
         each_device("real_size_attachment_loops", |name, _, device| {
             let (reads, looped) = {
                 let core = device.core();
-                (core.attachment_reads, core.feedback_loop.is_some())
+                (core.attachment_reads, core.feedback_loop)
             };
             if !reads {
                 println!("real-size: {name}: no attachment reads; the loop cells not run");

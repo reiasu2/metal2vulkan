@@ -1,10 +1,10 @@
-//! The PSB leaf of a static slot: a slot whose `BufferForm` is `Psb` (a `BufferRangeLimit` variant,
-//! or Profile A's per-stage descriptor-limit fallback) is reached through the device address of its
+//! The PSB leaf of a static slot: a slot whose `BufferForm` is `Psb` (every slot but a bound
+//! kernel's storage view, `access::finish_slots`) is reached through the device address of its
 //! allocation.
 //!
 //! **Root table.** The address comes from the resident root table, at the device address
 //! `PushField::RootTableAddress`: 32-byte entries `{ host: u64, guest: u64, size: u64, bind_offset:
-//! u64 }` ([`ROOT_ENTRY_BYTES`]), where entry 1 is the write-only sink (`NeutralResource::Sink`, at
+//! u64 }`, where entry 1 is the write-only sink (`NeutralResource::Sink`, at
 //! least 64 bytes) and entry `2 + n` is `[[buffer(n)]]`: `host` the device address of the
 //! allocation, `size` its padded size, and `bind_offset` the Metal bind offset into it.
 //!
@@ -29,10 +29,10 @@
 //!
 //! **Narrow units.** Where the profile has the 8- or 16-bit storage access ([`narrow_units`]), the
 //! memory also loads and stores 1- and 2-byte units: a `u8` or `u16` place at the unit's device
-//! address, with the `Aligned` operand of its size, as a descriptor slot's narrow views do. Vulkan's
-//! `storageBuffer8BitAccess` and `storageBuffer16BitAccess` cover the `PhysicalStorageBuffer`
-//! storage class as they cover `StorageBuffer`. A sub-word store there is one narrow store; without
-//! the access it stays the two word atomics ([`PsbMem`]'s `write_bits`).
+//! address, with the `Aligned` operand of its size, as a descriptor slot's narrow views do.
+//! Vulkan's `storageBuffer8BitAccess` and `storageBuffer16BitAccess` cover the
+//! `PhysicalStorageBuffer` storage class as they cover `StorageBuffer`. A sub-word store there is
+//! one narrow store; without the access it stays the two word atomics ([`PsbMem`]'s `write_bits`).
 //!
 //! **Whole words.** A leaf of whole words is one access of up to 16 bytes at the device address of
 //! its first word (`memory::leaf`'s whole words; [`PsbMem`]'s `whole_place`), not one per word:
@@ -40,8 +40,11 @@
 //! the offset, which a leaf proven a multiple of 8 or 16 takes as it is, with that `Aligned`
 //! operand up to the alignment the address is held to (4 for a slot bound at a multiple of 4
 //! below its argument's alignment, `LoweringInputs::word_bound_buffers`), and any other rounds
-//! down to a multiple of 4.
+//! down to a multiple of 4. A quad of four word stores (`access::quad`) is one `uvec4` store at
+//! `Aligned` 16 where each invocation finds the address's low word a multiple of 16
+//! ([`PsbMem`]'s `sixteen`).
 
+use super::SLOT_ADDRESS_BIAS;
 use crate::device::DeviceProfile;
 use crate::memory::leaf::{k32, u32_op, Units, WordMem, WordOps};
 use crate::spirv::builder::FunctionBuilder;
@@ -51,22 +54,55 @@ use crate::spirv::ir::{
     AtomicOp, BinOp, ConstBits, Constant, ConvOp, GlslOp, MemAccess, Scope, Semantics, Type, UnOp,
 };
 
-/// Bytes of one root-table entry.
-pub const ROOT_ENTRY_BYTES: u64 = 32;
-/// The sink's root.
-pub const SINK_ROOT: u32 = 1;
-
-/// Byte offsets of the entry fields.
-const HOST: u64 = 0;
-const SIZE: u64 = 16;
-const BIND_OFFSET: u64 = 24;
-
 fn u64_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
     fb.module().ty(Type::Int {
         width: 64,
         signed: false,
     })
 }
+
+/// A `u64` as its two `u32` words, low word first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pair {
+    pub lo: Value,
+    pub hi: Value,
+}
+
+/// The two words of `uvec2` `x`, low word first.
+pub fn split(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<Pair> {
+    Ok(Pair {
+        lo: fb.composite_extract(x, &[0])?,
+        hi: fb.composite_extract(x, &[1])?,
+    })
+}
+
+/// A device address as a `u64`: `base` (its low and high words) plus the `u32` `offset` read as
+/// unsigned, added to the low word with the carry into the high word, so no 64-bit add takes a
+/// constant. One `OpIAddCarry`, its two words, one add of the carry, and the words joined.
+pub(super) fn add_slot_offset(
+    fb: &mut FunctionBuilder<'_>,
+    base: Pair,
+    offset: Value,
+) -> BResult<Value> {
+    let sum = fb.binary(BinOp::IAddCarry, base.lo, offset)?;
+    let lo = fb.composite_extract(sum, &[0])?;
+    let carry = fb.composite_extract(sum, &[1])?;
+    let hi = fb.binary(BinOp::IAdd, base.hi, carry)?;
+    let u32_ = fb.module().ty(Type::Int {
+        width: 32,
+        signed: false,
+    })?;
+    let uvec2 = fb.module().ty(Type::Vector { elem: u32_, len: 2 })?;
+    let words = fb.composite_construct(uvec2, &[lo, hi])?;
+    let address = u64_ty(fb)?;
+    fb.convert(ConvOp::Bitcast, words, address)
+}
+
+/// The most bytes a load reads at the zero range (`PushField::ZeroAddress`) where its check fails:
+/// one unit, of 1, 2, 4, 8 or 16 bytes, at the range's first byte ([`PsbMem::outside`]). The
+/// device's fence word lies past them (`pipeline::SEQ_CST_FENCE_WORD`).
+pub(crate) const ZERO_RANGE_READ: u64 = 16;
+const _: () = assert!(ZERO_RANGE_READ <= crate::pipeline::SEQ_CST_FENCE_WORD);
 
 /// A `u64` constant.
 pub fn k64(fb: &mut FunctionBuilder<'_>, v: u64) -> BResult<Value> {
@@ -76,31 +112,6 @@ pub fn k64(fb: &mut FunctionBuilder<'_>, v: u64) -> BResult<Value> {
         bits: ConstBits(v),
     })?;
     fb.module().const_value(c)
-}
-
-/// The `u64` field at byte `field` of root `root`'s entry in the table at `table`.
-fn entry_field(
-    fb: &mut FunctionBuilder<'_>,
-    table: Value,
-    root: u32,
-    field: u64,
-) -> BResult<Value> {
-    let at = k64(
-        fb,
-        u64::from(root)
-            .saturating_mul(ROOT_ENTRY_BYTES)
-            .saturating_add(field),
-    )?;
-    let addr = fb.binary(BinOp::IAdd, table, at)?;
-    let u64_ = u64_ty(fb)?;
-    let p = fb.device_place(addr, u64_)?;
-    fb.load(
-        p,
-        MemAccess {
-            aligned: Some(8),
-            ..MemAccess::default()
-        },
-    )
 }
 
 /// `x` (a `u64`) rounded down to a multiple of 4, and its remainder (0 to 3) as a `u32`: the word
@@ -145,60 +156,33 @@ pub struct PsbAccess {
     pub inb: Option<Value>,
 }
 
-/// Prepare an `n`-byte access of root `root` (a static slot whose window starts at `start`) at
-/// the `u32` displacement `m` from its bind offset, for the table at `table` (a `u64`).
-pub fn prepare(
-    fb: &mut FunctionBuilder<'_>,
-    table: Value,
-    root: u32,
-    m: Value,
-    start: i64,
-    n: u32,
-    contained: bool,
-) -> BResult<PsbAccess> {
-    let host = entry_field(fb, table, root, HOST)?;
-    let size = entry_field(fb, table, root, SIZE)?;
-    let bind = entry_field(fb, table, root, BIND_OFFSET)?;
-    let disp = displacement(fb, m, start)?;
-    let off = fb.binary(BinOp::IAdd, bind, disp)?;
-    let (aligned, low) = split_word(fb, off)?;
-    let base = fb.binary(BinOp::IAdd, host, aligned)?;
-    if !contained {
-        return Ok(PsbAccess {
-            mem: PsbMem::at(base),
-            off: low,
-            inb: None,
-        });
-    }
-    let inb = crate::memory::contain::in_bounds(fb, off, size, u64::from(n))?;
-    let sink = entry_field(fb, table, SINK_ROOT, HOST)?;
-    let base = fb.select(inb, base, sink)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let low = fb.select(inb, low, zero)?;
-    Ok(PsbAccess {
-        mem: PsbMem::at(base),
-        off: low,
-        inb: Some(inb),
-    })
-}
-
 /// How a device-address memory reaches its units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reach {
-    /// From the 4-aligned device address below one access ([`prepare`]): each unit at that
-    /// address plus its index times its size, in 64 bits.
+    /// From a 4-aligned `u64` device address ([`PsbMem::at`]): the word below one access through
+    /// a wide pointer (`dynamic::wide_at`), or a function table's entry (`function_table`). Each
+    /// unit is at that address plus its index times its size, in 64 bits.
     Rounded,
     /// From the 4-aligned device address below one access of a slot under the identity domains
     /// ([`prepare_at`]): each unit at that address plus its index times its size, the product in
     /// 32 bits and zero-extended. A unit lies within 2^31 bytes of that address, the runtime
-    /// making no buffer longer than 2 GiB (`metal2vulkan_runtime::MAX_BUFFER_LENGTH`), so the product is
-    /// exact, and no 64-bit shift or multiply scales an index.
+    /// making no buffer longer than 2 GiB (`metal2vulkan_runtime::MAX_BUFFER_LENGTH`), so the
+    /// product is exact, and no 64-bit shift or multiply scales an index.
     Below,
-    /// From an aligned slot's own device address under the identity domains. Add the 32-bit
-    /// byte displacement as a signed value in 64 bits. Each valid access is within 2 GiB of
-    /// the bind address, so the displacement fits on either side of it.
-    Direct(u32),
+    /// From a slot's own device address under the identity domains ([`prepare_direct`]), held
+    /// as that address less [`SLOT_ADDRESS_BIAS`] (2^31): each unit at that base plus its 32-bit
+    /// byte offset plus 2^31, modulo 2^32, treated as unsigned, then one
+    /// `OpConvertUToPtr` to the unit's block (`NonWritable` for a load of an unwritten slot).
+    /// Every byte of a buffer lies within 2^31 bytes of each bind address in it, the runtime
+    /// making no buffer longer than 2 GiB (`metal2vulkan_runtime::MAX_BUFFER_LENGTH`), so the
+    /// offset read as signed is in `[-2^31, 2^31)`, the biased one is that offset plus 2^31
+    /// exactly, and the sum is the address plus the offset. A unit index `x + c` with a constant
+    /// `c` folds `c`'s bytes into the bias: `(x + c) * s + 2^31` is `x * s + (c * s + 2^31)` modulo
+    /// 2^32. The base's low word takes that unsigned offset and its high word the carry
+    /// ([`add_slot_offset`]); the base's words are made once where they dominate
+    /// (`pointer::direct_base`). The address holds the binder's alignment
+    /// (`RuntimeFact::AddressAlignment`), the first field.
+    Direct(u32, Pair),
 }
 
 /// Prepare an access of a static slot at the `u32` displacement `m` from its bind offset, read as
@@ -224,13 +208,19 @@ pub fn prepare_at(fb: &mut FunctionBuilder<'_>, address: Value, m: Value) -> BRe
     })
 }
 
-/// Prepare an access from the slot's own device address at displacement m. The binder holds
-/// the address to alignment held, so leaves can keep their alignment without rounding the base.
-pub fn prepare_direct(base: Value, m: Value, held: u32) -> PsbAccess {
+/// Prepare an access of a static slot at the `u32` displacement `m` from its bind offset, under
+/// the identity domains, from `base` (its low and high words), the slot's own device address less
+/// [`SLOT_ADDRESS_BIAS`], an address the binder holds to a multiple of `held`
+/// (`RuntimeFact::AddressAlignment`): the access is the byte offset `m`, read as signed, from that
+/// address, as a descriptor view's is `m` from its base ([`Reach::Direct`]). Every byte of a
+/// buffer lies within 2^31 bytes of each bind address in it, the runtime making no buffer longer
+/// than 2 GiB (`metal2vulkan_runtime::MAX_BUFFER_LENGTH`), so the offset is exact whatever the
+/// slot's window. Nothing is rounded. The check, where the access takes one, is `emit::prepare`'s.
+pub fn prepare_direct(base: Pair, m: Value, held: u32) -> PsbAccess {
     PsbAccess {
         mem: PsbMem {
-            reach: Reach::Direct(held),
-            ..PsbMem::at(base)
+            reach: Reach::Direct(held, base),
+            ..PsbMem::at(base.lo)
         },
         off: m,
         inb: None,
@@ -283,6 +273,8 @@ pub fn narrow_units(p: &DeviceProfile) -> Units {
 /// ([`PsbMem::read_only`]).
 #[derive(Clone, Copy, Debug)]
 pub struct PsbMem {
+    /// The `u64` address a [`Reach::Rounded`] or [`Reach::Below`] memory adds its offsets to;
+    /// unread under [`Reach::Direct`], whose base is its own two words.
     base: Value,
     ops: WordOps,
     units: Units,
@@ -376,12 +368,15 @@ impl PsbMem {
                 let addr = fb.binary(BinOp::IAdd, self.base, d)?;
                 self.place(fb, addr, ty, load)
             }
-            Reach::Direct(_) => {
-                let shift = k32(fb, bytes.trailing_zeros())?;
-                let at = u32_op(fb, BinOp::ShiftLeftLogical, index, shift)?;
-                let u64_ = u64_ty(fb)?;
-                let d = fb.convert(ConvOp::SConvert, at, u64_)?;
-                let addr = fb.binary(BinOp::IAdd, self.base, d)?;
+            Reach::Direct(_, base) => {
+                let shift = bytes.trailing_zeros();
+                let (x, c) = fb.sum_of(index).unwrap_or((index, 0));
+                let s = k32(fb, shift)?;
+                let at = u32_op(fb, BinOp::ShiftLeftLogical, x, s)?;
+                let bias = (c << shift).wrapping_add(SLOT_ADDRESS_BIAS as u32);
+                let bias = k32(fb, bias)?;
+                let at = u32_op(fb, BinOp::IAdd, at, bias)?;
+                let addr = add_slot_offset(fb, base, at)?;
                 self.place(fb, addr, ty, load)
             }
         }
@@ -461,7 +456,7 @@ impl PsbMem {
                 };
                 Ok((self.place(fb, addr, pointee, load)?, 4))
             }
-            Reach::Direct(held) => {
+            Reach::Direct(held, base) => {
                 let (off, align) = match align {
                     8 | 16 => (off, align.min(held)),
                     _ => {
@@ -469,11 +464,11 @@ impl PsbMem {
                         (u32_op(fb, BinOp::BitwiseAnd, off, mask)?, 4)
                     }
                 };
-                let at = k32(fb, at)?;
-                let offset = u32_op(fb, BinOp::IAdd, off, at)?;
-                let u64_ = u64_ty(fb)?;
-                let d = fb.convert(ConvOp::SConvert, offset, u64_)?;
-                let addr = fb.binary(BinOp::IAdd, self.base, d)?;
+                let (x, c) = fb.sum_of(off).unwrap_or((off, 0));
+                let bias = c.wrapping_add(at).wrapping_add(SLOT_ADDRESS_BIAS as u32);
+                let bias = k32(fb, bias)?;
+                let biased = u32_op(fb, BinOp::IAdd, x, bias)?;
+                let addr = add_slot_offset(fb, base, biased)?;
                 Ok((self.place(fb, addr, pointee, load)?, align))
             }
         }
@@ -594,6 +589,51 @@ impl WordMem for PsbMem {
         let x = fb.convert(ConvOp::UConvert, value, ty)?;
         let access = self.ops.access(fb, unit_access(bytes), true)?;
         fb.store(p, x, access)
+    }
+
+    /// Whether the device address of byte `off` is a multiple of 16: its low word's. A slot's own
+    /// address ([`Reach::Direct`]) is held less 2^31, a multiple of 16, so its low word plus `off`
+    /// tests the same bits; a memory based at the word below one access tests its base plus `off`.
+    fn sixteen(&mut self, fb: &mut FunctionBuilder<'_>, off: Value) -> BResult<Option<Value>> {
+        let low = match self.reach {
+            Reach::Direct(_, base) => u32_op(fb, BinOp::IAdd, base.lo, off)?,
+            Reach::Rounded | Reach::Below => {
+                let u32_ = fb.module().ty(Type::Int {
+                    width: 32,
+                    signed: false,
+                })?;
+                let lo = fb.convert(ConvOp::UConvert, self.base, u32_)?;
+                u32_op(fb, BinOp::IAdd, lo, off)?
+            }
+        };
+        super::quad::multiple_of_16(fb, low).map(Some)
+    }
+
+    /// One `uvec4` store, `Aligned` 16, at the device address of byte `off`, which
+    /// [`WordMem::sixteen`]'s test found a multiple of 16.
+    fn write_sixteen(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        off: Value,
+        value: Value,
+    ) -> BResult<()> {
+        let addr = match self.reach {
+            Reach::Direct(_, base) => {
+                let (x, c) = fb.sum_of(off).unwrap_or((off, 0));
+                let bias = k32(fb, c.wrapping_add(SLOT_ADDRESS_BIAS as u32))?;
+                let biased = u32_op(fb, BinOp::IAdd, x, bias)?;
+                add_slot_offset(fb, base, biased)?
+            }
+            Reach::Rounded | Reach::Below => {
+                let u64_ = u64_ty(fb)?;
+                let d = fb.convert(ConvOp::UConvert, off, u64_)?;
+                fb.binary(BinOp::IAdd, self.base, d)?
+            }
+        };
+        let ty = fb.value_ty(value)?;
+        let p = self.place(fb, addr, ty, false)?;
+        let access = self.ops.access(fb, unit_access(16), true)?;
+        fb.store(p, value, access)
     }
 }
 

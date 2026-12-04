@@ -50,17 +50,15 @@
 //! alignment the shader can rely on: Metal's minimum alignment of a layout stride and an
 //! attribute offset is 1 byte on Apple5 and later (4 bytes only on Apple2-Apple4; Metal feature
 //! set tables), and the projection pulls the attributes whose offset or stride fixed-function input
-//! could not align (and every attribute outside the identity domains). They are contained like
-//! any descriptor access (the normative in-shader check, reading at offset 0 and yielding zero
-//! bytes out of bounds) and decoded
-//! ([`Encoding`]): integers zero- or sign-extended by the format's signedness, normalized integers
-//! by the device's product of the code and its maximum's reciprocal (`c · float(1 / (2^b - 1))`,
-//! signed `max(c · float(1 / (2^(b-1) - 1)), -1)`, within one `f32` ulp of Metal's correctly
-//! rounded quotient: `PrecisionNote::DeviceVertexConversion`), `half` bits by the device's
-//! widening (`narrow::from_bits`), and the packed 10:10:10:2, 11:11:10 float, and
-//! 9:9:9:5 shared-exponent formats by their layouts. Missing components read as `(0, 0, 0, 1)` and
-//! extra ones are dropped. A float format then rounds to a narrow float parameter; an integer
-//! format is masked to a narrow integer parameter. Across the classes ([`class_match`]): an
+//! could not align. They are checked against the slot's buffer, a read outside it reading zero at
+//! the zero range (`pulled`), and decoded ([`Encoding`]): integers zero- or sign-extended by the
+//! format's signedness, normalized integers by the device's product of the code and its maximum's
+//! reciprocal (`c · float(1 / (2^b - 1))`, signed `max(c · float(1 / (2^(b-1) - 1)), -1)`, within
+//! one `f32` ulp of Metal's correctly rounded quotient: `PrecisionNote::DeviceVertexConversion`),
+//! `half` bits by the device's widening (`narrow::from_bits`), and the packed 10:10:10:2, 11:11:10
+//! float, and 9:9:9:5 shared-exponent formats by their layouts. Missing components read as `(0, 0,
+//! 0, 1)` and extra ones are dropped. A float format then rounds to a narrow float parameter; an
+//! integer format is masked to a narrow integer parameter. Across the classes ([`class_match`]): an
 //! unnormalized 8- or 16-bit integer format read into a float parameter converts each extended
 //! component to its value as a float (exact) and rounds it to a narrow one, as Metal does; a 32-bit
 //! one is an invalid descriptor, as Metal refuses the pipeline; and a float-class format read into
@@ -74,8 +72,7 @@
 //! from `PushField::StageInStride(buffer_index)`, where `element` is the step's ([`Step::Grid`],
 //! [`Step::Indexed`], [`Step::Constant`]; `super::stage_in` plans them), with the same reach as a
 //! vertex attribute's: the runtime refuses a dispatch that may fetch past `2^32` bytes from a
-//! buffer that holds those bytes. A thread-position step's reach check is dropped where the binder
-//! finds that no element of the dispatch region reaches past them (`SpecKey::StageInReach`). A
+//! buffer that holds those bytes. A
 //! dynamic layout bound with `MTLAttributeStrideStatic`, a vertex layout's or a kernel's, reads at
 //! its low 32 bits, `2^32 - 1`, so its first element is the one at the bind offset and every
 //! element past it reads zero, as plain Metal on an M3 Max answers both.
@@ -87,12 +84,11 @@
 //! Metal binds one buffer at one offset per vertex-buffer index, so both reach the same memory. The
 //! argument may be written or reached by atomics: the fetch precedes every access of the body, so
 //! it reads what Metal's attribute holds. An argument window outside the first 2³² bytes above the
-//! bind offset is refused. Any source buffer may be reached by device address (a `BufferRangeLimit`
-//! variant, the per-stage descriptor-limit fallback, or a shared argument's wide pointers or typed
-//! atomics): the fetch then reads the Metal displacement `element · stride + offset` through the
-//! slot's root entry instead of adding the bind residual.
+//! bind offset is refused. Every source buffer is reached at its device address (`pulled`): the
+//! fetch reads the Metal displacement `element · stride + offset` from the slot's own pushed
+//! address, which holds the bind offset, checked against the slot's buffer.
 
-use crate::error::{DescriptorError, Error, Feature, LowerFamily, Unsupported};
+use crate::error::{DescriptorError, Error, Feature, LowerFamily, TessellationCause, Unsupported};
 use crate::lower::access::pulled::{self, SourceRead};
 use crate::lower::arith::{narrow, ops, FloatFmt, Form, Held};
 use crate::lower::dispatch;
@@ -360,8 +356,12 @@ pub enum Step {
     /// (`RuntimeFact::StageInRegion`).
     Grid { axis: u8, rate: u32 },
     /// A kernel stage-in step through the index buffer on `axis`: the index at the thread position
-    /// clamped to the region's last element, plus the region's origin.
-    Indexed { axis: u8, index: IndexRead },
+    /// divided by `rate` and clamped to the region's last element, plus the region's origin.
+    Indexed {
+        axis: u8,
+        rate: u32,
+        index: IndexRead,
+    },
     /// A per-vertex step in the de-indexed or private list form: the vertex the draw's index names
     /// (`super::CapturedIndex`), read once at entry.
     CapturedVertex,
@@ -373,9 +373,9 @@ pub enum Step {
     MergedInstance { rate: u32 },
 }
 
-/// The index read of an indexed kernel stage-in step: `bytes` (2 or 4) at the clamped thread
-/// position times `bytes` in the index buffer at Metal kernel buffer index `buffer`, an unsigned
-/// integer.
+/// The index read of an indexed kernel stage-in step: `bytes` (2 or 4) at the stepped and clamped
+/// thread position times `bytes` in the index buffer at Metal kernel buffer index `buffer`, an
+/// unsigned integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IndexRead {
     pub buffer: u32,
@@ -450,15 +450,14 @@ impl PulledRead {
                 lanes: 1,
                 ..self.form
             });
-        // A kernel step derives the thread position in the grid (the region arithmetic), clamps it
-        // to the stage-in region, reads its index the way it reads the attribute, and adds the
-        // region's origin. Every step with an element checks its reach.
+        // A kernel step derives the thread position in the grid (the region arithmetic), divides
+        // it by the step rate, clamps it to the stage-in region, reads its index the way it reads
+        // the attribute, and adds the region's origin. Every step with an element checks its
+        // reach.
         let element = match self.step {
-            Step::Grid { .. } => {
-                GRID_POSITION_WORDS + REGION_AXIS_WORDS + REACH_WORDS + REACH_KEY_WORDS + 16
-            }
+            Step::Grid { .. } => GRID_POSITION_WORDS + REGION_AXIS_WORDS + REACH_WORDS + 16,
             Step::Indexed { index, .. } => {
-                GRID_POSITION_WORDS + REGION_AXIS_WORDS + REACH_WORDS + index.leaf().cost() + 176
+                GRID_POSITION_WORDS + REGION_AXIS_WORDS + REACH_WORDS + index.leaf().cost() + 192
             }
             // The index read is the plan's, counted once (`super::CAPTURED_INDEX_WORDS`).
             Step::PerVertex { .. }
@@ -481,10 +480,6 @@ const GRID_POSITION_WORDS: u32 = 400;
 /// `pulled::prepare_within`): the division, the comparisons and their conjunctions, the
 /// selects, and their constants.
 const REACH_WORDS: u32 = 96;
-
-/// An upper bound of the words of a thread-position step's `SpecKey::StageInReach` over its
-/// reach (`stage_in::reach_key`): the constant, its decoration, `true`, and the select.
-const REACH_KEY_WORDS: u32 = 24;
 
 /// An upper bound of the words of a step's clamp to the stage-in region (`region_axis`): the
 /// region's push-field read, its origin and size, the size less 1, the `UMin`, and the origin's
@@ -531,9 +526,10 @@ pub(super) fn select(
     // The de-indexed and private list forms' per-vertex element is the vertex its index names.
     let captured = super::plan::captured_index_type(cx);
     if let (VertexStepFunction::PerVertex, Some(ty)) = (step_function, captured) {
-        super::plan::captured_index(cx, ty)?;
+        super::plan::captured_index(cx, ty);
     }
-    // A merged draw's vertex reads its corner's command's vertex and instance (`super::MergedRead`).
+    // A merged draw's vertex reads its corner's command's vertex and instance
+    // (`super::MergedRead`).
     let merged = cx.inputs.merged_draws;
     let sp = &mut cx.families.stage_io;
     let step = match step_function {
@@ -585,7 +581,9 @@ pub(super) fn select(
             }
         }
         VertexStepFunction::Constant => Step::Constant,
-        _ => return Err(Unsupported::not_implemented(Feature::Tessellation).into()),
+        VertexStepFunction::PerPatch | VertexStepFunction::PerPatchControlPoint => {
+            return Err(Unsupported::tessellation(TessellationCause::PatchStep).into())
+        }
     };
     if let Step::PerInstance { base: Some(_), .. } = step {
         cx.facts.insert(RuntimeFact::BaseVertexInstance);
@@ -959,10 +957,23 @@ pub(super) fn load_builtin(
     fb.load(p, MemAccess::default())
 }
 
-/// Component `axis` of the kernel's thread position in the grid.
-fn grid_position(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, axis: u8) -> BResult<SValue> {
+/// Component `axis` of the kernel's thread position in the grid divided by step rate `rate`
+/// (`rate > 0`; a rate of 0 is an invalid descriptor, `super::stage_in`).
+fn stepped_position(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    axis: u8,
+    rate: u32,
+) -> BResult<SValue> {
     let p = dispatch::grid_position(cx, fb)?;
-    fb.composite_extract(p, &[u32::from(axis)])
+    let at = fb.composite_extract(p, &[u32::from(axis)])?;
+    match rate {
+        1 => Ok(at),
+        rate => {
+            let r = k32(fb, rate)?;
+            fb.binary(BinOp::UDiv, at, r)
+        }
+    }
 }
 
 /// The stage-in region's origin on `axis` and its last element's position from it, its size
@@ -988,22 +999,15 @@ pub(super) fn emit(
 ) -> BResult<SValue> {
     let element = match r.step {
         Step::Grid { axis, rate } => {
-            let at = grid_position(cx, fb, axis)?;
-            let stepped = match rate {
-                1 => at,
-                rate => {
-                    let r = k32(fb, rate)?;
-                    fb.binary(BinOp::UDiv, at, r)?
-                }
-            };
+            let stepped = stepped_position(cx, fb, axis, rate)?;
             let (origin, last) = region_axis(cx, fb, axis)?;
             let within = fb.glsl(GlslOp::UMin, &[stepped, last])?;
             Some(fb.binary(BinOp::IAdd, origin, within)?)
         }
-        Step::Indexed { axis, index } => {
-            let at = grid_position(cx, fb, axis)?;
+        Step::Indexed { axis, rate, index } => {
+            let stepped = stepped_position(cx, fb, axis, rate)?;
             let (origin, last) = region_axis(cx, fb, axis)?;
-            let within = fb.glsl(GlslOp::UMin, &[at, last])?;
+            let within = fb.glsl(GlslOp::UMin, &[stepped, last])?;
             let n = k32(fb, index.bytes)?;
             let m = fb.binary(BinOp::IMul, within, n)?;
             let read = pulled::prepare(cx, fb, index.buffer, m, index.bytes)?;
@@ -1052,21 +1056,6 @@ pub(super) fn emit(
     let fits = match element {
         Some((e, s)) => within_reach(fb, e, s, r.stride, r.offset, n)?,
         None => None,
-    };
-    // A thread-position step's check holds wherever the binder finds no element of the region
-    // reaching (`SpecKey::StageInReach` false); an indexed step's element bounds nothing.
-    let fits = match (r.step, fits) {
-        (Step::Grid { .. }, Some(fits)) => {
-            let reach = super::stage_in::reach_key(fb)?;
-            let ty = fb.module().ty(Type::Bool)?;
-            let c = fb.module().constant(Constant::Scalar {
-                ty,
-                bits: ConstBits(1),
-            })?;
-            let all = fb.module().const_value(c)?;
-            Some(fb.select(reach, fits, all)?)
-        }
-        (_, fits) => fits,
     };
     let m = displacement(fb, element, r.offset)?;
     let read = match fits {

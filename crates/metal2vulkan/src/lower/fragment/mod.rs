@@ -4,15 +4,16 @@
 //!   `discard::plan` (demote, predication, or a terminator, from the language version, forward
 //!   reachability, and the profile). A predicated site sets the `Private bool discarded` this
 //!   family declares, and [`emit_return`] kills a discarded invocation before `OpReturn`.
-//! - **Framebuffer fetch** (`[[color(n)]]` inputs): each color index is one input attachment
-//!   (`color`), read at every use. Compiled for a multisampled pipeline, it reads the invocation's
-//!   own sample at `SampleId`, which runs the function once per covered sample, as Metal does.
+//! - **Framebuffer fetch** (`[[color(n)]]` inputs): each color index is read through the element
+//!   of the sampled-texture array the consumer pushes for it (`color`), at every use. Compiled for
+//!   a multisampled pipeline, it reads the invocation's own sample at `SampleId`, which runs the
+//!   function once per covered sample, as Metal does.
 //! - **Raster order groups** (`rog`): a function that names a group runs its body as a function
 //!   called from `main` between `Begin/EndInvocationInterlockEXT` ([`wrap_entry`], the
 //!   entry-wrapper hook of `lower::emit`); inside it a discard only records `discarded`, and `main`
 //!   kills after the critical section.
 //! - **Imageblocks**: an `[[imageblock_data]]` input or output is not implemented
-//!   (`Unsupported{Imageblocks, NotImplemented}`).
+//!   (`Unsupported{Imageblocks, NotImplemented}`, `ImageblockCause::FragmentData`).
 //! - **Sample count** (`get_num_samples`): Metal's header spells `get_num_samples()` as the call
 //!   with operand 0, the pipeline's rasterization sample count. It reads the `SpecKey::SampleCount`
 //!   specialization constant (`RuntimeFact::SampleCount`, default 1), which the binder sets to the
@@ -57,7 +58,7 @@ use crate::air::intrinsics::{AirIntrinsic, Fragment};
 use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Value};
 use crate::budget::Meter;
 use crate::device::subgroup::OpBits;
-use crate::error::{Attachment, Error, Feature, LowerFamily, Unsupported};
+use crate::error::{Attachment, Error, Feature, ImageblockCause, LowerFamily, Unsupported};
 use crate::lower::arith::legal::{form_on, Form};
 use crate::lower::arith::ops;
 use crate::lower::emit::{EmitCx, FamilyDecls};
@@ -289,8 +290,6 @@ pub struct Declared {
     /// The `HelperInvocation` input the whole-quad exits and helper queries where no discard
     /// demotes read.
     pub helper: Option<GlobalId>,
-    /// The input attachment of each color index read.
-    pub attachments: BTreeMap<u32, GlobalId>,
     /// The `Private u32` holding the sample of the loop's pass over the covered samples.
     pub loop_sample: Option<GlobalId>,
     /// The `Private u32` copy of the `SampleMask` input's word, which the entry stores before it
@@ -298,8 +297,8 @@ pub struct Declared {
     pub coverage_copy: Option<GlobalId>,
 }
 
-/// Declare the fragment family's module-scope objects and modes: the discard predicate, the
-/// input attachments, and the interlock mode of a function in a raster order group.
+/// Declare the fragment family's module-scope objects and modes: the discard predicate and the
+/// interlock mode of a function in a raster order group.
 pub fn declare(
     mb: &mut ModuleBuilder,
     plan: &Plan,
@@ -322,12 +321,6 @@ pub fn declare(
         let bool_ = mb.ty(SType::Bool)?;
         d.helper = Some(mb.builtin(crate::spv::BuiltIn::HelperInvocation, IoDir::Input, bool_)?);
     }
-    d.attachments = color::declare(
-        mb,
-        &fp.colors,
-        fp.fetch_sample.is_some(),
-        &fp.texture_fetches,
-    )?;
     d.loop_sample = coverage::declare(mb, plan)?;
     if wraps_body(fp) && sample_mask_input(plan).is_some() {
         let u32_ = mb.ty(SType::Int {
@@ -410,7 +403,7 @@ pub(super) fn load_coverage(
 /// input is not implemented.
 pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
     if let ParamRole::Imageblock(_) = &b.role {
-        return Err(Unsupported::not_implemented(Feature::Imageblocks).into());
+        return Err(Unsupported::imageblocks(ImageblockCause::FragmentData).into());
     }
     let c = color::select_param(cx, b).map_err(|e| match b.role {
         ParamRole::ColorInput {

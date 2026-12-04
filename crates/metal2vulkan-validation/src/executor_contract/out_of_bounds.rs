@@ -7,25 +7,25 @@
 //!
 //! - **The form and mechanism** of each target are what its compiled module does with it, never
 //!   only what the case says ([`containment`]): a buffer is a storage buffer through its
-//!   descriptor, or a device address; a buffer slot the product reaches through a descriptor view,
-//!   a slot reached by its device address and the threadgroup arena are checked in the shader in
-//!   every leg, except that a kernel whose buffer arguments are bound as storage buffers of set 0
+//!   descriptor, or a device address; a buffer slot the product reaches through a descriptor view
+//!   and a slot reached by its device address are checked in the shader in every leg, except that a
+//!   kernel whose buffer arguments are bound as storage buffers of set 0
 //!   (`ModuleFacts::robust_views`) leaves its views' loads and stores to its pipeline's
-//!   `robustBufferAccess2` and checks only their atomics in the shader; a texel buffer and an image follow the product's texel containment
-//!   (`DeviceProfile::device_reads_texels` and `device_drops_texel_writes`): a texel buffer is
-//!   checked in the shader; an image's reads are left to `robustImageAccess2` and its writes to
-//!   `robustImageAccess` at either level, each otherwise checked in the shader. A buffer reached through a pointer loaded from an argument buffer is a
-//!   device address the resident set resolves, a thread-local array a typed object whose index is
-//!   checked against its length, and an argument buffer's texture array a handle table the loaded
-//!   resource id is looked up in: each checked in the shader in every leg. Under the identity
-//!   domains (`DevicePolicy`) a loaded pointer is the address it holds, which nothing checks, so
-//!   the candidate does not run the case ([`Check::Unchecked`]), and a loaded resource id's index
-//!   is masked onto the descriptor arrays, whose elements no live texture owns are null
-//!   descriptors. An attribute buffer is fetched by fixed-function vertex input, which nothing
-//!   bounds ([`Check::Unchecked`]), or pulled in the shader through the slot its fetch names,
-//!   contained as that slot is ([`Fetch`]); a direct
-//!   indexed draw's index buffer is bounded by `robustBufferAccess2` or the binder's clamp; and a
-//!   top-level texture array's dynamic index is clamped onto its elements in the shader.
+//!   `robustBufferAccess2` and checks only their atomics in the shader; a texel buffer and an image
+//!   follow the product's texel containment (`DeviceProfile::device_reads_texels` and
+//!   `device_drops_texel_writes`): a texel buffer is checked in the shader; an image's reads are
+//!   left to `robustImageAccess2` and its writes to `robustImageAccess` at either level, each
+//!   otherwise checked in the shader. A thread-local array is a typed object whose index is checked
+//!   against its length in the shader in every leg. The threadgroup arena is checked nowhere: no profile checks a threadgroup access, and one past the
+//!   memory is undefined, as in Metal (docs/API.md, "Threadgroup memory"), so the candidate does
+//!   not run a case reaching past it ([`Check::Unchecked`]). A loaded pointer is the address it
+//!   holds, which nothing checks, so the candidate does not run the case ([`Check::Unchecked`]),
+//!   and a loaded resource id's index is masked onto the descriptor arrays, whose elements no live
+//!   texture owns are null descriptors. An attribute buffer is fetched by fixed-function vertex
+//!   input, which nothing bounds ([`Check::Unchecked`]), or pulled in the shader through the slot
+//!   its fetch names, contained as that slot is ([`Fetch`]); a direct indexed draw's index buffer
+//!   is bounded by `robustBufferAccess2` or the binder's clamp; and a top-level texture array's
+//!   dynamic index is clamped onto its elements in the shader.
 //! - **The read rule** ([`read_rule`]) says what an out-of-bounds read of the target may return:
 //!   zero under an in-shader check and under `robustBufferAccess2` (Vulkan's "Robust Buffer
 //!   Access 2": "reads ... outside of the checked range will return zero values"), anything for
@@ -44,14 +44,15 @@
 //!   alone. A thread-local array and a handle array have no guard: what their accesses past them
 //!   reach is the case's own layout, whose output bytes witness it.
 //! - Every other output byte compares with Metal under the run's comparison class, as any case's
-//!   does ([`matches()`]). A form whose out-of-bounds result Metal defines (a texture or a texture
+//!   does ([`judge()`]). A form whose out-of-bounds result Metal defines (a texture or a texture
 //!   buffer) has no read bytes: its whole output compares with Metal.
 
 use crate::case::out_of_bounds::{ContainmentForm, OutOfBoundsResource, OutOfBoundsTarget};
 use crate::case::{AuthoredCase, OutputSelection};
-use crate::observation_contract::{ComparisonClass, ObservationLanes};
+use crate::coverage::ExecutedCensus;
+use crate::observation_contract::words::{Judgement, WordFacts};
 use base64::Engine as _;
-use metal2vulkan::device::{DevicePolicy, DeviceProfile, HandleDomain, PointerDomain};
+use metal2vulkan::device::DeviceProfile;
 use metal2vulkan::library::CompiledFunction;
 use metal2vulkan::pipeline::VertexInputState;
 use metal2vulkan::pipeline::{AttributeFetch, StrategyCensus};
@@ -80,9 +81,9 @@ pub enum Medium {
     /// The handle table a texture's resource id, loaded from an argument buffer, is looked up in:
     /// an id of no resident texture is the null handle.
     HandleTable,
-    /// The descriptor arrays a texture's resource id, loaded from an argument buffer, indexes
-    /// under the identity handle domain (`HandleDomain::Identity`), its index masked onto the
-    /// arrays' elements: an element no live texture owns is the null descriptor.
+    /// The descriptor arrays a texture's resource id, loaded from an argument buffer, indexes, its
+    /// index masked onto the arrays' elements: an element no live texture owns is the null
+    /// descriptor.
     ResourceId,
     /// Vulkan's fixed-function vertex input, fetching a vertex buffer binding (only under buffer
     /// robustness).
@@ -118,9 +119,9 @@ pub enum Check {
     /// position past where Metal's fetch stops reads index 0.
     Padded,
     /// Nothing checks the access: neither the shader nor the device's robustness bounds it (a
-    /// pointer loaded from memory under the identity pointer domain, `PointerDomain::Identity`,
-    /// is the device address it holds, used as given, and fixed-function vertex input on a device
-    /// without buffer robustness fetches past its buffer what the device gives). A run would reach
+    /// pointer loaded from memory is the device address it holds, used as given; fixed-function
+    /// vertex input on a device without buffer robustness fetches past its buffer what the device
+    /// gives; and no profile checks a threadgroup access). A run would reach
     /// memory no binding gave the case, so the candidate refuses the case before it makes the
     /// pipeline (`NotSupported::Uncontained`).
     Unchecked,
@@ -180,7 +181,7 @@ impl OutOfBoundsRun {
     /// Whether the run's output may differ from Metal's row and still match: a target whose
     /// out-of-bounds read may return a non-zero value ([`read_rule`]) where the row records zero
     /// ([`metal_recorded`]), or, under robust buffer access alone, which a write past an output
-    /// target may change. Which bytes may differ, and to what, [`matches()`] decides over the case.
+    /// target may change. Which bytes may differ, and to what, [`judge()`] decides over the case.
     pub fn tolerates_differences(&self) -> bool {
         self.targets
             .iter()
@@ -189,7 +190,7 @@ impl OutOfBoundsRun {
 
     /// Whether the run changed memory around a target that its containment does not allow: a
     /// guard byte, or a padding byte under anything but robustness 1. Such a run is no match
-    /// ([`matches()`]) even when its output equals Metal's.
+    /// ([`judge()`]) even when its output equals Metal's.
     pub fn escapes(&self) -> bool {
         self.targets.iter().any(|target| {
             target.escaped.is_some_and(|bytes| bytes > 0)
@@ -235,9 +236,9 @@ pub fn read_rule(form: ContainmentForm, mechanism: Mechanism, written: bool) -> 
         // (its checker rule), so none reaches a byte the in-range indices do not, and the declared
         // read bytes, which only a vertex id outside the buffer's indices reaches, stay zero.
         (Medium::IndexBuffer, _) | (_, Check::Binder | Check::Padded) => ReadRule::Zero,
-        // An in-shader check yields zero for a load and for a skipped atomic; a device address, the
-        // arena, and a typed object take it in every leg.
-        (Medium::DeviceAddress | Medium::Arena | Medium::TypedObject, _)
+        // An in-shader check yields zero for a load and for a skipped atomic; a device address and
+        // a typed object take it in every leg.
+        (Medium::DeviceAddress | Medium::TypedObject, _)
         | (_, Check::Shader | Check::ShaderReads) => ReadRule::Zero,
         // Robust buffer access 2: a load returns zero, an atomic an undefined value.
         (_, Check::Robust2) if form == ContainmentForm::BufferAtomic => ReadRule::Any,
@@ -332,15 +333,6 @@ pub struct ModuleFacts<'a> {
     /// How the module (for a render pipeline, the pipeline's vertex input with its module) fetches
     /// each attribute, by Metal attribute index ([`Fetch`]).
     pub attributes: &'a BTreeMap<u32, Fetch>,
-    /// The module reads the resident root table: it has a device-address slot or a dynamic root
-    /// (`needs_pointer_translation`).
-    pub resident_roots: bool,
-    /// The module resolves texture or sampler handles through the handle table
-    /// (`needs_handle_translation`).
-    pub handle_table: bool,
-    /// The pointer and handle domains of the device the module was compiled for
-    /// (`Device::policy`).
-    pub policy: DevicePolicy,
     pub strategies: &'a StrategyCensus,
     /// The module's storage views are contained by its pipeline's robust buffer access 2, not by
     /// a check in the shader: a kernel whose buffer arguments are bound as storage buffers of set
@@ -392,13 +384,12 @@ mod census {
 /// buffer, and a `device_address` when it reaches it by its address, except that a
 /// `buffer_atomic` target (one an AIR atomic accesses, which the case checker establishes) stays
 /// one in every medium. A buffer an argument buffer points to is a `loaded_pointer` when the
-/// module loads a pointer and accesses memory through it, which the resident table checks and the
-/// identity pointer domain leaves unchecked ([`Check::Unchecked`]), thread memory a `sized_array`
-/// when the module indexes a typed thread-local array at a dynamic index, and an argument buffer's
-/// texture array a `handle_array_index` when the module looks its handles up in the handle table,
-/// or, under the identity handle domain, masks their ids onto the descriptor arrays. `Err`
-/// when the module does not access the target, reaches it in a way validation does not know (thread
-/// memory in the private arena, whose check is the arena's bounds, not the array's).
+/// module loads a pointer and accesses memory through it, which nothing checks
+/// ([`Check::Unchecked`]), thread memory a `sized_array` when the module indexes a typed
+/// thread-local array at a dynamic index, and an argument buffer's texture array a
+/// `handle_array_index` when the module masks the ids it loads onto the descriptor arrays. `Err`
+/// when the module does not access the target, reaches it in a way validation does not know
+/// (thread memory in the private arena, whose check is the arena's bounds, not the array's).
 pub fn containment(
     target: &OutOfBoundsTarget,
     module: &ModuleFacts<'_>,
@@ -470,25 +461,22 @@ pub fn containment(
             }
             _ => Err(format!("{} is not a buffer slot", target.resource.label())),
         },
+        // No profile checks a threadgroup access, the arena's or a typed threadgroup object's
+        // index: one past the memory is undefined, as in Metal (docs/API.md, "Threadgroup
+        // memory"), and reads what the device holds there.
         OutOfBoundsResource::ThreadgroupMemory { .. } => made(
             ContainmentForm::Threadgroup,
             Medium::Arena,
-            Check::Shader,
+            Check::Unchecked,
             true,
         ),
         OutOfBoundsResource::ArgumentBufferBuffer { buffer_binding, .. } => {
             slot(SlotClass::Buffer, buffer_binding)?;
             let accessed = module.uses(census::DYNAMIC_LOAD) || module.uses(census::DYNAMIC_STORE);
-            // Under the resident table the loaded pointer resolves to the resident allocation
-            // holding it, and each access is checked against that allocation's size in the shader,
-            // in every leg. Under the identity pointer domain it is the device address it holds,
-            // used as given: nothing checks the access.
-            let (resolved, check) = match module.policy.pointer_domain {
-                PointerDomain::ResidentTable => (module.resident_roots, Check::Shader),
-                PointerDomain::Identity => (true, Check::Unchecked),
-                _ => return Err("a pointer domain validation does not know".into()),
-            };
-            if !resolved || !module.uses_family(census::LOAD_POINTER) || !accessed {
+            // The loaded pointer is the device address it holds, used as given: nothing checks the
+            // access.
+            let check = Check::Unchecked;
+            if !module.uses_family(census::LOAD_POINTER) || !accessed {
                 return Err(format!(
                     "the compiled module accesses no memory through a pointer loaded from {}",
                     target.resource.label()
@@ -525,14 +513,9 @@ pub fn containment(
         }
         OutOfBoundsResource::ArgumentBufferTextureArray { buffer_binding, .. } => {
             slot(SlotClass::Buffer, buffer_binding)?;
-            // The handle table resolves a loaded id to a resident texture or the null handle; the
-            // identity handle domain masks the id's index onto the descriptor arrays.
-            let (resolved, medium) = match module.policy.handle_domain {
-                HandleDomain::Table => (module.handle_table, Medium::HandleTable),
-                HandleDomain::Identity => (true, Medium::ResourceId),
-                _ => return Err("a handle domain validation does not know".into()),
-            };
-            if !resolved || !module.uses_family(census::HANDLE_LOOKUP) {
+            // A loaded id's index is masked onto the descriptor arrays.
+            let medium = Medium::ResourceId;
+            if !module.uses_family(census::HANDLE_LOOKUP) {
                 return Err(format!(
                     "the compiled module resolves no handle of {}",
                     target.resource.label()
@@ -632,29 +615,40 @@ pub fn containment(
     }
 }
 
-/// Whether a candidate observation `candidate` of `case` matches its Metal observation `golden`
-/// under `class`, with the out-of-bounds facts `run` of the run for a case that declares targets. A
-/// case without targets compares as every case does.
-pub fn matches(
+/// A candidate observation `candidate` of `case` judged against its Metal observation `golden`
+/// word by word ([`ExecutedCensus::judge`]) under the run's census `census` (`None`: byte for
+/// byte), with the out-of-bounds facts `run` of the run for a case that declares targets: a target
+/// that escaped, or a read that took a value its rule forbids, refuses the judgement, and the bytes
+/// a target may change are taken as Metal's. A case without targets is judged as every case is.
+pub fn judge(
     case: &AuthoredCase,
-    class: &ComparisonClass,
+    census: Option<&ExecutedCensus>,
     golden: &[u8],
     candidate: &[u8],
     run: Option<&OutOfBoundsRun>,
-) -> bool {
-    let lanes = ObservationLanes::of(case);
+) -> Judgement {
+    let words = |compared: &[u8]| match census {
+        Some(census) => census.judge(case, golden, compared),
+        None => crate::observation_contract::words::judge(
+            &[],
+            None,
+            &crate::observation_contract::words::OutputWords::uniform(WordFacts::UNWRITTEN),
+            golden,
+            compared,
+        ),
+    };
     let Some(declaration) = &case.out_of_bounds else {
-        return class.matches(lanes, golden, candidate);
+        return words(candidate);
     };
     let Some(run) = run else {
-        return false;
+        return Judgement::refused();
     };
     if run.targets.len() != declaration.targets.len() || golden.len() != candidate.len() {
-        return false;
+        return Judgement::refused();
     }
     for (declared, ran) in declaration.targets.iter().zip(&run.targets) {
         if declared.resource != ran.resource || !contained_in_guard(declared, ran) {
-            return false;
+            return Judgement::refused();
         }
     }
     let mut compared = candidate.to_vec();
@@ -675,14 +669,14 @@ pub fn matches(
             usize::try_from(read.offset),
             usize::try_from(read.offset.saturating_add(read.length)),
         ) else {
-            return false;
+            return Judgement::refused();
         };
         let (Some(target), Some(declared), Some(bytes)) = (
             run.targets.get(read.target as usize),
             declaration.targets.get(read.target as usize),
             candidate.get(start..end),
         ) else {
-            return false;
+            return Judgement::refused();
         };
         let allowed = match target.read_rule() {
             ReadRule::Zero => bytes.iter().all(|&byte| byte == 0),
@@ -705,11 +699,11 @@ pub fn matches(
             }
         };
         if !allowed {
-            return false;
+            return Judgement::refused();
         }
         compared[start..end].copy_from_slice(&golden[start..end]);
     }
-    class.matches(lanes, golden, &compared)
+    words(&compared)
 }
 
 /// Whether the run's guard around `ran` shows nothing escaped: a guarded target ([`guarded`]) is

@@ -251,7 +251,7 @@ impl Device {
         entries: &StageEntries,
     ) -> Result<bool, Error> {
         let mut m = Meter::new(b);
-        kernel_observes_partition(f, self.profile(), InputsFrom::Given(inp), entries, &mut m)
+        kernel_observes_partition(f, InputsFrom::Given(inp), entries, &mut m)
     }
 
     /// The key of the compute pipeline `d` (no decode).
@@ -335,14 +335,23 @@ impl Device {
         guarded(|| {
             crate::pipeline::private_state::check_render(d)?;
             let p = self.profile();
+            // The descriptor OpenGL mode makes of a rasterizing `void` vertex function
+            // (`render_pipeline`).
+            let unrasterized = crate::pipeline::private_state::unrasterized_void_vertex(
+                d,
+                entries,
+                &mut Meter::new(b),
+            )?;
+            let d = unrasterized.as_ref();
             // The attachments as the private logic operation draws them (`render_pipeline`).
             let (operated, _) = crate::pipeline::private_state::logic_operation(d, p)?;
             let d = operated.as_ref();
             let zeroed = with_zeroed_colors(d, v)?;
             let d = zeroed.as_ref();
             // The vertex function writes the primitive ID a fragment function reads from its
-            // varying, on a device without a fragment `PrimitiveId`.
-            let primitive_id = match primitive_id_varying_on(p) {
+            // varying, on a device without a fragment `PrimitiveId` and behind a
+            // post-tessellation vertex function.
+            let primitive_id = match primitive_id_varying_on(p) || post_tessellation(&d.vertex) {
                 true => reads_primitive_id_varying(
                     d.fragment.as_ref(),
                     d.max_fragment_call_stack_depth,
@@ -445,7 +454,11 @@ impl Device {
     /// Metal stops at an assertion. Each stage's recursion is sized for `d`'s
     /// `maxVertexCallStackDepth` or `maxFragmentCallStackDepth`, as a compute kernel's is for its
     /// pipeline's; a `Compiled` stage sized for another depth is
-    /// `InvalidDescriptor(MaxCallStackDepth)`.
+    /// `InvalidDescriptor(MaxCallStackDepth)`. Under `PrivateRenderState::open_gl_mode_enabled`, a
+    /// rasterizing pipeline whose vertex function returns `void` compiles as the descriptor with
+    /// rasterization disabled and no fragment function, which Metal's state of it draws as: the
+    /// vertex function runs and nothing rasterizes. Without the mode it is
+    /// `InvalidDescriptor(RasterizedVoidVertex)`, as Metal refuses it.
     pub fn compile_render_pipeline(
         &self,
         d: &RenderPipelineDescriptor,
@@ -746,6 +759,12 @@ impl Device {
     ) -> Result<RenderPipeline, Error> {
         crate::pipeline::private_state::check_render(d)?;
         let p = self.profile();
+        // Under OpenGL mode a rasterizing state whose vertex function returns `void` is made as
+        // the descriptor with rasterization disabled and no fragment function, decided before
+        // anything compiles, as the keys decide it (`render_variant_key`).
+        let unrasterized =
+            crate::pipeline::private_state::unrasterized_void_vertex(d, &StageEntries::new(), m)?;
+        let d = unrasterized.as_ref();
         // The attachments as the private logic operation draws them: its normalized and integer
         // attachments unblended (unwritten under a no-op), and Vulkan's operation where one is
         // needed.
@@ -754,10 +773,11 @@ impl Device {
         let zeroed = with_zeroed_colors(d, v)?;
         let d = zeroed.as_ref();
         let pass = || FragmentPass::from(d);
-        // On a device without a fragment `PrimitiveId`, whether the vertex function writes the
-        // primitive ID's varying: the fragment entry specialized for that is the one its compile
-        // reads.
-        let entries = primitive_id_varying_on(p).then(StageEntries::new);
+        // On a device without a fragment `PrimitiveId`, and behind a post-tessellation vertex
+        // function, whether the vertex function writes the primitive ID's varying: the fragment
+        // entry specialized for that is the one its compile reads.
+        let entries =
+            (primitive_id_varying_on(p) || post_tessellation(&d.vertex)).then(StageEntries::new);
         let primitive_id = match &entries {
             Some(e) => reads_primitive_id_varying(
                 d.fragment.as_ref(),
@@ -1552,12 +1572,8 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
         reconvergence: a.reconvergence,
         precision_notes,
         strategies: a.strategies.clone(),
-        // Each stage binds its own blob at its `Synthetic(ConstantBlob)` slot.
-        constant_blob: a.blob.clone(),
         rounded_colors,
-        specialized_notes: a.specialized.clone(),
         own_pixel_textures: a.interface.own_pixel_textures.clone(),
-        level_reads: a.interface.level_reads.clone(),
         private_bytes: a.interface.private_bytes,
         // Link resolves the module's symbols and adds no instruction, so the function's own
         // counts are the stage's.
@@ -1690,9 +1706,6 @@ fn note_sample_position(
             m.precision_notes.push(PrecisionNote::MultisamplePosition);
             m.precision_notes.sort_unstable();
         }
-        // Unconditional on the stage: no specialization removes it.
-        m.specialized_notes
-            .retain(|s| s.note != PrecisionNote::MultisamplePosition);
     }
 }
 
@@ -1735,4 +1748,15 @@ fn dependencies(stages: &[&FunctionArtifact], dev: &Device) -> Vec<RuntimeDepend
         }
     }
     out
+}
+
+/// Whether a render pipeline's vertex stage `src` is a post-tessellation vertex function, from
+/// what its library says without decoding it (`Function::post_tessellation`) or its compiled
+/// interface: its fragment function's `[[primitive_id]]` is then the varying it writes
+/// (`LoweringInputs::primitive_id_varying`).
+fn post_tessellation(src: &StageSource) -> bool {
+    match src {
+        StageSource::Function(f) => f.function.post_tessellation(),
+        StageSource::Compiled(c) => c.artifact().interface.tessellation.is_some(),
+    }
 }

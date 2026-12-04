@@ -260,11 +260,15 @@ fn a_vertex_function_returns_a_value_where_its_type_is_not_void() {
 /// A rasterizing render pipeline whose vertex function returns `void` is refused at its link,
 /// with or without a fragment function, as Metal refuses it (`RasterizedVoidVertex`): the compile
 /// reads it from the vertex entry it specializes anyway, so a creation asks no question for it.
-/// With rasterization disabled it links, and so does every vertex function returning a value. On
-/// a device whose vertex stage stores to buffers (lavapipe's), as the `void` function does.
+/// With rasterization disabled it links, and so does every vertex function returning a value.
+/// Under OpenGL mode Metal makes it, a state that runs the vertex function and rasterizes nothing
+/// (an Apple M3 Max, macOS 27.0.1, `metal2vulkan-conformance/probes/opengl_mode.m`): the compile
+/// makes the pipeline of the descriptor with rasterization disabled and no fragment function,
+/// its key included (the mode changes no other pipeline's). On a device whose vertex stage stores
+/// to buffers (lavapipe's), as the `void` function does.
 #[test]
 fn a_rasterizing_void_vertex_function_is_refused_at_its_link() {
-    use crate::device::{Device, DeviceDescription, DevicePolicy};
+    use crate::device::{Device, DeviceDescription};
     use crate::error::{DescriptorError, Error};
     let Some(library) = library() else {
         return;
@@ -273,7 +277,7 @@ fn a_rasterizing_void_vertex_function_is_refused_at_its_link() {
         .join("../metal2vulkan-validation/profiles/lavapipe.json");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let description = DeviceDescription::from_khronos_json(&text, None).expect("profile");
-    let device = Device::from_queries(description, DevicePolicy::RESIDENT_TABLES).expect("device");
+    let device = Device::from_queries(description).expect("device");
     let refused = Err(Error::InvalidDescriptor(
         DescriptorError::RasterizedVoidVertex,
     ));
@@ -283,10 +287,16 @@ fn a_rasterizing_void_vertex_function_is_refused_at_its_link() {
         descriptor.color_attachments[0] = color();
         let linked = device.compile_render_pipeline(&descriptor, &Budget::standard());
         assert_eq!(linked.map(|_| ()), refused, "{fragment:?} rasterizing");
+        let mut gl = descriptor.clone();
+        gl.private.open_gl_mode_enabled = true;
+        let made = device.compile_render_pipeline(&gl, &Budget::standard());
         descriptor.rasterization_enabled = false;
         descriptor.fragment = None;
         let unrasterized = device.compile_render_pipeline(&descriptor, &Budget::standard());
-        assert!(unrasterized.is_ok(), "{fragment:?}: {unrasterized:?}");
+        let unrasterized = unrasterized.unwrap_or_else(|e| panic!("{fragment:?}: {e}"));
+        let made = made.unwrap_or_else(|e| panic!("{fragment:?} OpenGL mode: {e}"));
+        assert!(made.graphics.rasterizer_discard, "{fragment:?} OpenGL mode");
+        assert_eq!(made, unrasterized, "{fragment:?} OpenGL mode");
     }
     for vertex_function in [
         "position_only_vertex",
@@ -638,7 +648,7 @@ fn input_locations(words: &[u32]) -> Vec<u32> {
 /// written to a color under a partial write mask is kept with the unmeasured rule on (unproven).
 #[test]
 fn a_dropped_unwritten_fragment_input_is_absent_from_the_compiled_fragment() {
-    use crate::device::{Device, DeviceDescription, DevicePolicy};
+    use crate::device::{Device, DeviceDescription};
     let Some(library) = library() else {
         return;
     };
@@ -654,10 +664,7 @@ fn a_dropped_unwritten_fragment_input_is_absent_from_the_compiled_fragment() {
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let description = DeviceDescription::from_khronos_json(&text, None).expect(stem);
-            (
-                stem,
-                Device::from_queries(description, DevicePolicy::RESIDENT_TABLES).expect(stem),
-            )
+            (stem, Device::from_queries(description).expect(stem))
         })
         .collect();
     let color = crate::air::abi::UserKey(b"generated(5colorDv4_f)".to_vec().into());
@@ -711,10 +718,11 @@ fn a_dropped_unwritten_fragment_input_is_absent_from_the_compiled_fragment() {
 /// A post-tessellation vertex function's and a mesh function's unwritten fragment input are
 /// answered as a vertex function's. Metal refuses with color 0 attached and makes without (on an M4
 /// under macOS 27.0.1). Kept, the descriptors name the input and the link
-/// refuses the pair; dropped, the compile reads it as zero (no input variable) and links.
+/// refuses the pair; dropped, the tessellated compile reads it as zero (no input variable) and
+/// links. A mesh pipeline's compile is the identity domains' typed refusal of its mesh function.
 #[test]
 fn tessellated_and_mesh_pipelines_answer_an_unwritten_fragment_input_as_a_vertex_function_s() {
-    use crate::device::{Device, DeviceDescription, DevicePolicy};
+    use crate::device::{Device, DeviceDescription};
     let Some(library) = library() else {
         return;
     };
@@ -725,7 +733,7 @@ fn tessellated_and_mesh_pipelines_answer_an_unwritten_fragment_input_as_a_vertex
         .join(format!("{stem}.json"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let description = DeviceDescription::from_khronos_json(&text, None).expect(stem);
-    let device = Device::from_queries(description, DevicePolicy::RESIDENT_TABLES).expect(stem);
+    let device = Device::from_queries(description).expect(stem);
     let budget = Budget::standard();
     for attached in [true, false] {
         let named = attached.then(|| (vec!["color".to_string()], None));
@@ -756,23 +764,24 @@ fn tessellated_and_mesh_pipelines_answer_an_unwritten_fragment_input_as_a_vertex
             named,
             "mesh, color 0 attached: {attached}"
         );
-        let modules = [
-            device
-                .compile_render_pipeline(&tessellated, &budget)
-                .map(|p| p.stages.last().map(|s| s.spirv.clone())),
-            device
-                .compile_mesh_pipeline(&meshed, &budget)
-                .map(|p| p.stages.last().map(|s| s.spirv.clone())),
-        ];
-        for (pipeline, compiled) in ["tessellated", "mesh"].into_iter().zip(modules) {
-            match (attached, compiled) {
-                (true, compiled) => assert!(compiled.is_err(), "{pipeline}: links though kept"),
-                (false, Ok(Some(spirv))) => assert_eq!(
-                    input_locations(&spirv),
-                    Vec::<u32>::new(),
-                    "{pipeline}: the absent input has a variable"
-                ),
-                (false, other) => panic!("{pipeline}: {other:?}"),
+        let compiled = device
+            .compile_render_pipeline(&tessellated, &budget)
+            .map(|p| p.stages.last().map(|s| s.spirv.clone()));
+        match (attached, compiled) {
+            (true, compiled) => assert!(compiled.is_err(), "tessellated: links though kept"),
+            (false, Ok(Some(spirv))) => assert_eq!(
+                input_locations(&spirv),
+                Vec::<u32>::new(),
+                "tessellated: the absent input has a variable"
+            ),
+            (false, other) => panic!("tessellated: {other:?}"),
+        }
+        if !attached {
+            match device.compile_mesh_pipeline(&meshed, &budget) {
+                Err(crate::error::Error::Unsupported(u)) => {
+                    assert_eq!(u.feature, crate::error::Feature::IdentityDomains, "mesh");
+                }
+                other => panic!("mesh: {:?}", other.map(|p| p.stages.len())),
             }
         }
     }
@@ -785,7 +794,7 @@ fn tessellated_and_mesh_pipelines_answer_an_unwritten_fragment_input_as_a_vertex
 #[test]
 fn one_creation_specializes_each_stage_once() {
     use crate::cache::VariantKey;
-    use crate::device::{Device, DeviceDescription, DevicePolicy};
+    use crate::device::{Device, DeviceDescription};
     let Some(library) = library() else {
         return;
     };
@@ -795,7 +804,7 @@ fn one_creation_specializes_each_stage_once() {
         .join(format!("{stem}.json"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let description = DeviceDescription::from_khronos_json(&text, None).expect(stem);
-    let device = Device::from_queries(description, DevicePolicy::RESIDENT_TABLES).expect(stem);
+    let device = Device::from_queries(description).expect(stem);
     let budget = Budget::standard();
     let mut descriptor = RenderPipelineDescriptor::new(source(&library, "varying_vertex"));
     descriptor.fragment = Some(source(&library, "depth_writing_fragment"));

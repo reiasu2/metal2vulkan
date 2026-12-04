@@ -42,7 +42,7 @@
 //! array order, the names, nor the functions' hashes, and differed between two M4 minis for the
 //! same program (sid15 to sid18). So the module numbers them in linking's order and records
 //! [`PrecisionNote::LinkedSamplerNumbering`](crate::pipeline::PrecisionNote::LinkedSamplerNumbering)
-//! (the runtime announces it once), as it does where a linked function may bring samplers the
+//! (the runtime's state records it), as it does where a linked function may bring samplers the
 //! groups lack (`Entry::unnumbered_linked_samplers`: an unimported function a table can hold
 //! could not be planned), and where a dynamic library's symbol, a binary function, or a
 //! function-pointer group's function brings them, whose numbering was not measured.
@@ -108,7 +108,6 @@ pub(super) fn samplers(e: &air::Entry, unmeasured: bool) -> (Vec<NumberedSampler
 mod tests {
     use crate::air::abi::SamplerState;
     use crate::budget::SPIRV_WORDS;
-    use crate::device::DevicePolicy;
     use crate::library::{FunctionConstantValue, FunctionConstantValues};
     use crate::lower::select::LowerInputs;
     use crate::metal::DataType;
@@ -306,7 +305,7 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
             0,
             FunctionConstantValue::new(DataType::Bool, [u8::from(on)]),
         );
-        let p = profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile");
+        let p = profile("lavapipe").expect("profile");
         let a = compile_bitcode(
             &bc,
             EntryRef::Name("k"),
