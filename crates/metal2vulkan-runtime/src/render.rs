@@ -383,7 +383,53 @@ impl Draws {
 
 struct DrawTable {
     words: Box<[u32]>,
+    native_indirect: bool,
     cache: Mutex<TableCache>,
+}
+
+/// A multi-draw changes DrawIndex from zero to the draw's position in the command. Check
+/// the original module before specialization, including builtins on interface block members.
+fn ignores_draw_index(words: &[u32]) -> bool {
+    const MAGIC: u32 = 0x0723_0203;
+    const DECORATE: u32 = 71;
+    const MEMBER_DECORATE: u32 = 72;
+    const BUILT_IN: u32 = 11;
+    const DRAW_INDEX: u32 = 4426;
+
+    let Some(mut instructions) = words.get(5..).filter(|_| words.first() == Some(&MAGIC)) else {
+        return false;
+    };
+    while let Some(&header) = instructions.first() {
+        let count = (header >> 16) as usize;
+        let Some((instruction, tail)) = instructions.split_at_checked(count) else {
+            return false;
+        };
+        if count == 0
+            || matches!(
+                (header & 0xffff, instruction),
+                (DECORATE, [_, _, BUILT_IN, DRAW_INDEX])
+                    | (MEMBER_DECORATE, [_, _, _, BUILT_IN, DRAW_INDEX])
+            )
+        {
+            return false;
+        }
+        instructions = tail;
+    }
+    true
+}
+
+#[test]
+fn native_multi_draw_rejects_modules_with_a_draw_index_builtin() {
+    let accepts = |instruction: &[u32]| {
+        let mut words = vec![0x0723_0203, 0x0001_0300, 0, 10, 0];
+        words.extend_from_slice(instruction);
+        ignores_draw_index(&words)
+    };
+    assert!(accepts(&[4 << 16 | 71, 1, 11, 42]));
+    assert!(!accepts(&[4 << 16 | 71, 1, 11, 4426]));
+    assert!(!accepts(&[5 << 16 | 72, 1, 0, 11, 4426]));
+    assert!(!accepts(&[0]));
+    assert!(!accepts(&[4 << 16 | 71, 1]));
 }
 
 #[derive(Default)]
@@ -1582,6 +1628,11 @@ impl RenderCompiled {
             && !draws.unbound_storage
             && draws.fetched.is_empty()
             && (0..BUFFER_SLOTS).any(|slot| draws.table_slot(slot).is_some());
+        let native_indirect = can_table
+            && pipeline
+                .stages
+                .iter()
+                .all(|stage| ignores_draw_index(&stage.spirv));
         let mut notes: Vec<_> = constexpr_notes(translator.profile(), &constexprs).collect();
         // Where a stage declares `SpecKey::TexelBufferWords`, whether one reaches a texture buffer
         // through a handle: the content's words twin is made beside it.
@@ -1597,6 +1648,7 @@ impl RenderCompiled {
                     if can_table && module.stage == vk::ShaderStageFlags::VERTEX {
                         table = Some(DrawTable {
                             words: words.into_boxed_slice(),
+                            native_indirect,
                             cache: Mutex::default(),
                         });
                     }
@@ -1747,6 +1799,12 @@ impl RenderCompiled {
     pub(crate) fn table_slot(&self, slot: u32) -> Option<TableSlot> {
         self.table.as_ref()?;
         self.draws.table_slot(slot)
+    }
+
+    pub(crate) fn native_multi_draw(&self) -> bool {
+        self.table
+            .as_ref()
+            .is_some_and(|table| table.native_indirect)
     }
 
     pub(crate) fn table_pipeline(
