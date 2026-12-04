@@ -299,7 +299,7 @@ fn multi_draw_order_bounds_and_state_match_each_pixel() {
 }
 
 #[test]
-fn fixed_offset_multi_draw_uses_the_ordinary_pipeline() {
+fn fixed_offset_draw_batch_uses_the_ordinary_pipeline() {
     each_device_with("fixed_offset_multi_draw", options, |name, _, device| {
         let [constant, _] = pipelines(name, &device);
         let mut buffers = Buffers::new(&device);
@@ -354,14 +354,9 @@ fn fixed_offset_multi_draw_uses_the_ordinary_pipeline() {
             after.pipelines_created, before.pipelines_created,
             "{name}: the cached ordinary pipeline"
         );
-        assert_eq!(
-            after.multi_draw_calls - before.multi_draw_calls,
-            u64::from(expected_tail > 0)
-        );
-        assert_eq!(
-            after.multi_draw_items - before.multi_draw_items,
-            expected_tail as u64
-        );
+        assert_eq!(after.multi_draw_calls, before.multi_draw_calls);
+        assert_eq!(after.multi_draw_items, before.multi_draw_items);
+        assert_eq!(after.ring_writes, before.ring_writes);
     });
 }
 

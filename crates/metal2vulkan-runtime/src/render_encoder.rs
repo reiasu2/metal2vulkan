@@ -161,13 +161,6 @@ pub struct VertexOffsetDraw {
     pub base_instance: u32,
 }
 
-fn write_draw_command(command: &mut [u8; 16], draw: &VertexOffsetDraw) {
-    command[..4].copy_from_slice(&draw.vertex_count.to_le_bytes());
-    command[4..8].copy_from_slice(&draw.instance_count.to_le_bytes());
-    command[8..12].copy_from_slice(&draw.vertex_start.to_le_bytes());
-    command[12..].copy_from_slice(&draw.base_instance.to_le_bytes());
-}
-
 /// How recording a batch stopped after consuming a prefix of its items.
 #[derive(Debug)]
 pub enum BatchStop {
@@ -2606,7 +2599,8 @@ impl RenderCommandEncoder {
     }
 
     /// Records a prefix of buffer binds and non-indexed draws of the same primitive type.
-    /// The caller can process the remaining items with the ordinary bind and draw calls.
+    /// A fixed-offset prefix reuses the ordinary draw state; changing offsets use the draw
+    /// table. The caller can process the remaining items with ordinary bind and draw calls.
     /// A successful return of zero leaves the encoder unchanged.
     #[expect(
         clippy::result_large_err,
@@ -2635,16 +2629,9 @@ impl RenderCommandEncoder {
             return Ok(0);
         }
 
-        // The table slot and environment checks above already rule out draws that require
-        // per-draw synchronization or lowering. Repeated offsets can use the ordinary shader.
-        let native_cap = if state.inner.compiled.native_multi_draw() {
-            cap
-        } else {
-            0
-        };
         let fixed_count = draws[1..]
             .iter()
-            .take(native_cap)
+            .take(cap)
             .take_while(|draw| draw.offset == draws[0].offset)
             .count();
         let fixed_offset = fixed_count >= MIN_TAIL;
@@ -2653,8 +2640,8 @@ impl RenderCommandEncoder {
             topology,
             vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP
         );
-        // A normal head draw establishes the ordinary pipeline and push constants, including
-        // after a preceding batch that was recorded with the draw-table variant.
+        // A fixed binding starts with an ordinary draw so the pipeline, descriptors and push
+        // constants are current even after a preceding draw-table batch.
         let skip_head = !fixed_offset
             && self.pass_drew
             && self.table_draw_facts_ready()
@@ -2694,8 +2681,8 @@ impl RenderCommandEncoder {
             .as_ref()
             .expect("the batch draws with this pipeline");
         let compiled = &state.inner.compiled;
-        let first_instance =
-            self.core.draw_indirect_first_instance && !compiled.draws.first_instance_zero;
+        let first_instance = !compiled.draws.first_instance_zero
+            && (fixed_offset || self.core.draw_indirect_first_instance);
         let length = buffer.length();
         let tail = &draws[head_done..];
         let count = tail
@@ -2719,6 +2706,28 @@ impl RenderCommandEncoder {
         if count < MIN_TAIL {
             return Ok(head_done);
         }
+        if fixed_offset {
+            // SAFETY: the ordinary head established rendering, the pipeline, and the
+            // unchanged buffer binding. These draw arguments were validated above, and the
+            // table and environment guards exclude draws that need per-draw synchronization.
+            let device = &self.core.device;
+            for draw in &tail[..count] {
+                unsafe {
+                    device.cmd_draw(
+                        self.command,
+                        draw.vertex_count,
+                        draw.instance_count,
+                        draw.vertex_start,
+                        draw.base_instance,
+                    );
+                }
+            }
+            if self.facts.levels {
+                self.building()
+                    .count_by(Metric::LevelFieldCommands, count as u64);
+            }
+            return Ok(head_done + count);
+        }
 
         let tail_error = |mut stop| {
             if let BatchStop::Device { completed, .. } = &mut stop {
@@ -2726,29 +2735,6 @@ impl RenderCommandEncoder {
             }
             stop
         };
-        if fixed_offset {
-            // With an unchanged binding the ordinary shader already reads the right address.
-            // Only the indirect commands need uploading, with no draw table or variant.
-            let upload_len = ROW * count;
-            let bytes = &mut self.batch_bytes;
-            bytes.resize(bytes.len().max(upload_len), 0);
-            for (command, draw) in bytes[..upload_len]
-                .as_chunks_mut::<ROW>()
-                .0
-                .iter_mut()
-                .zip(&tail[..count])
-            {
-                write_draw_command(command, draw);
-            }
-            let building = self.building.as_mut().expect("the encoder is open");
-            let Some(placed) =
-                batch_tail(building.write_ring_placed(&bytes[..upload_len])).map_err(tail_error)?
-            else {
-                return Ok(head_done);
-            };
-            self.record_multi_draw(placed.buffer, placed.offset, count);
-            return Ok(head_done + count);
-        }
         let Some(Some(pipeline)) =
             batch_tail(compiled.table_pipeline(slot, fields, topology, self.raster))
                 .map_err(tail_error)?
@@ -2773,7 +2759,10 @@ impl RenderCommandEncoder {
             let word = address_word(address.wrapping_add(draw.offset));
             row[..8].copy_from_slice(&word.to_le_bytes());
             row[8..].copy_from_slice(&bounds(length, draw.offset));
-            write_draw_command(command, draw);
+            command[..4].copy_from_slice(&draw.vertex_count.to_le_bytes());
+            command[4..8].copy_from_slice(&draw.instance_count.to_le_bytes());
+            command[8..12].copy_from_slice(&draw.vertex_start.to_le_bytes());
+            command[12..].copy_from_slice(&draw.base_instance.to_le_bytes());
         }
         let building = self.building.as_mut().expect("the encoder is open");
         let Some(placed) =
@@ -2804,8 +2793,20 @@ impl RenderCommandEncoder {
             self.record_state(topology, restart, hidden);
             let building = self.building.as_mut().expect("the encoder is open");
             building.push_draw(&self.core, command, &self.batch_bytes[..self.push.len()]);
+            self.core.device.cmd_draw_indirect(
+                command,
+                placed.buffer,
+                placed.offset + table_len as u64,
+                count as u32,
+                ROW as u32,
+            );
         }
-        self.record_multi_draw(placed.buffer, placed.offset + table_len as u64, count);
+        let building = self.building.as_mut().expect("the encoder is open");
+        building.count(Metric::MultiDrawCalls);
+        building.count_by(Metric::MultiDrawItems, count as u64);
+        if self.facts.levels {
+            building.count_by(Metric::LevelFieldCommands, count as u64);
+        }
 
         // Keep the ordinary CPU push current. Building still holds the table push and variant.
         let Bound::Buffer { offset, .. } = &mut self.tables[VERTEX].buffers[slot as usize] else {
@@ -2817,25 +2818,8 @@ impl RenderCommandEncoder {
         if let Some(at) = fields.bounds {
             self.push[at..at + 4].copy_from_slice(&table.bounds(slot)[..4]);
         }
-        Ok(head_done + count)
-    }
-
-    /// Records a batch from the command buffer's retained ring allocation.
-    fn record_multi_draw(&mut self, buffer: vk::Buffer, offset: u64, count: usize) {
-        // SAFETY: the callers established rendering and bound the pipeline, validated the count
-        // against the device's limit, and uploaded count indirect commands to the retained ring.
-        unsafe {
-            self.core
-                .device
-                .cmd_draw_indirect(self.command, buffer, offset, count as u32, 16);
-        }
-        let building = self.building.as_mut().expect("the encoder is open");
-        building.count(Metric::MultiDrawCalls);
-        building.count_by(Metric::MultiDrawItems, count as u64);
-        if self.facts.levels {
-            building.count_by(Metric::LevelFieldCommands, count as u64);
-        }
         (self.drew, self.pass_drew) = (true, true);
+        Ok(head_done + count)
     }
 
     fn table_draw_facts_ready(&self) -> bool {
