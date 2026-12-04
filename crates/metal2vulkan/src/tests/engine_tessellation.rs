@@ -16,8 +16,11 @@ use std::sync::Arc;
 
 use crate::budget::{Budget, SPIRV_WORDS};
 use crate::device::requirements::{VkFeature, VkProperty};
-use crate::device::{Device, DeviceDescription, DevicePolicy, DeviceProfile};
-use crate::error::{Capability, DescriptorError, Error, Feature, LowerFamily, Needs, RuntimeInput};
+use crate::device::{Device, DeviceDescription, DeviceProfile};
+use crate::error::{
+    Capability, Cause, DescriptorError, Error, Feature, LowerFamily, Needs, RuntimeInput,
+    TessellationCause,
+};
 use crate::library::{FunctionArtifact, FunctionConstantValues, Library};
 use crate::metal::{
     TessellationControlPointIndexType, TessellationFactorStepFunction, TessellationPartitionMode,
@@ -31,12 +34,11 @@ use crate::pipeline::descriptor::{
 };
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{PatchDomain, TessellationStage};
-use crate::pipeline::layout::BindingSource;
 use crate::pipeline::link::tessellation::patch_fetch_projection;
 use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::lower_inputs::{LoweringInputs, VertexFetch, VertexFetchProjection};
 use crate::pipeline::stage_io::IoNumeric;
-use crate::pipeline::sym::{PushField, Stage, SyntheticBinding};
+use crate::pipeline::sym::{PushField, Stage};
 use crate::pipeline::testing::{
     engine_dir, link_and_validate, llvm_assemble, meter, profile, AssembleError,
 };
@@ -78,7 +80,7 @@ fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
 }
 
 fn prof(stem: &str) -> DeviceProfile {
-    profile(stem, DevicePolicy::RESIDENT_TABLES).expect("committed profile")
+    profile(stem).expect("committed profile")
 }
 
 fn compile(
@@ -171,7 +173,7 @@ fn instructions(words: &[u32], op: crate::spv::Op) -> Vec<Vec<u32>> {
 
 /// The module is a `TessellationEvaluation` entry of `mode`'s domain, and each of `patch`'s
 /// locations is a `Patch` input.
-fn assert_evaluation(words: &[u32], mode: crate::spv::ExecutionMode, patch: &[u32]) {
+pub(super) fn assert_evaluation(words: &[u32], mode: crate::spv::ExecutionMode, patch: &[u32]) {
     let entries = instructions(words, crate::spv::Op::EntryPoint);
     assert_eq!(entries.len(), 1);
     assert_eq!(
@@ -320,6 +322,107 @@ fn control_points_and_patch_inputs_are_pulled() {
     }
 }
 
+/// A control point's attribute on a layout of the `Constant` step function (rate 0) reads the
+/// layout's one element, at the attribute's offset, for every control point of every patch, as
+/// Metal reads it (an Apple M3 Max reads element 0 for each control point): `tess_triangle_points`
+/// with the control points' `half2 uv` from buffer 2 at offset 4 compiles, pulls it with no stride
+/// of buffer 2 (none is pushed or depended on), and passes L3.
+#[test]
+fn a_control_point_attribute_on_a_constant_layout_reads_its_one_element() {
+    let Some(bc) = fixture() else { return };
+    let mut d = descriptor();
+    d.attributes
+        .insert(1, VertexAttributeDescriptor::new(VertexFormat::Half2, 4, 2));
+    let mut constant = VertexBufferLayoutDescriptor::new(Some(8));
+    constant.step_function = VertexStepFunction::Constant;
+    constant.step_rate = 0;
+    d.layouts.insert(2, constant);
+    let classes = BTreeMap::from([
+        (0, IoNumeric::Float),
+        (1, IoNumeric::Float),
+        (2, IoNumeric::Uint),
+        (5, IoNumeric::Float),
+    ]);
+    let proj = patch_fetch_projection(Some(&d), &classes).expect("projection");
+    let (with, _) = profiles();
+    for (stem, p) in &with {
+        let a = compile(&bc, "tess_triangle_points", p, Some(proj.clone()))
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let pulled: Vec<u32> = a.interface.io.pulled.iter().map(|x| x.index).collect();
+        assert_eq!(pulled, [0, 1, 5], "{stem}");
+        let strides = |buffer| {
+            (
+                a.interface
+                    .push
+                    .fields
+                    .iter()
+                    .any(|f| f.field == PushField::VertexBufferStride(buffer)),
+                a.facts
+                    .contains(&RuntimeFact::VertexBufferStride { layout: buffer }),
+            )
+        };
+        assert_eq!(strides(0), (true, true), "{stem}: buffer 0");
+        assert_eq!(strides(2), (false, false), "{stem}: buffer 2");
+        link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+    }
+}
+
+/// A post-tessellation attribute whose step its input has no element for is refused by that
+/// structure: `tess_triangle_points` with its control points' layout stepping per patch, or its
+/// patch's `tint` layout stepping per vertex, is `AttributeStep`, and with the tint's layout
+/// stepping per instance at a rate of 2, `InstanceStepRate`.
+#[test]
+fn a_patch_attribute_s_step_its_input_does_not_take_names_its_cause() {
+    let Some(bc) = fixture() else { return };
+    let classes = BTreeMap::from([
+        (0, IoNumeric::Float),
+        (1, IoNumeric::Float),
+        (2, IoNumeric::Uint),
+        (5, IoNumeric::Float),
+    ]);
+    let (with, _) = profiles();
+    for (layout, step, rate, cause) in [
+        (
+            0,
+            VertexStepFunction::PerPatch,
+            1,
+            TessellationCause::AttributeStep,
+        ),
+        (
+            1,
+            VertexStepFunction::PerVertex,
+            1,
+            TessellationCause::AttributeStep,
+        ),
+        (
+            1,
+            VertexStepFunction::PerInstance,
+            2,
+            TessellationCause::InstanceStepRate,
+        ),
+    ] {
+        let mut d = descriptor();
+        let l = d.layouts.get_mut(&layout).expect("layout");
+        l.step_function = step;
+        l.step_rate = rate;
+        let proj = patch_fetch_projection(Some(&d), &classes).expect("projection");
+        for (stem, p) in &with {
+            match compile(&bc, "tess_triangle_points", p, Some(proj.clone())) {
+                Err(Error::Unsupported(u)) => assert_eq!(
+                    (u.feature, u.needs, u.cause),
+                    (
+                        Feature::Tessellation,
+                        Needs::NotImplemented,
+                        Some(Cause::Tessellation(cause))
+                    ),
+                    "{stem}: layout {layout} {step:?} at {rate}"
+                ),
+                other => panic!("{stem}: layout {layout} {step:?}: {:?}", other.map(|_| ())),
+            }
+        }
+    }
+}
+
 /// A post-tessellation function's pulled decode records the notes a vertex function's and a
 /// kernel's stage-in decode record, under the same rule (`fetch::decode_notes`): the per-patch
 /// `float4 tint` given a `Half4` format records `PrecisionNote::DeviceNanEncoding` (Metal widens
@@ -369,34 +472,18 @@ fn a_patch_attribute_s_decode_records_the_vertex_fetch_s_notes() {
     }
 }
 
-/// A control-point read is named by what its source buffers' slots are: descriptor views
-/// (`tessellation.control_point`, under the profile's buffer encoding) or device addresses
-/// (`tessellation.control_point.psb`, here a `BufferRangeLimit` variant's), which are checked in
-/// the shader in every leg.
+/// A control-point read is named by what its source buffers' slots are: a post-tessellation vertex
+/// function reaches every buffer at its device address, so the read is
+/// `tessellation.control_point.psb`, checked in the shader.
 #[test]
 fn a_control_point_read_is_named_by_the_memory_it_reaches() {
-    use crate::device::profile::BufferAccess;
-    use crate::pipeline::sym::{SlotClass, SlotRef};
-
     let Some(bc) = fixture() else { return };
     let (with, _) = profiles();
-    let mut addressed_profiles = 0;
-    for (stem, p) in with
-        .iter()
-        .filter(|(_, p)| p.fields().buffer_access == BufferAccess::Addressed)
-    {
-        let reads = |psb: bool| {
+    let mut checked = 0;
+    for (stem, p) in &with {
+        let reads = || {
             let mut inputs = LoweringInputs::new();
             inputs.vertex_fetch = Some(projection());
-            if psb {
-                inputs.psb_slots = [0, 1]
-                    .map(|index| SlotRef {
-                        stage: Stage::Vertex,
-                        class: SlotClass::Buffer,
-                        index,
-                    })
-                    .into();
-            }
             let a = compile_bitcode(
                 &bc,
                 EntryRef::Name("tess_triangle_points"),
@@ -406,7 +493,7 @@ fn a_control_point_read_is_named_by_the_memory_it_reaches() {
                 &mut meter(),
                 SPIRV_WORDS,
             )
-            .unwrap_or_else(|e| panic!("{stem} psb={psb}: {e}"));
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
             a.strategies
                 .entries
                 .iter()
@@ -414,19 +501,13 @@ fn a_control_point_read_is_named_by_the_memory_it_reaches() {
                 .map(|(name, used)| (name.clone(), used.uses))
                 .collect::<Vec<_>>()
         };
-        let views = reads(false);
-        let uses = match views.as_slice() {
-            [(name, uses)] if name == "tessellation.control_point" => *uses,
+        match reads().as_slice() {
+            [(name, uses)] if name == "tessellation.control_point.psb" && *uses > 0 => {}
             other => panic!("{stem}: {other:?}"),
-        };
-        assert_eq!(
-            reads(true),
-            [("tessellation.control_point.psb".to_owned(), uses)],
-            "{stem}"
-        );
-        addressed_profiles += 1;
+        }
+        checked += 1;
     }
-    assert!(addressed_profiles > 0);
+    assert!(checked > 0);
 }
 
 /// Control points used whole (merged in a phi) fetch every field Metal does not mark unused.
@@ -747,7 +828,7 @@ fn device(stem: &str) -> Device {
             desc.features.remove(&f);
         }
     }
-    Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).expect("device")
+    Device::from_queries(desc).expect("device")
 }
 
 /// A render pipeline of post-tessellation function `vertex` of the fixture, with fragment
@@ -782,10 +863,11 @@ fn modes(words: &[u32]) -> Vec<Vec<u32>> {
 
 /// A render pipeline of a post-tessellation vertex function links four stages (the synthesized
 /// vertex and control stages, the evaluation stage, the fragment stage) into one `PATCH_LIST`
-/// pipeline of one control point per patch: the control stage owns the factor and patch index
-/// buffers' bindings, the control-point index buffer's for a control-point index type, and its push
-/// range, declares the descriptor's modes, and every module passes L3 on every committed profile
-/// with `tessellationShader`. Without it the pipeline is refused (`Unsupported{Tessellation}`).
+/// pipeline of one control point per patch: the control stage owns its push range, declares the
+/// descriptor's modes, and every module passes L3 on every committed profile with
+/// `tessellationShader`. Without it the pipeline is refused (`Unsupported{Tessellation}`). A
+/// control-point index type beside the per-instance factor step and the factor scale of the
+/// triangle case is refused (`IndexedPatchFactors`, pinned in `pipeline::link::tessellation`).
 #[test]
 fn a_tessellation_pipeline_links_four_stages_on_every_profile_with_tessellation() {
     let Some(bc) = fixture() else { return };
@@ -800,7 +882,6 @@ fn a_tessellation_pipeline_links_four_stages_on_every_profile_with_tessellation(
         factor_step_function: TessellationFactorStepFunction::PerPatchAndPerInstance,
         output_winding_order: Winding::CounterClockwise,
         factor_scale_enabled: true,
-        control_point_index_type: TessellationControlPointIndexType::UInt16,
         ..Default::default()
     };
     let cases = [
@@ -856,58 +937,6 @@ fn a_tessellation_pipeline_links_four_stages_on_every_profile_with_tessellation(
             assert_eq!(ts.factor_step_function, t.factor_step_function);
             assert_eq!(ts.control_point_index_type, t.control_point_index_type);
             let control = vk::ShaderStage::TESSELLATION_CONTROL.flags();
-            let factors: Vec<_> = p
-                .layout
-                .sets
-                .iter()
-                .flat_map(|s| &s.bindings)
-                .filter(|b| {
-                    b.source
-                        == BindingSource::Synthetic {
-                            stage: Stage::Vertex,
-                            binding: SyntheticBinding::TessellationFactors,
-                        }
-                })
-                .collect();
-            assert_eq!(factors.len(), 1, "{stem} {entry}");
-            assert_eq!(factors[0].stages, control);
-            assert_eq!(factors[0].ty, vk::DescriptorType::STORAGE_BUFFER);
-            // The patch index buffer is the control stage's too.
-            let indices: Vec<_> = p
-                .layout
-                .sets
-                .iter()
-                .flat_map(|s| &s.bindings)
-                .filter(|b| {
-                    b.source
-                        == BindingSource::Synthetic {
-                            stage: Stage::Vertex,
-                            binding: SyntheticBinding::PatchIndices,
-                        }
-                })
-                .collect();
-            assert_eq!(indices.len(), 1, "{stem} {entry}");
-            assert_eq!(indices[0].stages, control);
-            assert_eq!(indices[0].ty, vk::DescriptorType::STORAGE_BUFFER);
-            let points: Vec<_> = p
-                .layout
-                .sets
-                .iter()
-                .flat_map(|s| &s.bindings)
-                .filter(|b| {
-                    b.source
-                        == BindingSource::Synthetic {
-                            stage: Stage::Vertex,
-                            binding: SyntheticBinding::ControlPointIndices,
-                        }
-                })
-                .collect();
-            let indexed = t.control_point_index_type != TessellationControlPointIndexType::None;
-            assert_eq!(points.len(), usize::from(indexed), "{stem} {entry}");
-            for b in points {
-                assert_eq!(b.stages, control);
-                assert_eq!(b.ty, vk::DescriptorType::STORAGE_BUFFER);
-            }
             let ranges: Vec<_> = p
                 .layout
                 .push_constants
@@ -1002,9 +1031,8 @@ fn a_tessellation_pipeline_links_four_stages_on_every_profile_with_tessellation(
 }
 
 /// What the control stage does not implement or the device lacks is a typed refusal: a factor
-/// maximum Metal rejects, a fragment function reading `[[primitive_id]]`, and multiview
-/// tessellation without `multiviewTessellationShader` (MoltenVK's profile; RADV's has it and the
-/// pipeline requires it).
+/// maximum Metal rejects, and multiview tessellation without `multiviewTessellationShader`
+/// (MoltenVK's profile; RADV's has it and the pipeline requires it).
 #[test]
 fn what_the_control_stage_cannot_do_is_refused_typed() {
     let Some(bc) = fixture() else { return };
@@ -1014,23 +1042,6 @@ fn what_the_control_stage_cannot_do_is_refused_typed() {
     let dev = device("moltenvk-m3");
     let budget = Budget::standard();
     let compile = |d: &RenderPipelineDescriptor| dev.compile_render_pipeline(d, &budget);
-    let not_implemented = |r: Result<_, Error>, what: &str| match r {
-        Err(Error::Unsupported(u)) => {
-            assert_eq!(u.feature, Feature::Tessellation, "{what}");
-            assert_eq!(u.needs, Needs::NotImplemented, "{what}");
-        }
-        other => panic!("{what}: {:?}", other.map(|_| ())),
-    };
-    not_implemented(
-        compile(&tessellation_pipeline(
-            &bc,
-            &fragments,
-            "tess_quad_buffer",
-            Some("tess_fragment_primitive"),
-            None,
-        )),
-        "primitive id",
-    );
     let t = TessellationDescriptor {
         max_tessellation_factor: 24,
         ..Default::default()
@@ -1076,6 +1087,70 @@ fn what_the_control_stage_cannot_do_is_refused_typed() {
     }
 }
 
+/// A fragment function's `[[primitive_id]]` behind a post-tessellation function is the flat
+/// varying the evaluation stage writes from its patch-position input, the patch's position, which
+/// Metal's is with or without a patch index buffer, on MoltenVK's profile and RADV's, which both
+/// declare a fragment `PrimitiveId`: the evaluation stage reads the patch input at
+/// `TessellationStage::PATCH_POSITION_LOCATION`, the fragment stage reads one flat input and no
+/// `PrimitiveId`, and every module passes L3.
+#[test]
+fn a_fragment_primitive_id_behind_tessellation_is_the_patch_position_varying() {
+    let Some(bc) = fixture() else { return };
+    let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
+        return;
+    };
+    let budget = Budget::standard();
+    let d = tessellation_pipeline(
+        &bc,
+        &fragments,
+        "tess_quad_buffer",
+        Some("tess_fragment_primitive"),
+        None,
+    );
+    for stem in ["moltenvk-m3", "amd-780m-radv"] {
+        let dev = device(stem);
+        let p =
+            (dev.compile_render_pipeline(&d, &budget)).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let module = |stage: vk::ShaderStage| {
+            let m = p.stages.iter().find(|m| m.stage == stage);
+            m.unwrap_or_else(|| panic!("{stem}: no {stage:?} stage"))
+        };
+        for m in &p.stages {
+            check_words_valid(&m.spirv, &p.requirements, dev.profile())
+                .unwrap_or_else(|e| panic!("{stem} {:?}: L3: {e}", m.stage));
+        }
+        let flat = |words: &[u32]| {
+            instructions(words, crate::spv::Op::Decorate)
+                .iter()
+                .filter(|d| d[1] == crate::spv::Decoration::Flat as u32)
+                .count()
+        };
+        let builtin = |words: &[u32], b: crate::spv::BuiltIn| {
+            instructions(words, crate::spv::Op::Decorate)
+                .iter()
+                .any(|d| {
+                    d[1] == crate::spv::Decoration::BuiltIn as u32 && d.get(2) == Some(&(b as u32))
+                })
+        };
+        let evaluation = &module(vk::ShaderStage::TESSELLATION_EVALUATION).spirv;
+        assert_evaluation(
+            evaluation,
+            crate::spv::ExecutionMode::Quads,
+            &[TessellationStage::PATCH_POSITION_LOCATION],
+        );
+        let fragment = &module(vk::ShaderStage::FRAGMENT).spirv;
+        assert_eq!(
+            flat(fragment),
+            1,
+            "{stem}: the fragment stage's flat inputs"
+        );
+        assert!(
+            !builtin(fragment, crate::spv::BuiltIn::PrimitiveId),
+            "{stem}: the fragment stage reads Vulkan's PrimitiveId"
+        );
+    }
+}
+
 /// A post-tessellation vertex function's compile key and lowering inputs are the same for every
 /// tessellation state: the state is its pipeline's control stage's, not the function's.
 #[test]
@@ -1107,27 +1182,25 @@ fn the_tessellation_state_keys_no_vertex_function() {
 }
 
 /// Under the identity domains (`Device::from_queries`' profile), a tessellation pipeline's control
-/// stage reads the factors through their address: the layout binds nothing, the interface states
-/// `PushField::TessellationFactorAddress` as a vertex-stage placement at the tessellation state's
-/// push offset (0, below the post-tessellation function's window, which starts at
-/// `push::TESSELLATION_BASE`), the evaluation stage reaches its
-/// pulled buffers through their pushed addresses with their strides, and every module passes L3,
-/// on each committed profile with `tessellationShader`, `bufferDeviceAddress` and `shaderInt64`.
-/// The stream's state (`fractionalOdd`, maximum 64, per patch, counter-clockwise) and Metal's
-/// defaults compile; a control-point index type is not implemented in this form.
+/// stage reads the factors and the indices through their addresses: the layout binds nothing, the
+/// interface states `PushField::TessellationFactorAddress`, `PushField::PatchIndexAddress` 16
+/// bytes past it and, under a control-point index type, `PushField::ControlPointIndexAddress` 8
+/// bytes past it, as a vertex-stage placement at the tessellation state's push offset (0, below
+/// the post-tessellation function's window, which starts at `push::TESSELLATION_BASE`), the
+/// evaluation stage reaches its pulled buffers through their pushed addresses with their strides,
+/// and every module passes L3, on each committed profile with `tessellationShader`,
+/// `bufferDeviceAddress` and `shaderInt64`. The stream's state (`fractionalOdd`, maximum 64, per
+/// patch, counter-clockwise), Metal's defaults and the stream's state under a `UInt16` or a
+/// `UInt32` control-point index type compile; a control-point index type beside a per-instance
+/// factor step or an enabled factor scale, whose fields the indices' address displaces, is
+/// `NotImplemented(Tessellation)` of cause `IndexedPatchFactors`.
 #[test]
 fn under_the_identity_domains_the_control_stage_reads_the_factors_by_address() {
-    use crate::device::{HandleDomain, PointerDomain};
     use crate::pipeline::interface::PushLoc;
     use crate::pipeline::sym::{SlotClass, SlotRef};
     let Some(bc) = fixture() else { return };
     let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
         return;
-    };
-    let policy = DevicePolicy {
-        pointer_domain: PointerDomain::Identity,
-        handle_domain: HandleDomain::Identity,
-        ..DevicePolicy::RESIDENT_TABLES
     };
     let streamed = TessellationDescriptor {
         partition_mode: TessellationPartitionMode::FractionalOdd,
@@ -1135,6 +1208,14 @@ fn under_the_identity_domains_the_control_stage_reads_the_factors_by_address() {
         factor_step_function: TessellationFactorStepFunction::PerPatch,
         output_winding_order: Winding::CounterClockwise,
         ..Default::default()
+    };
+    let indexed = TessellationDescriptor {
+        control_point_index_type: TessellationControlPointIndexType::UInt16,
+        ..streamed
+    };
+    let wide = TessellationDescriptor {
+        control_point_index_type: TessellationControlPointIndexType::UInt32,
+        ..streamed
     };
     let mut tried = 0;
     for (stem, p) in committed_profiles().expect("committed profiles") {
@@ -1146,9 +1227,9 @@ fn under_the_identity_domains_the_control_stage_reads_the_factors_by_address() {
             continue;
         }
         let desc = crate::pipeline::testing::description(&stem).unwrap_or_else(|e| panic!("{e}"));
-        let dev = Device::from_queries(desc, policy).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let dev = Device::from_queries(desc).unwrap_or_else(|e| panic!("{stem}: {e}"));
         tried += 1;
-        for t in [streamed, TessellationDescriptor::default()] {
+        for t in [streamed, TessellationDescriptor::default(), indexed, wide] {
             let d = tessellation_pipeline(
                 &bc,
                 &fragments,
@@ -1173,18 +1254,17 @@ fn under_the_identity_domains_the_control_stage_reads_the_factors_by_address() {
                 panic!("{stem}: one placement of the factors' address: {control:?}");
             };
             assert_eq!(control.stage, Stage::Vertex, "{stem}");
-            assert_eq!(control.push_range, Some((ts.push_offset, 8)), "{stem}");
+            assert_eq!(control.push_range, Some((ts.push_offset, 24)), "{stem}");
             let fields: Vec<_> = control.fields.iter().map(|f| (f.field, f.loc)).collect();
-            assert_eq!(
-                fields,
-                [(
-                    PushField::TessellationFactorAddress,
-                    PushLoc::Push {
-                        offset: ts.push_offset
-                    }
-                )],
-                "{stem}"
-            );
+            let at = |offset| PushLoc::Push {
+                offset: ts.push_offset + offset,
+            };
+            let mut want = vec![(PushField::TessellationFactorAddress, at(0))];
+            if t.control_point_index_type != TessellationControlPointIndexType::None {
+                want.push((PushField::ControlPointIndexAddress, at(8)));
+            }
+            want.push((PushField::PatchIndexAddress, at(16)));
+            assert_eq!(fields, want, "{stem} {t:?}");
             let vertex = &p.interface.push[0];
             assert_eq!(ts.push_offset, 0, "{stem}: below the functions' fields");
             let base = crate::lower::push::TESSELLATION_BASE;
@@ -1216,23 +1296,34 @@ fn under_the_identity_domains_the_control_stage_reads_the_factors_by_address() {
                     .unwrap_or_else(|e| panic!("{stem} {:?}: L3: {e}", m.stage));
             }
         }
-        let indexed = TessellationDescriptor {
-            control_point_index_type: TessellationControlPointIndexType::UInt32,
-            ..streamed
+        let stepped = TessellationDescriptor {
+            factor_step_function: TessellationFactorStepFunction::PerInstance,
+            ..wide
         };
-        let d = tessellation_pipeline(
-            &bc,
-            &fragments,
-            "tess_triangle_points",
-            Some("tess_fragment"),
-            Some(indexed),
-        );
-        match dev.compile_render_pipeline(&d, &Budget::standard()) {
-            Err(Error::Unsupported(u)) => {
-                assert_eq!(u.feature, Feature::Tessellation, "{stem}");
-                assert_eq!(u.needs, Needs::NotImplemented, "{stem}");
+        let scaled = TessellationDescriptor {
+            factor_scale_enabled: true,
+            ..wide
+        };
+        for t in [stepped, scaled] {
+            let d = tessellation_pipeline(
+                &bc,
+                &fragments,
+                "tess_triangle_points",
+                Some("tess_fragment"),
+                Some(t),
+            );
+            match dev.compile_render_pipeline(&d, &Budget::standard()) {
+                Err(Error::Unsupported(u)) => {
+                    assert_eq!(u.feature, Feature::Tessellation, "{stem} {t:?}");
+                    assert_eq!(u.needs, Needs::NotImplemented, "{stem} {t:?}");
+                    assert_eq!(
+                        u.cause,
+                        Some(Cause::Tessellation(TessellationCause::IndexedPatchFactors)),
+                        "{stem} {t:?}"
+                    );
+                }
+                other => panic!("{stem} {t:?}: {:?}", other.map(|_| ())),
             }
-            other => panic!("{stem}: {:?}", other.map(|_| ())),
         }
     }
     assert!(
@@ -1289,6 +1380,11 @@ fn post_tessellation_simdgroup_functions_are_not_implemented_whatever_the_stages
                 Err(Error::Unsupported(u)) => {
                     assert_eq!(u.feature, Feature::Tessellation, "{entry}, {name}");
                     assert_eq!(u.needs, Needs::NotImplemented, "{entry}, {name}");
+                    assert_eq!(
+                        u.cause,
+                        Some(Cause::Tessellation(TessellationCause::SimdGroup)),
+                        "{entry}, {name}"
+                    );
                 }
                 other => panic!("{entry}, {name}: {:?}", other.map(|_| ())),
             }
@@ -1306,7 +1402,7 @@ fn without_subgroups_in(stage: vk::ShaderStageFlags) -> DeviceProfile {
         all.contains(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::TESSELLATION_EVALUATION)
     );
     desc.subgroup.supported_stages = all.difference(stage);
-    Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone()

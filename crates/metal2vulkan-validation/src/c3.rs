@@ -7,9 +7,8 @@
 //! reading inside the bound, and an exact match with it is not a property of the translation. The
 //! user decided that such cases are listed, each with its bound and cause, keyed by case and
 //! candidate, so that a changed candidate leaves the list and is reviewed again. A row that ran a
-//! recorded near-equivalent no exact path replaces yet ([`DEFERRED_NEAR_EQUIVALENTS`]: a sparse
-//! texture's filtered access, an explicit cube
-//! gradient's footprint, a nearest cube texel from a correctly rounded reciprocal, a simdgroup
+//! recorded near-equivalent no exact path replaces yet ([`DEFERRED_NEAR_EQUIVALENTS`]: an explicit
+//! cube gradient's footprint, a nearest cube texel from a correctly rounded reciprocal, a simdgroup
 //! operation's lanes before a discard, a depth comparison the device makes, a bicubic sum's
 //! unpinned arithmetic, a varying a device interpolates otherwise than Metal, a vertex simdgroup
 //! the device groups otherwise than Apple's GPUs) is never such a reading: its difference stays
@@ -99,6 +98,7 @@ use crate::cutover::{List, Review, SignOff};
 use crate::index::EvidenceState;
 use crate::metal::ORACLE_ABI;
 use crate::observation::{validate_hash, CandidateObservation, CandidateStatus, MetalObservation};
+use crate::observation_contract::words::Judgement;
 use crate::observation_contract::ComparisonClass;
 use crate::refusal::{Refusal, RefusalClass, RefusalObservation};
 use crate::source::public_sources;
@@ -258,9 +258,9 @@ pub enum AnswerGap {
     /// fragment stage (`[minSubgroupSize, maxSubgroupSize]` is `[4, 4]` on arm64 lavapipe, the
     /// measured one), so no required size reaches 32 lanes, and nothing relates the invocations
     /// of two subgroups. A function whose answer reads the simdgroup's members records
-    /// `PrecisionNote::FragmentSimdgroupGrouping`, which the runtime announces
+    /// `PrecisionNote::FragmentSimdgroupGrouping`, which the runtime records with the state
     /// (`metal2vulkan-degrade-fragment-simdgroup-grouping`): every device takes that note, so the
-    /// gap's answer is always announced.
+    /// gap's answer always carries it.
     FragmentSubgroupUnderTwoQuads,
     /// Apple's rasterizer draws a triangle it clips as pieces, and a pixel a shared edge crosses
     /// runs its fragments once per piece, each reading that piece's coverage as `[[sample_mask]]`
@@ -274,8 +274,9 @@ pub enum AnswerGap {
     /// The device shades a triangle it clips as several triangles (lavapipe,
     /// `VK_DRIVER_ID_MESA_LLVMPIPE`, whose clipper emits the clipped polygon as a fan of
     /// triangles; measured at Mesa 26.0.8), so a quad a seam between the pieces crosses runs once
-    /// per piece, each run holding only its own piece's pixels as active lanes, where Metal's quad
-    /// holds all four. Metal permits a partly occupied quad, so the device's answer is a valid
+    /// per piece, each run keeping all four lanes with the other piece's covered pixels as
+    /// helpers, so a helper query in either run names them, where Metal's quad, shaded once, names
+    /// none. Metal permits a partly occupied quad, so the device's answer is a valid
     /// Metal answer, not the reference's; no Vulkan mechanism keeps the clipped triangle one
     /// primitive (a guard band emulated by scaling the viewport and the position is exact only
     /// within the viewport limits). No Vulkan query states the split, so the product's modules
@@ -285,14 +286,33 @@ pub enum AnswerGap {
     /// which extends past the viewport, whose function runs a quad or simdgroup operation over
     /// its active lanes (`GroupOp::reads_active_lanes`).
     QuadsSplitByClipping,
+    /// Helper-thread words differ from Metal: a fragment function whose answer reads which
+    /// threads share its simdgroup or quad records `PrecisionNote::FragmentSimdgroupGrouping`, and
+    /// one whose quad or simdgroup operation reads its active lanes under a primitive the device
+    /// may clip records `PrecisionNote::QuadsSplitByClipping`, on every device; the words it writes
+    /// differ from Metal's where one of those notes reaches each differing word. Neither note
+    /// excuses a word. The words differ by four mechanisms (docs/VALIDATION.md, "The verdict"),
+    /// the first of which, Apple's partial quads, sets every device's whole quad apart, so every
+    /// device has the gap. A row's own words decide it ([`Self::held_by_words`]): the list holds
+    /// no case under it.
+    HelperThreadWords,
+    /// Ordered fetch and blend inside one draw: a fragment function that reads a color attachment
+    /// records `PrecisionNote::UnorderedFetchWithinDraw`, on every device, and the words it writes
+    /// differ from Metal's where that note reaches each differing word (the note reaches every
+    /// word). The note excuses none of them. Why the device's words differ is not yet read, so
+    /// every device has the gap. A row's own words decide it ([`Self::held_by_words`]): the list
+    /// holds no case under it.
+    OrderedFetchWithinDraw,
 }
 
 impl AnswerGap {
     /// Every gap.
-    pub const ALL: [AnswerGap; 3] = [
+    pub const ALL: [AnswerGap; 5] = [
         AnswerGap::FragmentSubgroupUnderTwoQuads,
         AnswerGap::ClippedPrimitiveSplit,
         AnswerGap::QuadsSplitByClipping,
+        AnswerGap::HelperThreadWords,
+        AnswerGap::OrderedFetchWithinDraw,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -300,14 +320,53 @@ impl AnswerGap {
             Self::FragmentSubgroupUnderTwoQuads => "fragment_subgroup_under_two_quads",
             Self::ClippedPrimitiveSplit => "clipped_primitive_split",
             Self::QuadsSplitByClipping => "quads_split_by_clipping",
+            Self::HelperThreadWords => "helper_thread_words",
+            Self::OrderedFetchWithinDraw => "ordered_fetch_within_draw",
         }
+    }
+
+    /// The notes whose words hold a mismatch under the gap, for a gap a row's words decide
+    /// ([`Self::held_by_words`]); none for a gap the list holds a case under.
+    pub fn notes(self) -> &'static [PrecisionNote] {
+        match self {
+            Self::FragmentSubgroupUnderTwoQuads
+            | Self::ClippedPrimitiveSplit
+            | Self::QuadsSplitByClipping => &[],
+            Self::HelperThreadWords => &[
+                PrecisionNote::FragmentSimdgroupGrouping,
+                PrecisionNote::QuadsSplitByClipping,
+            ],
+            Self::OrderedFetchWithinDraw => &[PrecisionNote::UnorderedFetchWithinDraw],
+        }
+    }
+
+    /// Whether a row's words decide the gap ([`Self::held_by_words`]), so the list holds no case
+    /// under it.
+    pub fn decided_by_words(self) -> bool {
+        !self.notes().is_empty()
+    }
+
+    /// The gap a note of which reaches every unexcused word of `judgement`, a mismatch of outputs
+    /// of one length: the first of [`Self::ALL`] with a note ([`Self::notes`]) that the run
+    /// recorded and that reaches each word no note excuses (`Judgement::recorded`). `None` for any
+    /// other judgement, a match or a noted difference included.
+    pub fn held_by_words(judgement: &Judgement) -> Option<AnswerGap> {
+        if judgement.lengths_differ || judgement.unexcused == 0 {
+            return None;
+        }
+        Self::ALL.into_iter().find(|gap| {
+            gap.notes()
+                .iter()
+                .any(|note| judgement.recorded.get(note) == Some(&judgement.unexcused))
+        })
     }
 
     /// Whether a device of `description`, from which the product derives `profile`, has the
     /// gap. The subgroup gap: the fragment stage runs subgroups, and the smallest it may run one
     /// with (the product's subgroup model: the pinnable range, else the API size) holds fewer
     /// than two quads. The clipped-primitive split: the device does not draw through Metal (its
-    /// driver is not MoltenVK). The split quads: the driver is lavapipe's.
+    /// driver is not MoltenVK). The split quads: the driver is lavapipe's. A gap a row's words
+    /// decide: every device.
     pub fn has(self, description: &DeviceDescription, profile: &DeviceProfile) -> bool {
         match self {
             Self::FragmentSubgroupUnderTwoQuads => {
@@ -316,6 +375,7 @@ impl AnswerGap {
             }
             Self::ClippedPrimitiveSplit => description.driver_id != Some(DriverId::MOLTENVK),
             Self::QuadsSplitByClipping => description.driver_id == Some(DriverId::MESA_LLVMPIPE),
+            Self::HelperThreadWords | Self::OrderedFetchWithinDraw => true,
         }
     }
 
@@ -331,12 +391,16 @@ impl AnswerGap {
     }
 
     /// Whether the case's structure decides whether its answer can meet the gap
-    /// ([`Self::met_by`]): the clipped-primitive split's and the split quads'. The subgroup gap is
-    /// held by the list's entry alone.
+    /// ([`Self::met_by`]): the clipped-primitive split's and the split quads'; and a gap a row's
+    /// words decide, which no case's structure meets. The subgroup gap is held by the list's
+    /// entry alone.
     pub fn decided_by_case(self) -> bool {
         match self {
             Self::FragmentSubgroupUnderTwoQuads => false,
-            Self::ClippedPrimitiveSplit | Self::QuadsSplitByClipping => true,
+            Self::ClippedPrimitiveSplit
+            | Self::QuadsSplitByClipping
+            | Self::HelperThreadWords
+            | Self::OrderedFetchWithinDraw => true,
         }
     }
 
@@ -345,10 +409,12 @@ impl AnswerGap {
     /// passthrough vertex function's full-screen triangle, whose fragment function has a live
     /// `[[sample_mask]]` argument; for the split quads, a fragment case drawn by that triangle
     /// whose entry calls a quad or simdgroup operation over its active lanes. A gap
-    /// [`Self::decided_by_case`] does not decide is met by any case.
+    /// [`Self::decided_by_case`] does not decide is met by any case; a gap a row's words decide
+    /// ([`Self::held_by_words`]) by none.
     pub fn met_by<S: Borrow<SourceRow>>(self, checked: &CheckedCase<S>) -> bool {
         match self {
             Self::FragmentSubgroupUnderTwoQuads => true,
+            Self::HelperThreadWords | Self::OrderedFetchWithinDraw => false,
             Self::QuadsSplitByClipping => {
                 let shader = &checked.primary;
                 shader.case.stage == Stage::Fragment
@@ -535,6 +601,12 @@ impl List for ReviewedList {
             }
             entry_name(&gap.name).map_err(at)?;
             gap.review.check().map_err(at)?;
+            if gap.gap.decided_by_words() {
+                return Err(at(format!(
+                    "is listed under {}, which a row's words decide, never a list entry",
+                    gap.gap.as_str()
+                )));
+            }
             if gap.review.sign_off.is_signed_off() {
                 return Err(at(format!(
                     "is signed off, but an answer gap ({}) stays open until an exact emulation \
@@ -683,13 +755,6 @@ pub struct SlotRow {
 /// mismatch is still counted as one; only its reason names the note, whatever word differs, so a
 /// difference the note did not cause is labelled deferred too but hides nothing.
 ///
-/// - A sparse texture's filtered access (`SparseResidency`): outside Metal's measured footprint
-///   rule its residency word is the device's footprint, and its filtered value is the device's
-///   filter, whose sub-texel precision need not be Metal's 1/256; an emulation of Metal's measured
-///   filter would be exact but is not built. Neither can be told apart word by word: a residency
-///   word and a sampled value are ordinary data the function goes on to use (a branch on
-///   `resident()`, a blend), so a moved footprint or weight moves whatever later words they feed,
-///   and the bytes do not say which words came from a sparse access.
 /// - An explicit cube gradient's footprint (`CubeGradientFootprint`): the product passes the
 ///   Euclidean length of the gradient's two counted components where Apple combines them by its own
 ///   rule, so near a level or filter boundary a sample selects another level or filter than
@@ -740,8 +805,7 @@ pub struct SlotRow {
 /// denormal, a `half` rounding) belongs in a per-word judgement of a reading's differing words,
 /// beside the check of each against Apple's bound, never in this list: a row-level match would
 /// reopen every signed-off reading whose row merely records the note.
-pub const DEFERRED_NEAR_EQUIVALENTS: [PrecisionNote; 9] = [
-    PrecisionNote::SparseResidency,
+pub const DEFERRED_NEAR_EQUIVALENTS: [PrecisionNote; 8] = [
     PrecisionNote::CubeGradientFootprint,
     PrecisionNote::QuadsCountedBeforeDiscard,
     PrecisionNote::BicubicFilterArithmetic,
@@ -762,7 +826,8 @@ pub enum OpenReason {
     /// rasterization-rate map of the case, so no Vulkan executor carries it.
     RateMapRefused(String),
     /// The reviewed list holds the case under an answer gap the venue's device has and the case's
-    /// structure meets ([`AnswerGapEntry`]), open until an exact emulation exists (the user's
+    /// structure meets ([`AnswerGapEntry`]), or the row's words hold it under a gap the venue's
+    /// device has ([`AnswerGap::held_by_words`]), open until an exact emulation exists (the user's
     /// decision of 2026-10-06).
     AnswerGap(AnswerGap),
 }
@@ -785,16 +850,6 @@ impl OpenReason {
 /// The measured bound of a deferred near-equivalent ([`DEFERRED_NEAR_EQUIVALENTS`]).
 fn near_equivalent_bound(note: PrecisionNote) -> &'static str {
     match note {
-        PrecisionNote::SparseResidency => {
-            "no bound: outside Metal's measured footprint rule (a runtime sampler, a mip level, \
-             repeat or mirrored addressing, a texel offset) a sample's or gather's residency is the \
-             device's footprint, which may count a texel of weight 0; a filtered value is the \
-             device's filter at its own sub-texel precision (Apple M3 Max's is 1/256, lavapipe's \
-             finer: values within 2^-9 on the cases measured, and a gather's texels one over \
-             where its position crosses a texel's center), and an unmapped texel's sampled value \
-             is the device's without residencyNonResidentStrict; exact path: an emulation of \
-             Metal's measured filter"
-        }
         PrecisionNote::CubeGradientFootprint => {
             "a cube gradient's footprint from the Euclidean length of its two counted components, \
              where Apple M3 Max's lies 2.2% below to 1.7% above it by their ratio, and the level the \
@@ -863,15 +918,13 @@ fn near_equivalent_bound(note: PrecisionNote) -> &'static str {
     }
 }
 
-/// The deferred near-equivalent `row` ran, if it records one: in its comparison class, which its
-/// executed modules' precision notes derive.
+/// The deferred near-equivalent `row` ran, if it records one: among its executed modules'
+/// precision notes, whether a note explains a difference or is only recorded.
 fn deferred_note(row: &CandidateObservation) -> Option<PrecisionNote> {
-    let ComparisonClass::Unbounded(notes) = &row.comparison else {
-        return None;
-    };
+    let census = row.census.as_ref()?;
     DEFERRED_NEAR_EQUIVALENTS
         .into_iter()
-        .find(|note| notes.contains(note))
+        .find(|note| census.all_notes().any(|recorded| recorded == *note))
 }
 
 /// Why the product refuses one of `case`'s rasterization-rate maps (the render pass's, or a
@@ -1442,12 +1495,20 @@ pub fn report(
             if judged == Verdict::Match {
                 report.matched.insert(case.case_id.clone());
             } else {
+                let row = rows.get(&(case.case_id.as_str(), slot.as_str()));
                 let reason = match judged {
-                    Verdict::Mismatch => rows
-                        .get(&(case.case_id.as_str(), slot.as_str()))
+                    Verdict::Mismatch => row
                         .and_then(|row| deferred_note(row))
                         .map(OpenReason::NearEquivalent)
-                        .or_else(|| answer_gap(case, slot.as_str()).map(OpenReason::AnswerGap)),
+                        .or_else(|| answer_gap(case, slot.as_str()).map(OpenReason::AnswerGap))
+                        .or_else(|| {
+                            // A gap the row's words decide, which the row names.
+                            row.and_then(|row| row.held_open_by)
+                                .filter(|gap| {
+                                    gap.decided_by_words() && keys.has_gap(slot.as_str(), *gap)
+                                })
+                                .map(OpenReason::AnswerGap)
+                        }),
                     Verdict::Missing | Verdict::Refused => rate_map_refusal(case),
                     _ => None,
                 };

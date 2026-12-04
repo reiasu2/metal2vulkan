@@ -34,8 +34,13 @@
 //! attachment layout, the rest from home), and the rendering begins again with the attachment in
 //! that layout; the pass's second barrier moves the whole image home. While it is there, every
 //! draw of the pass reads the image's textures through their elements in that layout
-//! (`crate::arrays`). Render pipelines on a device with native feedback use the
-//! static color-attachment feedback flag.
+//! (`crate::arrays`). Every render pipeline of a state whose functions can read a texture is made
+//! with the feedback loop's colour flag
+//! (`VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`) at the state's make
+//! (`crate::render::Draws::reads_textures`), so any draw that may read an attachment in the
+//! feedback layout can, and no draw makes a pipeline for the loop; a state whose functions read
+//! none reads no attachment other than as one, and its pipelines take no flag. A draw that reads
+//! none needs nothing set.
 //!
 //! What such a draw reads that an earlier draw of the pass rendered, Metal orders by a memory
 //! barrier between the two. A memory barrier after draws that wrote no memory, where the pass
@@ -90,19 +95,18 @@ use crate::counters::Metric;
 use crate::depth_stencil::{BitDraws, DepthStencilState, Face, Tests, EVERY_FRAGMENT};
 use crate::device::Core;
 use crate::encoder::{
-    bounds, check_alignment, merge, Declared, Resource, ResourceUsage, BUFFER_SLOTS, SAMPLER_SLOTS,
-    TEXTURE_SLOTS,
+    bounds, check_alignment, check_usage, merge, Declared, Resource, ResourceUsage, BUFFER_SLOTS,
+    SAMPLER_SLOTS, TEXTURE_SLOTS,
 };
 use crate::error::{DrawKind, Error, Gap, IndirectCommandsKind, Limit, Refusal, RenderPassKind};
 use crate::fence::Fence;
 use crate::hazard::Access;
-use crate::indirect::{IndirectCommandBuffer, UNCHECKED_BOUNDS};
+use crate::indirect::{CommandDraw, IndirectCommandBuffer, UNCHECKED_BOUNDS};
 use crate::kept::{Handle, Lent, Uncounted};
 use crate::memory::BlockId;
 use crate::over::{self, Reached};
 use crate::pass::{
     layout_barrier, ops, resolving, LoadAction, Pass, RenderPassDescriptor, StoreAction, Target,
-    VisibilityResultType,
 };
 use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
 use crate::record::{memory_barrier, Reach};
@@ -119,9 +123,10 @@ use metal2vulkan::bind::alpha_test_code;
 use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
 use metal2vulkan::metal::state::{self, input_assembly, DepthStencilDescriptor};
 use metal2vulkan::metal::{
-    CullMode, DepthClipMode, IndexType, PrimitiveType, TriangleFillMode, Winding,
+    CullMode, DepthClipMode, IndexType, PrimitiveType, TessellationControlPointIndexType,
+    TriangleFillMode, Winding,
 };
-use metal2vulkan::pipeline::PrecisionNote;
+use metal2vulkan::pipeline::{PrecisionNote, Stage};
 use std::sync::Arc;
 
 /// `MTLViewport`: an origin and size in pixels, and a depth range.
@@ -233,10 +238,6 @@ pub enum VisibilityResultMode {
     Counting,
 }
 
-/// A pass's visibility result buffer, borrowed from what the command buffer keeps
-/// (`crate::kept`), and its `visibilityResultType`.
-type Visibility = (Lent<Buffer>, VisibilityResultType);
-
 /// The index buffer of an indexed draw
 /// ([`RenderCommandEncoder::draw_indexed_primitives`]): `indexBuffer`, `indexBufferOffset` and
 /// `indexType`.
@@ -250,15 +251,40 @@ pub struct IndexBuffer<'a> {
     pub index_type: IndexType,
 }
 
+/// The index buffers of an indexed patch draw
+/// ([`RenderCommandEncoder::draw_indexed_patches`]): `patchIndexBuffer` and
+/// `patchIndexBufferOffset`, and `controlPointIndexBuffer` and `controlPointIndexBufferOffset`,
+/// which Metal's call takes as four arguments.
+#[derive(Clone, Copy)]
+pub struct PatchIndexBuffers<'a> {
+    /// `patchIndexBuffer` and `patchIndexBufferOffset`, where the draw has a patch index buffer:
+    /// the patch at position `p` (`patchStart` plus its place in the draw) takes the `uint` at
+    /// index `p` there as its `[[patch_id]]`, and `p` itself without one.
+    pub patches: Option<(&'a Buffer, u64)>,
+    /// `controlPointIndexBuffer` and `controlPointIndexBufferOffset`: control point `j` of the
+    /// patch `[[patch_id]]` names is the one at the index there at `patch_id * N + j`, `N` the
+    /// function's control points per patch, each index of the pipeline state's control-point
+    /// index type.
+    pub control_points: (&'a Buffer, u64),
+}
+
+/// The index buffers a patch draw reads: a patch index buffer where it has one, and a
+/// control-point index buffer where it is an indexed patch draw.
+#[derive(Clone, Copy)]
+struct PatchReads<'a> {
+    patches: Option<(&'a Buffer, u64)>,
+    control_points: Option<(&'a Buffer, u64)>,
+}
+
 /// Metal's most viewports and scissor rectangles (`setViewports:count:`), which Vulkan's
 /// `maxViewports` holds on every device with `multiViewport` (Floor).
 const MAX_VIEWPORTS: usize = 16;
 
 /// The dynamic state a draw records before it: the viewport and scissor, the cull mode, the
-/// front face, the depth test, the stencil references, the blend constants, the depth bias and
-/// the stencil test. A setter marks its state only where the value it sets differs from the one
-/// it replaces, and a draw records of the depth and stencil tests only the fields that differ from
-/// the ones the encoder last recorded.
+/// front face, the depth test, the stencil references, the blend constants, the depth bias, the
+/// stencil test and the pass's sample locations, where it sets its own. A setter marks its state
+/// only where the value it sets differs from the one it replaces, and a draw records of the depth
+/// and stencil tests only the fields that differ from the ones the encoder last recorded.
 const VIEWPORT: u32 = 1;
 const CULL: u32 = 2;
 const FRONT: u32 = 4;
@@ -267,7 +293,8 @@ const REFERENCE: u32 = 16;
 const BLEND: u32 = 32;
 const BIAS: u32 = 64;
 const STENCIL: u32 = 128;
-const ALL: u32 = 255;
+const LOCATIONS: u32 = 256;
+const ALL: u32 = 511;
 
 /// An image the pass moved whole to the feedback layout, which its second barrier moves home.
 struct Moved {
@@ -349,10 +376,13 @@ struct Facts {
 impl Facts {
     /// The facts of a draw of `draws` with `tables` bound in `pass`, but the alignments, which the
     /// draw checks after its attachment reads, and the encoder's `use_resource` declarations
-    /// `declared`.
+    /// `declared`, through a content that encodes the writes at the texture slots of `srgb` (bit
+    /// `i` of its first the vertex function's slot `i`, of its second the fragment function's),
+    /// which hold an 8-bit sRGB texture's UNORM twin ([`RenderPipelineState::for_draws`]).
     ///
     /// Err: [`Refusal::VertexBufferOffset`]; [`Refusal::NoBufferAtIndex`] for a vertex buffer the
     /// vertex descriptor reads that is not bound; [`Gap::SwizzledReadWrite`];
+    /// [`Refusal::TextureUsageAtSlot`];
     /// [`Gap::BicubicTexels`]; [`Gap::StorageElement`]; [`Limit::LevelElements`].
     fn find(
         &mut self,
@@ -360,6 +390,7 @@ impl Facts {
         tables: &[Tables; 2],
         pass: &Pass,
         declared: &Declarations,
+        srgb: [u128; 2],
     ) -> Result<(), Error> {
         self.vertex.clear();
         for &(binding, index) in &draws.bindings {
@@ -377,6 +408,16 @@ impl Facts {
                 return Err(Error::Unsupported(Gap::SwizzledReadWrite { slot }));
             }
         }
+        // Each texture the functions' slots reach, of the usage their access there asks.
+        for &(table, slot, asked) in &draws.usages {
+            if let Some(texture) = tables[table].texture(slot) {
+                let stage = match table {
+                    VERTEX => Stage::Vertex,
+                    _ => Stage::Fragment,
+                };
+                check_usage(stage, slot, asked, texture.metal_usage())?;
+            }
+        }
         // A bicubic sample's texture, of a format the filter's treatment is known for; a content
         // with no bicubic slot has none to look at.
         for &(table, slot) in &draws.bicubic {
@@ -390,6 +431,10 @@ impl Facts {
             }
         }
         for &(table, slot, access) in &draws.textures {
+            // A twin's storage view the content encodes the writes of.
+            if srgb[table] >> slot & 1 == 1 {
+                continue;
+            }
             let read = draws.storage_reads.contains(&(table, slot));
             let stored = access != Access::Read || read;
             // Its format's own answers, for the writes and reads declared without a format.
@@ -687,20 +732,27 @@ enum Call<'a> {
         indices: IndexBuffer<'a>,
         base_vertex: i32,
     },
-    /// A draw of patches: each patch one vertex of a patch list, at its position.
-    Patches { patch_start: u32, patch_count: u32 },
+    /// A draw of patches: each patch one vertex of a patch list, at its position, reading the
+    /// index buffers `reads` names.
+    Patches {
+        patch_start: u32,
+        patch_count: u32,
+        reads: PatchReads<'a>,
+    },
     /// A draw whose counts and starts the GPU reads from `arguments` at `offset`, each Metal's
     /// layout Vulkan's indirect command's too: `MTLDrawIndexedPrimitivesIndirectArguments` where it
-    /// has `indices`, `MTLDrawPatchIndirectArguments` where `patches` (each patch one vertex, as a
-    /// direct patch draw's), else `MTLDrawPrimitivesIndirectArguments`.
+    /// has `indices`, `MTLDrawPatchIndirectArguments` where it has `patches` (each patch one
+    /// vertex, as a direct patch draw's, reading the index buffers they name), else
+    /// `MTLDrawPrimitivesIndirectArguments`.
     Indirect {
         arguments: &'a Buffer,
         offset: u64,
         indices: Option<IndexBuffer<'a>>,
-        patches: bool,
+        patches: Option<PatchReads<'a>>,
     },
     /// An execution of `sequences` commands of an indirect command buffer from command `first`
-    /// (`crate::indirect`), each a sequence of triangles: over the range the CPU gave, or, where
+    /// (`crate::indirect`), each a sequence of triangles, or of patches for a buffer of patch
+    /// draws, each patch one vertex as a direct patch draw's: over the range the CPU gave, or, where
     /// `range` holds a buffer and an offset, over the range that buffer holds there, from command
     /// 0 through every command, each part running as many as its count at `counts` (part `p`'s
     /// at `counts + 4 * p`, which the count kernel wrote; 0 for a range the CPU gave).
@@ -774,15 +826,15 @@ impl Declarations {
 /// blend color, the line width (lines drawn at 1 alone: a draw of lines at another width is
 /// [`DrawKind::LineWidth`]), the store actions an encoder sets for an attachment whose pass left
 /// them unknown, memory barriers, fences, draws of points, lines and triangles, indexed or not,
-/// draws of patches with a tessellation factor buffer, each direct or indirect, executions of an
+/// draws of patches with a tessellation factor buffer, through a patch index buffer or not, and of
+/// indexed patches, each direct or indirect, executions of an
 /// indirect command buffer's indexed triangle draws, `useResource:`, `useHeap:`, and every
-/// visibility result mode in a pass of the `Reset` type (in an `Accumulate` pass, `Boolean` and
-/// `Counting` are [`DrawKind::AccumulatedVisibilityResults`]). Not built, and so not methods: the
-/// store action options setters, tile functions, the `setVertexBuffer:offset:attributeStride:atIndex:` family,
-/// `setTessellationFactorScale:` (read by a pipeline that enables the scale, which is refused),
-/// and indexed patch draws (`drawIndexedPatches:`, read by a pipeline of a control-point index
-/// type, which is refused). A draw of what the runtime does not build is [`Gap::Draw`], naming
-/// its [`DrawKind`].
+/// visibility result mode, an `Accumulate` pass's written as a `Reset` pass's are
+/// ([`VisibilityResultType::Accumulate`](crate::VisibilityResultType::Accumulate)). Not built,
+/// and so not methods: the store action options setters, tile functions, the `setVertexBuffer:offset:attributeStride:atIndex:` family,
+/// and `setTessellationFactorScale:` (read by a pipeline that enables the scale, which is
+/// refused). A draw of what the runtime does not build is [`Gap::Draw`], naming its
+/// [`DrawKind`].
 ///
 /// Owned: one thread encodes at a time. Dropping it ends it, as
 /// [`end_encoding`](Self::end_encoding) does.
@@ -799,12 +851,36 @@ pub struct RenderCommandEncoder {
     command: vk::CommandBuffer,
     /// The vertex function's argument tables, then the fragment function's.
     tables: [Tables; 2],
-    /// The state set, borrowed from what the command buffer keeps (`crate::kept`).
+    /// The state a draw draws through, borrowed from what the command buffer keeps
+    /// (`crate::kept`): `base`, or its content for the buffers and textures bound
+    /// ([`RenderPipelineState::for_draws`]).
     pipeline: Option<Lent<RenderPipelineState>>,
+    /// The state set, or its content for the pass ([`set_render_pipeline_state`]), borrowed
+    /// likewise.
+    ///
+    /// [`set_render_pipeline_state`]: Self::set_render_pipeline_state
+    base: Option<Lent<RenderPipelineState>>,
+    /// The buffer slots `pipeline`'s content holds to 4, as
+    /// [`RenderPipelineState::for_draws`] takes them; 0 where it is `base`.
+    words: u64,
+    /// The texture slots whose writes `pipeline`'s content encodes, as
+    /// [`RenderPipelineState::for_draws`] takes them; 0 where it is `base`.
+    srgb: [u128; 2],
     /// The tessellation factor buffer and its offset, borrowed likewise.
     factors: Option<(Lent<Buffer>, u64)>,
+    /// The addresses of the patch index buffer and the control-point index buffer the push bytes
+    /// hold, each 0 where the last draw had none.
+    patch_indices: [u64; 2],
     /// Whether the pipeline state renders into the pass's attachments' formats.
     renders_into: bool,
+    /// Whether a viewport set has a depth range past `[0, 1]` (`set_viewport`), found when the
+    /// viewports are set.
+    depth_past: bool,
+    /// What every draw is refused for while the pipeline state and the viewports are what they
+    /// are ([`draws_refused`](Self::draws_refused)), found when either is set, so a draw reads
+    /// one field: `AttachmentFormats` where the state does not render into the pass, else
+    /// `Viewport` where a depth range past `[0, 1]` would show.
+    refused: Option<DrawKind>,
     /// The depth-stencil state's tests, Metal's default state's where none is set.
     tests: Tests,
     /// The tests the encoder last recorded, none before its first draw.
@@ -827,7 +903,8 @@ pub struct RenderCommandEncoder {
     /// The line width `set_line_width` set last, Metal's 1 until set.
     line_width: f32,
     /// The depth clip mode and triangle fill mode set last, Metal's `Clip` and `Fill` until set,
-    /// which each draw's `VkPipeline` takes.
+    /// and whether the pass sets sample positions of its own, which each draw's `VkPipeline`
+    /// takes.
     raster: Raster,
     /// The depth bias's constant, slope scale and clamp, Metal's `depthBias`, `slopeScale` and
     /// `clamp`.
@@ -841,8 +918,10 @@ pub struct RenderCommandEncoder {
     dirty: u32,
     /// The topology and primitive restart the last draw set.
     topology: Option<(vk::PrimitiveTopology, bool)>,
-    /// The pass's visibility result buffer and its `visibilityResultType`.
-    visibility: Option<Visibility>,
+    /// The pass's visibility result buffer, borrowed from what the command buffer keeps
+    /// (`crate::kept`). Its `visibilityResultType` changes nothing the encoder writes
+    /// ([`VisibilityResultType::Accumulate`](crate::VisibilityResultType::Accumulate)).
+    visibility: Option<Lent<Buffer>>,
     /// The visibility results' segments and their queries.
     results: Results,
     /// A draw since the rendering began wrote memory: a memory barrier ends the rendering.
@@ -903,6 +982,10 @@ impl CommandBuffer {
         match begin(&mut building, &core, descriptor) {
             Ok((pass, command, visibility)) => {
                 let [width, height] = pass.area;
+                let raster = Raster {
+                    positions: pass.positions.is_some(),
+                    ..Raster::default()
+                };
                 Ok(RenderCommandEncoder {
                     command_buffer: self.clone(),
                     core,
@@ -910,8 +993,14 @@ impl CommandBuffer {
                     command,
                     tables: [Tables::new(), Tables::new()],
                     pipeline: None,
+                    base: None,
+                    words: 0,
+                    srgb: [0; 2],
                     factors: None,
+                    patch_indices: [0; 2],
                     renders_into: false,
+                    depth_past: false,
+                    refused: Some(DrawKind::AttachmentFormats),
                     tests: Tests::of(&DepthStencilDescriptor::default()),
                     viewports: [Viewport {
                         origin_x: 0.0,
@@ -930,7 +1019,7 @@ impl CommandBuffer {
                     blend_color: [0.0; 4],
                     alpha_test: alpha_test_code(1.0),
                     line_width: 1.0,
-                    raster: Raster::default(),
+                    raster,
                     depth_bias: [0.0; 3],
                     biased: false,
                     hidden: false,
@@ -965,13 +1054,12 @@ impl CommandBuffer {
 }
 
 /// Checks `descriptor` and records its pass's first barrier, where it has one, and its
-/// `vkCmdBeginRendering`; the visibility result buffer borrowed, with the pass's
-/// `visibilityResultType`.
+/// `vkCmdBeginRendering`; the visibility result buffer borrowed.
 fn begin(
     building: &mut Building,
     core: &Arc<Core>,
     descriptor: &RenderPassDescriptor,
-) -> Result<(Pass, vk::CommandBuffer, Option<Visibility>), Error> {
+) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>), Error> {
     let pass = Pass::check(core, descriptor)?;
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
     // a pass that resolves nothing walks no resolve.
@@ -991,21 +1079,22 @@ fn begin(
                 )
             })
     };
+    // Each attachment's texture, and its view, which the texture evicts only once no command
+    // buffer keeps it. A stencil target that `targets` skips shares the depth target's view.
     for t in pass.targets() {
         building.keep_texture(&t.texture);
-        building.wrote_texture_managed(&t.texture);
+        building.hold_attachment_view(&t.attachment);
     }
     if pass.resolving {
         for r in pass.resolves() {
             building.keep_texture(&r.texture);
-            building.wrote_texture_managed(&r.texture);
+            building.hold_attachment_view(&r.attachment);
         }
     }
     // Kept as Metal's pass holds it; its writes are the encoder's, at its first mode and its end.
     let visibility = (descriptor.visibility_result_buffer.as_ref()).map(|buffer| {
         // SAFETY: the encoder holds the borrow, and it ends before its command buffer commits.
-        let lent = unsafe { building.lend_buffer(buffer) };
-        (lent, descriptor.visibility_result_type)
+        unsafe { building.lend_buffer(buffer) }
     });
     // Heap textures it renders into that an alias's write left stale move from undefined first
     // (`crate::alias`).
@@ -1018,6 +1107,12 @@ fn begin(
     building.overs_before(overs(), false)?;
     let opens = building.opens_command_buffer();
     let command = building.ordered_command()?;
+    // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
+    // may have split the recording at a signal: the marks are the pass's own segment's
+    // (`crate::over::ManagedOvers`).
+    for texture in (pass.targets().map(|t| &t.texture)).chain(resolves().map(|r| &r.texture)) {
+        building.wrote_texture_managed(texture);
+    }
     // Marked after `ordered_command`, as a blit's copy marks it: the host reads a texture over a
     // Shared buffer's bytes in the buffer.
     let host_reads = pass.targets().any(|t| t.texture.host_reads())
@@ -1045,6 +1140,17 @@ fn begin(
                 .map(|r| r.barrier(r.from(), r.layout)),
         );
     }
+    // Each marked plane's stand-in (`crate::pass::StandIn`) moves from undefined: to the transfer
+    // destination layout where the pass loads the plane into it, else to the attachment layout.
+    let attachment = vk::ImageLayout::ATTACHMENT_OPTIMAL;
+    let into = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+    away.extend(pass.stand_ins().map(|s| {
+        let to = match s.copy_in {
+            true => into,
+            false => attachment,
+        };
+        s.barrier(vk::ImageLayout::UNDEFINED, to)
+    }));
     let device = &core.device;
     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
     // earlier command buffer on the queue ended with one that orders it before every later
@@ -1063,8 +1169,41 @@ fn begin(
         }
         building.count(Metric::PassStartBarriers);
     }
+    // A stand-in the pass loads takes the plane's render area, after the barrier that ordered
+    // the plane's earlier writes before it, and then moves to the attachment layout: a copy Metal
+    // does not make.
+    let loads: Vec<_> = pass.stand_ins().filter(|s| s.copy_in).collect();
+    if !loads.is_empty() {
+        for s in &loads {
+            // SAFETY: the command buffer records outside any render pass and keeps the plane's
+            // texture, which holds the stand-in, until it retires; the plane is in its home
+            // layout, general, and the stand-in in the transfer destination layout; the region,
+            // the render area, lies in both, which are of one format.
+            unsafe {
+                device.cmd_copy_image(
+                    command,
+                    s.plane,
+                    vk::ImageLayout::GENERAL,
+                    s.image,
+                    into,
+                    &[s.region(pass.reach, true)],
+                )
+            };
+            core.counters.plane_copied(true, s.bytes(pass.reach));
+        }
+        let moves: Vec<_> = loads.iter().map(|s| s.barrier(into, attachment)).collect();
+        // SAFETY: as above; each stand-in is in the transfer destination layout.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().image_memory_barriers(&moves),
+            );
+        }
+        building.count(Metric::OtherBarriers);
+    }
     // SAFETY: the command buffer records outside any render pass and keeps each attachment's
-    // texture until it retires; each attachment is in the layout the pass names.
+    // texture until it retires; each attachment, and each stand-in, is in the layout the pass
+    // names.
     unsafe { pass.begin(device, command, false) };
     Ok((pass, command, visibility))
 }
@@ -1089,42 +1228,147 @@ impl RenderCommandEncoder {
     /// A state that names colours past the pass's last colour attachment, its formats up to that
     /// attachment, its depth and stencil formats and its raster sample count all the pass's,
     /// draws through the state of its descriptor without those colours, as plain Metal draws it
-    /// (Metal's validation stops it): one key of that descriptor and a lookup of the device's
-    /// contents at each such call, and that content's translation where the device holds none.
-    /// A state that renders into the pass takes neither.
+    /// (Metal's validation stops it). A state whose fragment function fetches a colour
+    /// (`[[color(n)]]`) whose attachment is a 2D array texture draws through its content that
+    /// fetches it through an element holding a 2D array view. Either costs one key of the
+    /// descriptor and a lookup of the device's contents at each such call, and that content's
+    /// translation where the device holds none. A state that renders into the pass and fetches
+    /// no 2D array attachment takes none of it.
     ///
-    /// Err: [`Refusal::OtherDevice`] for another device's state; the error of making the state
-    /// without those colours (as `new_render_pipeline_state`), whose draws the encoder then
-    /// refuses as `DrawKind::AttachmentFormats`.
+    /// Err: [`Refusal::OtherDevice`] for another device's state; the error of making that content
+    /// (as `new_render_pipeline_state`), whose draws the encoder then refuses: as
+    /// `DrawKind::AttachmentFormats` where the state lacked colours, else as
+    /// `DrawKind::FetchedAttachment` where they fetch a 2D array attachment.
     pub fn set_render_pipeline_state(&mut self, state: &RenderPipelineState) -> Result<(), Error> {
         if !state.is_of(self.building().device.core()) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
-        if self.pipeline.as_ref().is_some_and(|set| set.is(state)) {
+        if self.base.as_ref().is_some_and(|set| set.is(state)) {
             return Ok(());
         }
-        self.renders_into = state.inner.compiled.renders_into(&self.pass);
+        let compiled = &state.inner.compiled;
+        self.renders_into = compiled.renders_into(&self.pass);
         let lacked = match self.renders_into {
-            true => None,
-            false => state.inner.compiled.lacked_past(&self.pass),
+            true => Some(0),
+            false => compiled.lacked_past(&self.pass),
         };
-        let Some(lacked) = lacked else {
+        let arrays = compiled.arrayed_fetches(&self.pass);
+        let Some(lacked) = lacked.filter(|&lacked| lacked != 0 || arrays != 0) else {
             // SAFETY: the encoder holds the borrow, and it ends before its command buffer commits.
-            self.pipeline = Some(unsafe { self.building().lend_render_pipeline(state) });
-            self.changed();
+            let lent = unsafe { self.building().lend_render_pipeline(state) };
+            self.set_base(lent);
             return Ok(());
         };
         let building = (self.building.as_ref())
             .expect("an encoder holds its command buffer's recording until it ends");
-        let (drawn, failed) = match state.without_colors(&building.device, lacked, &self.pass) {
+        let (drawn, failed) = match state.for_pass(&building.device, (lacked, arrays), &self.pass) {
             Ok(made) => (made, None),
             Err(error) => (state.clone(), Some(error)),
         };
-        self.renders_into = failed.is_none();
+        // Where that content failed, the state itself renders into the pass only where it lacked
+        // no colour.
+        self.renders_into = failed.is_none() || lacked == 0;
         // SAFETY: as above.
-        self.pipeline = Some(unsafe { self.building().lend_render_pipeline(&drawn) });
-        self.changed();
+        let lent = unsafe { self.building().lend_render_pipeline(&drawn) };
+        self.set_base(lent);
         failed.map_or(Ok(()), Err)
+    }
+
+    /// `state` drawn through, its draws' buffers to be looked at again.
+    fn set_base(&mut self, state: Lent<RenderPipelineState>) {
+        self.pipeline = Some(state.clone());
+        self.base = Some(state);
+        self.words = 0;
+        self.srgb = [0; 2];
+        self.refused = self.draws_refused();
+        self.changed();
+    }
+
+    /// What every draw is refused for under the pipeline state and the viewports set
+    /// ([`refused`](Self::refused)): [`DrawKind::AttachmentFormats`] where the state does not
+    /// render into the pass's formats; else [`DrawKind::Viewport`] where a viewport's depth range
+    /// is past `[0, 1]` ([`set_viewport`](Self::set_viewport)) and the pass has a depth attachment
+    /// or the fragment function may read `[[position]]`'s z or w, where that range shows. The
+    /// contents a state draws through (`bind_content`) share its fragment function, so the state
+    /// set answers for them.
+    fn draws_refused(&self) -> Option<DrawKind> {
+        if !self.renders_into {
+            return Some(DrawKind::AttachmentFormats);
+        }
+        let reads = || {
+            (self.base.as_ref()).is_some_and(|state| state.inner.compiled.reads_position_depth())
+        };
+        match self.depth_past && (self.pass.depth.is_some() || reads()) {
+            true => Some(DrawKind::Viewport),
+            false => None,
+        }
+    }
+
+    /// Where the buffers and textures bound change what a draw draws through: `base`, or the
+    /// state's content for them ([`RenderPipelineState::for_draws`]), found in the device's map of
+    /// contents or made now: where a buffer argument of a function the state lowers whose
+    /// alignment is 8 or 16 is bound at a multiple of 4 below it, one that holds those slots to
+    /// what their accesses need, which plain Metal draws, each element at its own address; and
+    /// where a texture slot such a function writes and does not read holds an 8-bit sRGB
+    /// texture's UNORM twin ([`TextureObject::encodes`]), one that encodes each write there, as
+    /// Metal stores a write to an sRGB texture. A bind off a multiple of 4 is left to the draw's
+    /// checks, which refuse it, and so is a twin at a slot of a function the consumer compiled.
+    /// An execution's commands bind their own buffer slots, so it holds none of the encoder's to
+    /// 4; its textures are the encoder's.
+    ///
+    /// Err: as [`RenderPipelineState::for_draws`].
+    fn bind_content(&mut self, executes: bool) -> Result<(), Error> {
+        let Some(base) = self.base.clone() else {
+            return Ok(());
+        };
+        let lowers = base.word_slots();
+        let lowered = base.lowered_stages();
+        let draws = &base.inner.compiled.draws;
+        let mut srgb = [0u128; 2];
+        for &(table, slot, access) in &draws.textures {
+            let encodes = lowered[table]
+                && access.writes()
+                && !draws.storage_reads.contains(&(table, slot))
+                && (self.tables[table].texture(slot)).is_some_and(|t| t.encodes());
+            if encodes {
+                srgb[table] |= 1 << slot;
+            }
+        }
+        let mut words = 0;
+        for &(_, table, value) in (!executes).then_some(&draws.fields).into_iter().flatten() {
+            let FieldValue::BufferAddress { slot, mask } = value else {
+                continue;
+            };
+            if let Some(Bound::Buffer { buffer, offset }) =
+                self.tables[table].buffers.get(slot as usize)
+            {
+                let at = buffer.gpu_address().wrapping_add(*offset);
+                if mask > 3 && at & mask != 0 && at & 3 == 0 {
+                    words |= 1 << (32 * table as u32 + slot);
+                }
+            }
+        }
+        let words = words & lowers;
+        if (words, srgb) == (self.words, self.srgb) {
+            return Ok(());
+        }
+        let drawn = match (words, srgb) {
+            (0, [0, 0]) => base,
+            _ => {
+                let device = &(self.building.as_ref())
+                    .expect("an encoder holds its command buffer's recording until it ends")
+                    .device;
+                let made = base.for_draws(device, (words, srgb))?;
+                // SAFETY: the encoder holds the borrow, and it ends before its command buffer
+                // commits.
+                unsafe { self.building().lend_render_pipeline(&made) }
+            }
+        };
+        self.pipeline = Some(drawn);
+        self.words = words;
+        self.srgb = srgb;
+        self.push_filled = false;
+        Ok(())
     }
 
     /// `setVertexBuffer:offset:atIndex:` (`setVertexBuffers:offsets:withRange:` is a loop of it).
@@ -1262,7 +1506,9 @@ impl RenderCommandEncoder {
     ///
     /// Err, binding nothing: [`Refusal::TextureArgumentIndex`] for an index of 128 or more;
     /// [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureWithoutIndex`]
-    /// for a texture shaders reach through its views alone.
+    /// for a texture shaders reach through its views alone. A texture whose usage lacks what the
+    /// function's access at the slot asks binds, as Metal's does, and the draw is
+    /// [`Refusal::TextureUsageAtSlot`].
     pub fn set_vertex_texture(
         &mut self,
         texture: Option<&Texture>,
@@ -1432,10 +1678,22 @@ impl RenderCommandEncoder {
     /// `setViewport:`. Metal's default covers Metal's render area with the depth range `[0, 1]`. A
     /// viewport of no width or height draws nothing, as Metal's; so does one whose origin's x is
     /// NaN, as plain Metal draws nothing through it. A negative height flips the draw, as Metal's.
+    /// A viewport Vulkan takes no form of (a negative width, or bounds past the device's
+    /// `maxViewportDimensions` and `viewportBoundsRange`) that covers no pixel of Metal's render
+    /// area draws nothing, as Metal draws nothing through it.
+    ///
+    /// A depth range past `[0, 1]` is set, as Metal and its API validation take it. Metal maps
+    /// clip space's z through it unclamped into a fragment function's `[[position]].z`, and a
+    /// depth attachment stores that, and a `[[depth]]` output, clamped to `[0, 1]` (an Apple M3
+    /// Max, macOS 27.0.1). Vulkan takes no such range here (the runtime enables no
+    /// `VK_EXT_depth_range_unrestricted`), so the viewport is recorded with its range cut to
+    /// `[0, 1]`, which a draw shows nowhere where its pass has no depth attachment and its
+    /// fragment function reads no `[[position]]` z or w: clipping is in clip space. Any other draw
+    /// while such a range is set is refused ([`Gap::Draw`] of [`DrawKind::Viewport`]).
     ///
     /// Err: [`Refusal::ViewportNotFinite`] for any other field NaN or infinite; [`Gap::Draw`] of
-    /// [`DrawKind::Viewport`] for a negative width, a depth range past `[0, 1]`, or bounds past
-    /// the device's `maxViewportDimensions` and `viewportBoundsRange`.
+    /// [`DrawKind::Viewport`] for a viewport Vulkan takes no form of that covers a pixel of the
+    /// render area.
     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), Error> {
         let v = self.checked(viewport)?;
         self.viewports[0] = v;
@@ -1444,6 +1702,12 @@ impl RenderCommandEncoder {
     }
 
     /// `viewport` as a draw takes it, checked as [`set_viewport`](Self::set_viewport) says.
+    ///
+    /// A viewport Vulkan takes as it is stays itself. No other Vulkan viewport maps clip space as
+    /// one past Vulkan's rules does. One that covers no pixel of the render area, through which
+    /// Metal draws nothing, becomes a viewport of no width or height at the area's origin with
+    /// its depths cut to `[0, 1]`: Vulkan takes it, it covers no pixel either
+    /// (`viewport_pixels`), and a draw through it records an empty scissor.
     fn checked(&self, viewport: Viewport) -> Result<Viewport, Error> {
         let v = match viewport.origin_x.is_nan() {
             true => Viewport {
@@ -1461,21 +1725,35 @@ impl RenderCommandEncoder {
         let [low, high] = limits.viewport_bounds.map(f64::from);
         let vk = vk_viewport(&v);
         let [x, y, width, height] = [vk.x, vk.y, vk.width, vk.height].map(f64::from);
-        let unit = 0.0..=1.0;
+        // `VkViewport`'s valid usage: a positive width, and the extent and corners within
+        // `maxViewportDimensions` and `viewportBoundsRange` (VUID-VkViewport-width-01771,
+        // -height-01773, -x-01774, -x-01232, -y-01775, -y-01776, -y-01777 and -y-01233). Its
+        // depths within `[0, 1]` (the runtime enables no `VK_EXT_depth_range_unrestricted`) are
+        // `vk_viewport`'s, which cuts them there: a range past it is kept, and the draws it would
+        // show in are refused (`draws_refused`).
         let fits = v.width >= 0.0
-            && unit.contains(&v.znear)
-            && unit.contains(&v.zfar)
             && width <= f64::from(limits.max_viewport[0])
             && height.abs() <= f64::from(limits.max_viewport[1])
             && x >= low
             && x + width <= high
             && [y, y + height].iter().all(|y| (low..=high).contains(y));
-        if !fits {
-            return Err(Error::Unsupported(Gap::Draw {
-                kind: DrawKind::Viewport,
-            }));
+        if fits {
+            return Ok(v);
         }
-        Ok(v)
+        let [columns, rows] = viewport_pixels(&v, self.pass.area);
+        match columns[0] == columns[1] || rows[0] == rows[1] {
+            true => Ok(Viewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: 0.0,
+                height: 0.0,
+                znear: v.znear.clamp(0.0, 1.0),
+                zfar: v.zfar.clamp(0.0, 1.0),
+            }),
+            false => Err(Error::Unsupported(Gap::Draw {
+                kind: DrawKind::Viewport,
+            })),
+        }
     }
 
     /// The first `count` viewports are set: each later draw records them, and one whose vertex
@@ -1485,6 +1763,11 @@ impl RenderCommandEncoder {
             self.viewport_count = count;
             self.push_filled = false;
         }
+        let unit = 0.0..=1.0;
+        self.depth_past = (self.viewports[..count])
+            .iter()
+            .any(|v| !unit.contains(&v.znear) || !unit.contains(&v.zfar));
+        self.refused = self.draws_refused();
         self.dirty |= VIEWPORT;
     }
 
@@ -1625,15 +1908,16 @@ impl RenderCommandEncoder {
     /// each triangle's edges drawn as lines 1 pixel wide by Bresenham's rule, as the encoder's
     /// lines are ([`LINE_NOTE`](Self::LINE_NOTE)), through a `VkPipeline` of the draw's class made
     /// for it by the content's first draw under it. Draws of lines and points take no fill mode,
-    /// as in Metal.
+    /// as in Metal. The mode of raw value 2 (`Points`), which no SDK header declares, is taken as
+    /// `Fill` on every device (docs/API.md, accepted differences): Metal draws a triangle's
+    /// vertices as points under it on some Macs and fills the triangle on others.
     ///
     /// Err: [`Gap::Draw`] of [`DrawKind::FillMode`] for `Lines` on a device without
-    /// `fillModeNonSolid` (`floor`'s fill modes) and for the mode of raw value 2, which no SDK
-    /// header declares; the encoder's mode is unchanged.
+    /// `fillModeNonSolid` (`floor`'s fill modes); the encoder's mode is unchanged.
     pub fn set_triangle_fill_mode(&mut self, mode: TriangleFillMode) -> Result<(), Error> {
         let profile = self.core.translator.profile();
         self.raster.lines = match (mode, state::polygon_mode(mode, profile)) {
-            (TriangleFillMode::Fill, _) => false,
+            (TriangleFillMode::Fill | TriangleFillMode::Points, _) => false,
             (TriangleFillMode::Lines, Ok(_)) => true,
             _ => {
                 return Err(Error::Unsupported(Gap::Draw {
@@ -1659,7 +1943,9 @@ impl RenderCommandEncoder {
     /// ([`VisibilityResultMode::Boolean`]). Which samples a device counts is its own
     /// ([`VISIBILITY_NOTE`](Self::VISIBILITY_NOTE)). The first such mode of the encoder records
     /// the copies a texture over the buffer in an image of its own owes before the buffer is
-    /// written (`crate::over`), ending the rendering to record them.
+    /// written (`crate::over`), ending the rendering to record them. In a pass whose
+    /// `visibilityResultType` is `Accumulate` each mode writes its count as in a `Reset` pass
+    /// ([`VisibilityResultType::Accumulate`](crate::VisibilityResultType::Accumulate)).
     ///
     /// Once a mode's query has begun, nothing may end the rendering until the next mode set: a
     /// command that would is refused ([`DrawKind::VisibilityResultInterrupt`]).
@@ -1668,10 +1954,8 @@ impl RenderCommandEncoder {
     /// [`Refusal::NoVisibilityResultBuffer`]; [`Refusal::VisibilityResultOffset`] for an offset
     /// that is not a multiple of 8 or whose 8 bytes run past the buffer;
     /// [`Refusal::ArgumentPlace`] for an offset at a byte of the buffer's allocation that is not a
-    /// multiple of 8; [`Refusal::VisibilityResultOffsetTaken`]; [`Gap::Draw`] of
-    /// [`DrawKind::AccumulatedVisibilityResults`] in a pass whose `visibilityResultType` is
-    /// `Accumulate`; [`Error::Vulkan`] where the device makes no query pool or the command buffer
-    /// cannot record.
+    /// multiple of 8; [`Refusal::VisibilityResultOffsetTaken`]; [`Error::Vulkan`] where the device
+    /// makes no query pool or the command buffer cannot record.
     pub fn set_visibility_result_mode(
         &mut self,
         mode: VisibilityResultMode,
@@ -1683,8 +1967,8 @@ impl RenderCommandEncoder {
             unsafe { self.results.end(&self.core.device, self.command) };
             return Ok(());
         }
-        let accumulate = {
-            let Some((buffer, kind)) = &self.visibility else {
+        {
+            let Some(buffer) = &self.visibility else {
                 return Err(Error::Refused(Refusal::NoVisibilityResultBuffer));
             };
             let length = buffer.length();
@@ -1701,17 +1985,10 @@ impl RenderCommandEncoder {
                     alignment: 8,
                 }));
             }
-            *kind == VisibilityResultType::Accumulate
-        };
+        }
         if self.results.taken(offset) {
             return Err(Error::Refused(Refusal::VisibilityResultOffsetTaken {
                 offset,
-            }));
-        }
-        if accumulate {
-            self.building().count(Metric::AccumulatedVisibilityRefused);
-            return Err(Error::Unsupported(Gap::Draw {
-                kind: DrawKind::AccumulatedVisibilityResults,
             }));
         }
         if self.results.is_empty() {
@@ -1732,7 +2009,7 @@ impl RenderCommandEncoder {
     ///
     /// Err: [`Error::Vulkan`] where the command buffer cannot record.
     fn results_owed(&mut self) -> Result<(), Error> {
-        let (Some((buffer, _)), Some(building)) = (&self.visibility, self.building.as_mut()) else {
+        let (Some(buffer), Some(building)) = (&self.visibility, self.building.as_mut()) else {
             return Ok(());
         };
         let written = [(Reached::Buffer(buffer.span()), Access::Write)];
@@ -1753,7 +2030,7 @@ impl RenderCommandEncoder {
     /// device copy, and for the host where it is Shared; before the pass's second barrier, which
     /// orders the copies before every later command.
     fn copy_results(&self, building: &mut Building) {
-        let Some((buffer, _)) = &self.visibility else {
+        let Some(buffer) = &self.visibility else {
             return;
         };
         if self.results.is_empty() {
@@ -2233,13 +2510,22 @@ impl RenderCommandEncoder {
     /// order its draws after every earlier command and before every later one. A later draw that
     /// may read beyond its slots while an attachment of the pass in the heap is out of its home
     /// layout counts in [`Metrics::unslotted_attachment_reads`](crate::Metrics::unslotted_attachment_reads), as Vulkan leaves
-    /// such a read undefined.
+    /// such a read undefined. It is a read of each texture of the heap placed over another
+    /// resource's bytes and not yet moved from the undefined layout it is made in
+    /// (`crate::alias`), which a draw may reach next through an address: its move goes at the
+    /// head of the segment the pass is in.
     ///
     /// Err: [`Error::NoSuchBlock`] for a number no handle names.
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
         let building = self.building();
         let block = building.device.block(heap)?;
         building.keep_block(&block);
+        let unmoved = alias::unmoved(building.device.core(), heap);
+        let uses = alias::uses(unmoved.iter().map(|place| (Some(place), Access::Read)));
+        if !uses.is_empty() {
+            // A read moves nothing in place, so the rendering goes on.
+            building.aliases(&uses, true)?;
+        }
         if !self.declared.heaps.contains(&heap) {
             self.declared.heaps.push(heap);
             // An attachment in the heap that the pass holds out of its home layout.
@@ -2293,8 +2579,9 @@ impl RenderCommandEncoder {
     /// [`Refusal::BufferOffsetAlignment`] for a buffer a function reaches bound off its argument's
     /// alignment, checked before anything is recorded; [`Refusal::StencilAttachment`];
     /// [`Gap::Draw`] for what the runtime does not build, naming
-    /// it; [`Gap::SwizzledReadWrite`]; [`Error::Vulkan`] where a pipeline cannot be made or the
-    /// command buffer cannot record.
+    /// it; [`Gap::SwizzledReadWrite`]; [`Refusal::TextureUsageAtSlot`] for a texture a
+    /// function's slot reaches whose usage lacks what the function's access there asks;
+    /// [`Error::Vulkan`] where a pipeline cannot be made or the command buffer cannot record.
     pub fn draw_primitives(
         &mut self,
         primitive_type: PrimitiveType,
@@ -2550,7 +2837,7 @@ impl RenderCommandEncoder {
         indirect_buffer: &Buffer,
         indirect_buffer_offset: u64,
     ) -> Result<(), Error> {
-        let call = self.indirect(indirect_buffer, indirect_buffer_offset, None, false)?;
+        let call = self.indirect(indirect_buffer, indirect_buffer_offset, None, None)?;
         self.draw(primitives(primitive_type), call, None)
     }
 
@@ -2602,12 +2889,7 @@ impl RenderCommandEncoder {
         indirect_buffer: &Buffer,
         indirect_buffer_offset: u64,
     ) -> Result<(), Error> {
-        let call = self.indirect(
-            indirect_buffer,
-            indirect_buffer_offset,
-            Some(indices),
-            false,
-        )?;
+        let call = self.indirect(indirect_buffer, indirect_buffer_offset, Some(indices), None)?;
         self.draw(primitives(primitive_type), call, None)
     }
 
@@ -2657,14 +2939,23 @@ impl RenderCommandEncoder {
     /// (the shorter form is this call with one instance and base instance 0), with a pipeline
     /// state whose vertex function is post-tessellation: one `vkCmdDraw` of `patch_count` patches
     /// from `patch_start`, each one vertex of the state's patch list. The pipeline's control stage
-    /// reads each patch's factors from the tessellation factor buffer, which counts as a read.
-    /// `number_of_patch_control_points` does not change the draw: the function's own
-    /// `[[patch(_, N)]]` count is what Metal draws, whatever the draw names. A draw of no patches
-    /// or no instances records nothing.
+    /// reads each patch's factors from the tessellation factor buffer at the patch's position
+    /// (`patch_start` plus its place in the draw), and, with a patch index buffer, the patch's
+    /// `[[patch_id]]` from the `uint` at that position there, its control points the vertices of
+    /// that patch; without one, `[[patch_id]]` is the position. Each is read through the buffer's
+    /// address plus its offset, unchecked, as the factors are, and each buffer counts as a read
+    /// that the command buffer keeps until it retires. A fragment function's `[[primitive_id]]` is
+    /// the position either way. `number_of_patch_control_points` does not change the draw: the
+    /// function's own `[[patch(_, N)]]` count is what Metal draws, whatever the draw names. A draw
+    /// of no patches or no instances records nothing.
     ///
     /// Err: as [`draw_primitives`](Self::draw_primitives); [`Refusal::PatchDraw`] for a state
     /// whose vertex function is not post-tessellation; [`Refusal::NoTessellationFactorBuffer`];
-    /// [`Gap::Draw`] of [`DrawKind::PatchIndexBuffer`] for a patch index buffer.
+    /// [`Refusal::PatchDrawWithIndexType`] for a state with a control-point index type;
+    /// [`Refusal::PatchIndexBufferOffset`] for a patch index buffer offset that is not a multiple
+    /// of 4; [`Refusal::OtherDevice`] for another device's patch index buffer;
+    /// [`Refusal::ArgumentPlace`] for patch indices at a byte of the buffer's allocation that is
+    /// not a multiple of 4.
     pub fn draw_patches(
         &mut self,
         number_of_patch_control_points: u32,
@@ -2675,14 +2966,13 @@ impl RenderCommandEncoder {
         base_instance: u32,
     ) -> Result<(), Error> {
         let _ = number_of_patch_control_points;
-        if patch_index_buffer.is_some() {
-            return Err(Error::Unsupported(Gap::Draw {
-                kind: DrawKind::PatchIndexBuffer,
-            }));
-        }
         let call = Call::Patches {
             patch_start,
             patch_count,
+            reads: PatchReads {
+                patches: patch_index_buffer,
+                control_points: None,
+            },
         };
         let patches = (vk::PrimitiveTopology::PATCH_LIST, false);
         self.draw(patches, call, Some([instance_count, base_instance]))
@@ -2694,7 +2984,8 @@ impl RenderCommandEncoder {
     /// count, instance count, patch start, base instance) the GPU reads as Vulkan's own command,
     /// each patch one vertex of the state's patch list as in
     /// [`draw_patches`](Self::draw_patches), so Metal's patch count is the draw's vertex count
-    /// unchanged. The buffer counts as a read, and the command buffer keeps it until it retires.
+    /// unchanged, and its patch index buffer, where it has one, read as that call's. The buffer
+    /// counts as a read, and the command buffer keeps it until it retires.
     ///
     /// Err: as [`draw_patches`](Self::draw_patches) and
     /// [`draw_primitives_indirect`](Self::draw_primitives_indirect).
@@ -2706,12 +2997,73 @@ impl RenderCommandEncoder {
         indirect_buffer_offset: u64,
     ) -> Result<(), Error> {
         let _ = number_of_patch_control_points;
-        if patch_index_buffer.is_some() {
-            return Err(Error::Unsupported(Gap::Draw {
-                kind: DrawKind::PatchIndexBuffer,
-            }));
-        }
-        let call = self.indirect(indirect_buffer, indirect_buffer_offset, None, true)?;
+        let reads = PatchReads {
+            patches: patch_index_buffer,
+            control_points: None,
+        };
+        let call = self.indirect(indirect_buffer, indirect_buffer_offset, None, Some(reads))?;
+        let patches = (vk::PrimitiveTopology::PATCH_LIST, false);
+        self.draw(patches, call, None)
+    }
+
+    /// `drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:`
+    /// (the shorter form is this call with one instance and base instance 0), with a pipeline
+    /// state whose vertex function is post-tessellation and whose control-point index type
+    /// (`tessellationControlPointIndexType`) is `UInt16` or `UInt32`: a draw as
+    /// [`draw_patches`](Self::draw_patches)'s, but control point `j` of the patch `[[patch_id]]`
+    /// names is the vertex the index at `patch_id * N + j` of `indices.control_points` names, `N`
+    /// the function's control points per patch. The control stage reads each index through the
+    /// buffer's address plus its offset, unchecked, as it reads the factors, and the buffer counts
+    /// as a read that the command buffer keeps until it retires.
+    ///
+    /// Err: as [`draw_patches`](Self::draw_patches), but
+    /// [`Refusal::IndexedPatchDrawWithoutIndexType`] for a state whose control-point index type is
+    /// `None`; [`Refusal::ControlPointIndexBufferOffset`] for a control-point index buffer offset
+    /// that is not a multiple of the index size; [`Refusal::OtherDevice`] for another device's
+    /// index buffer; [`Refusal::ArgumentPlace`] for indices at a byte of the buffer's allocation
+    /// that is not a multiple of their size.
+    pub fn draw_indexed_patches(
+        &mut self,
+        number_of_patch_control_points: u32,
+        patch_start: u32,
+        patch_count: u32,
+        indices: PatchIndexBuffers<'_>,
+        instance_count: u32,
+        base_instance: u32,
+    ) -> Result<(), Error> {
+        let _ = number_of_patch_control_points;
+        let call = Call::Patches {
+            patch_start,
+            patch_count,
+            reads: PatchReads {
+                patches: indices.patches,
+                control_points: Some(indices.control_points),
+            },
+        };
+        let patches = (vk::PrimitiveTopology::PATCH_LIST, false);
+        self.draw(patches, call, Some([instance_count, base_instance]))
+    }
+
+    /// `drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:`:
+    /// one `vkCmdDrawIndirect` as [`draw_patches_indirect`](Self::draw_patches_indirect)'s, its
+    /// patches' control points read through `indices` as
+    /// [`draw_indexed_patches`](Self::draw_indexed_patches) reads them.
+    ///
+    /// Err: as [`draw_indexed_patches`](Self::draw_indexed_patches) and
+    /// [`draw_primitives_indirect`](Self::draw_primitives_indirect).
+    pub fn draw_indexed_patches_indirect(
+        &mut self,
+        number_of_patch_control_points: u32,
+        indices: PatchIndexBuffers<'_>,
+        indirect_buffer: &Buffer,
+        indirect_buffer_offset: u64,
+    ) -> Result<(), Error> {
+        let _ = number_of_patch_control_points;
+        let reads = PatchReads {
+            patches: indices.patches,
+            control_points: Some(indices.control_points),
+        };
+        let call = self.indirect(indirect_buffer, indirect_buffer_offset, None, Some(reads))?;
         let patches = (vk::PrimitiveTopology::PATCH_LIST, false);
         self.draw(patches, call, None)
     }
@@ -2723,7 +3075,7 @@ impl RenderCommandEncoder {
         arguments: &'a Buffer,
         offset: u64,
         indices: Option<IndexBuffer<'a>>,
-        patches: bool,
+        patches: Option<PatchReads<'a>>,
     ) -> Result<Call<'a>, Error> {
         if !arguments.is_of(&self.core) {
             return Err(Error::Refused(Refusal::OtherDevice));
@@ -2770,18 +3122,52 @@ impl RenderCommandEncoder {
         let draws = &compiled.draws;
         let gap = |kind| Err(Error::Unsupported(Gap::Draw { kind }));
         let patches = draws.patches;
-        let patch_call = matches!(
-            call,
-            Call::Patches { .. } | Call::Indirect { patches: true, .. }
-        );
+        let patch_call = match call {
+            Call::Patches { .. }
+            | Call::Indirect {
+                patches: Some(_), ..
+            } => true,
+            Call::Commands { buffer, .. } => buffer.draw().patches(),
+            _ => false,
+        };
         if patches != patch_call {
             return Err(Error::Refused(Refusal::PatchDraw));
         }
-        if patches && self.factors.is_none() {
+        // An execution's commands carry their own factors' addresses.
+        let executes = matches!(call, Call::Commands { .. });
+        if patches && !executes && self.factors.is_none() {
             return Err(Error::Refused(Refusal::NoTessellationFactorBuffer));
         }
-        if !self.renders_into {
-            return gap(DrawKind::AttachmentFormats);
+        // A patch draw's patch index buffer and control-point index buffer, each with its offset.
+        // An execution's commands carry their indices' addresses, and its state's control-point
+        // index type is checked against the buffer's kind as a direct draw's against the call.
+        let patch_reads = match call {
+            Call::Patches { reads, .. }
+            | Call::Indirect {
+                patches: Some(reads),
+                ..
+            } => patch_reads(&self.core, reads, draws.control_point_index_type)?,
+            Call::Commands { buffer, .. } if patches => {
+                let index_type = draws.control_point_index_type;
+                let none = index_type == TessellationControlPointIndexType::None;
+                match (buffer.draw(), none) {
+                    (CommandDraw::IndexedPatches, true) => {
+                        return Err(Error::Refused(Refusal::IndexedPatchDrawWithoutIndexType));
+                    }
+                    (CommandDraw::Patches, false) => {
+                        return Err(Error::Refused(Refusal::PatchDrawWithIndexType {
+                            index_type,
+                        }));
+                    }
+                    _ => [None; 2],
+                }
+            }
+            _ => [None; 2],
+        };
+        let patch_buffers = patch_reads.map(|read| read.map(|(buffer, _)| buffer));
+        // Found when the state or the viewports were set (`draws_refused`).
+        if let Some(kind) = self.refused {
+            return gap(kind);
         }
         if self.tests.stencil && self.pass.stencil.is_none() {
             return Err(Error::Refused(Refusal::StencilAttachment));
@@ -2862,9 +3248,19 @@ impl RenderCommandEncoder {
                 self.push_filled = false;
             }
         }
+        // The buffers bound, looked at again, may ask the state's content that holds some of
+        // them to 4: the draw draws through it from here.
+        if !self.facts.held {
+            self.bind_content(executes)?;
+        }
+        let Some(state) = &self.pipeline else {
+            return Err(Error::Refused(Refusal::NoPipeline));
+        };
+        let compiled = &state.inner.compiled;
+        let draws = &compiled.draws;
         if !self.facts.held {
             self.facts
-                .find(draws, &self.tables, &self.pass, &self.declared)?;
+                .find(draws, &self.tables, &self.pass, &self.declared, self.srgb)?;
             // The Shared memory its bound slots write, once for the facts: the bindings are the
             // same until they change, which finds the facts again (`crate::coherence`).
             if self.facts.host {
@@ -2898,7 +3294,6 @@ impl RenderCommandEncoder {
             // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
             // their own slots, so the encoder's bindings are neither read nor checked for it, and
             // the next draw checks them.
-            let executes = matches!(call, Call::Commands { .. });
             let (mut nil, mut zero, mut whole) = (0, 0, 0);
             for &(_, table, value) in &draws.fields {
                 match value {
@@ -2954,7 +3349,17 @@ impl RenderCommandEncoder {
         };
         // Points Metal does not rasterize: the vertex function runs, behind an empty scissor.
         let hidden = topology == vk::PrimitiveTopology::POINT_LIST && !compiled.rasterizes_points();
-        let pipeline = compiled.pipeline(topology, self.raster)?;
+        let tables = &self.tables;
+        let words = compiled.binds_words(|table, slot| {
+            tables[table]
+                .texture(slot)
+                .is_some_and(|t| t.held_as_words())
+        });
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if words {
+            self.core.counters.ran_twin();
+        }
+        let pipeline = compiled.pipeline(topology, self.raster, words)?;
         let discards = compiled.discards();
         let writes_memory = draws.writes_memory;
         let building = (self.building.as_ref())
@@ -2971,8 +3376,8 @@ impl RenderCommandEncoder {
                 };
                 let shape = (indirect).shape(
                     &self.core,
-                    (compiled, self.raster, pipeline),
-                    buffer.layout(),
+                    (compiled, pipeline),
+                    (buffer.layout(), buffer.draw()),
                     buffer.size(),
                 )?;
                 let parts = sequences.div_ceil(shape.part);
@@ -2995,7 +3400,7 @@ impl RenderCommandEncoder {
             Call::Commands { range, .. } => range.map(|(buffer, _)| buffer),
             _ => None,
         };
-        let factors = (self.factors.as_ref()).filter(|_| patches);
+        let factors = (self.factors.as_ref()).filter(|_| patches && !commands);
         let overs = building.copies_over()
             && (draws.reads_unbound
                 || commands
@@ -3008,10 +3413,15 @@ impl RenderCommandEncoder {
             || index_buffer.is_some_and(|buffer| buffer.managed_overs().is_some())
             || arguments.is_some_and(|buffer| buffer.managed_overs().is_some())
             || factors.is_some_and(|(buffer, _)| buffer.managed_overs().is_some())
+            || (patch_buffers.iter().flatten()).any(|buffer| buffer.managed_overs().is_some())
             || overs;
         self.draw_aliases()?;
         match each {
-            true => self.draw_reaches(reads, [index_buffer, arguments], overs, commands)?,
+            true => {
+                let [patch_indices, control_points] = patch_buffers;
+                let index = [index_buffer, arguments, patch_indices, control_points];
+                self.draw_reaches(reads, index, overs, commands)?
+            }
             false => {
                 if !self.shadow_slots.is_empty() {
                     self.shadow_slots.clear();
@@ -3037,10 +3447,26 @@ impl RenderCommandEncoder {
         if self.facts.host {
             building.wrote_host();
         }
-        // The command buffer keeps the index buffer and the arguments' buffer until it retires, as
-        // it keeps a buffer bound to a slot: the GPU reads them as the draw runs.
-        for buffer in [index_buffer, arguments].into_iter().flatten() {
+        // The command buffer keeps the index buffer, the arguments' buffer and a patch draw's
+        // index buffers until it retires, as it keeps a buffer bound to a slot: the GPU reads them
+        // as the draw runs.
+        let [patch_indices, control_points] = patch_buffers;
+        for buffer in [index_buffer, arguments, patch_indices, control_points]
+            .into_iter()
+            .flatten()
+        {
             building.keep(buffer);
+        }
+        // The push bytes hold the patch draw's index buffers' addresses: other ones fill them
+        // again.
+        let addresses = patch_reads.map(|read| {
+            read.map_or(0, |(buffer, offset)| {
+                buffer.gpu_address().wrapping_add(offset)
+            })
+        });
+        if addresses != self.patch_indices {
+            self.patch_indices = addresses;
+            self.push_filled = false;
         }
         self.wrote |= writes_memory;
         (self.drew, self.pass_drew) = (true, true);
@@ -3050,9 +3476,14 @@ impl RenderCommandEncoder {
                 let factors = (self.factors.as_ref()).map_or(0, |(buffer, offset)| {
                     buffer.gpu_address().wrapping_add(*offset)
                 });
+                let [patches, control_points] = self.patch_indices;
                 fill_push(
                     (&mut self.push, &mut self.blocks),
-                    (&self.tables, self.facts.nil, factors),
+                    (
+                        &self.tables,
+                        self.facts.nil,
+                        [factors, patches, control_points],
+                    ),
                     [self.alpha_test, self.viewport_count as u32],
                     (&self.moved, &self.shadow_slots, &self.pass),
                     state,
@@ -3194,6 +3625,7 @@ impl RenderCommandEncoder {
                         Call::Patches {
                             patch_start,
                             patch_count,
+                            ..
                         },
                         _,
                     ) => device.cmd_draw(
@@ -3272,7 +3704,7 @@ impl RenderCommandEncoder {
                                 let at = *preprocess + shape.part_stride() * part as u64;
                                 let generated = crate::dgc::CommandsInfo::new(
                                     &info,
-                                    shape.layout.handle(),
+                                    (shape.layout.handle(), buffer.draw().stages()),
                                     (stream, size),
                                     (at, shape.preprocess_size()),
                                     (count, counted),
@@ -3309,9 +3741,12 @@ impl RenderCommandEncoder {
         Ok(())
     }
 
-    /// `executeCommandsInBuffer:withRange:`: commands `range` of `buffer`, drawn as triangles with
-    /// the encoder's pipeline state and every render state it set, each command with the buffers
-    /// its encoding bound (the command buffer keeps `buffer`'s records until it retires): one
+    /// `executeCommandsInBuffer:withRange:`: commands `range` of `buffer`, drawn as triangles, or,
+    /// for a buffer of patch draws, as patches (each one vertex of the state's patch list, as
+    /// [`draw_patches`](Self::draw_patches) draws them, its factors and patch indices read at the
+    /// addresses the command holds, unchecked), with the encoder's pipeline state and every
+    /// render state it set, each command with the buffers its encoding bound (the command buffer
+    /// keeps `buffer`'s records until it retires): one
     /// `vkCmdExecuteGeneratedCommandsEXT` for each part from the range's first, in order, a part
     /// the most commands whose preprocess bytes (`vkGetGeneratedCommandsMemoryRequirementsEXT`)
     /// stay at or under 2 MiB, each command a sequence of the content's command layout
@@ -3325,7 +3760,10 @@ impl RenderCommandEncoder {
     ///
     /// Err: [`Refusal::NoPipeline`]; [`Refusal::OtherDevice`]; [`Refusal::CommandRange`] for a
     /// range past the buffer's commands; [`Refusal::PatchDraw`] for a state whose vertex function
-    /// is post-tessellation; [`Gap::IndirectCommandBuffers`] of
+    /// is post-tessellation with a buffer of other draws, or is not with a buffer of patch draws;
+    /// [`Refusal::PatchDrawWithIndexType`] for patch draws with a state of a control-point index
+    /// type, [`Refusal::IndexedPatchDrawWithoutIndexType`] for indexed patch draws with a state of
+    /// none; [`Gap::IndirectCommandBuffers`] of
     /// [`IndirectCommandsKind::UnflaggedState`] for a state made without
     /// `supportIndirectCommandBuffers`, of [`IndirectCommandsKind::Tokens`] for one whose slots
     /// take more tokens than the device does, of [`IndirectCommandsKind::DrawInput`] for one that
@@ -3349,7 +3787,7 @@ impl RenderCommandEncoder {
             range: None,
             counts: 0,
         };
-        self.draw(primitives(PrimitiveType::Triangle), call, Some([1, 0]))
+        self.draw(executed_topology(buffer), call, Some([1, 0]))
     }
 
     /// `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:`: the commands of `buffer` in
@@ -3404,7 +3842,7 @@ impl RenderCommandEncoder {
             range: Some((range_buffer, offset)),
             counts,
         };
-        self.draw(primitives(PrimitiveType::Triangle), call, Some([1, 0]))
+        self.draw(executed_topology(buffer), call, Some([1, 0]))
     }
 
     /// The part of an execution of `buffer`'s commands with the encoder's pipeline state
@@ -3412,11 +3850,11 @@ impl RenderCommandEncoder {
     ///
     /// Err: as [`execute_commands_in_buffer`](Self::execute_commands_in_buffer) for the state.
     pub(crate) fn execution_part(&self, buffer: &IndirectCommandBuffer) -> Result<u32, Error> {
-        let Some(state) = &self.pipeline else {
+        let Some(state) = &self.base else {
             return Err(Error::Refused(Refusal::NoPipeline));
         };
         let compiled = &state.inner.compiled;
-        if compiled.draws.patches {
+        if compiled.draws.patches != buffer.draw().patches() {
             return Err(Error::Refused(Refusal::PatchDraw));
         }
         let Some(indirect) = &self.core.indirect else {
@@ -3424,10 +3862,20 @@ impl RenderCommandEncoder {
                 kind: IndirectCommandsKind::Extension,
             }));
         };
-        let (topology, _) = primitives(PrimitiveType::Triangle);
-        let pipeline = compiled.pipeline(topology, self.raster)?;
-        let made = (&**compiled, self.raster, pipeline);
-        let shape = indirect.shape(&self.core, made, buffer.layout(), buffer.size())?;
+        let (topology, _) = executed_topology(buffer);
+        let tables = &self.tables;
+        let words = compiled.binds_words(|table, slot| {
+            tables[table]
+                .texture(slot)
+                .is_some_and(|t| t.held_as_words())
+        });
+        let pipeline = compiled.pipeline(topology, self.raster, words)?;
+        let shape = indirect.shape(
+            &self.core,
+            (&**compiled, pipeline),
+            (buffer.layout(), buffer.draw()),
+            buffer.size(),
+        )?;
         Ok(shape.part)
     }
 
@@ -3501,7 +3949,18 @@ impl RenderCommandEncoder {
                 continue;
             };
             let hazard = texture.hazard_id();
-            let mut rendered = (self.pass.targets()).filter(|t| t.texture.hazard_id() == hazard);
+            let shared = || (self.pass.targets()).filter(move |t| t.texture.hazard_id() == hazard);
+            // A plane the pass renders in its stand-in (`crate::pass::StandIn`) holds what the
+            // pass rendered only at its end: a read of that plane through a texture is refused. A
+            // read of another of the surface's planes (which share one hazard id) does not reach
+            // what the stand-in renders.
+            let image = (!texture.texels()).then(|| texture.image());
+            if (shared().filter_map(|t| t.stand_in.as_ref())).any(|s| Some(s.plane) == image) {
+                return Err(Error::Unsupported(Gap::Draw {
+                    kind: DrawKind::AttachmentRead,
+                }));
+            }
+            let mut rendered = shared().filter(|t| t.stand_in.is_none());
             let Some(target) = rendered.next() else {
                 continue;
             };
@@ -3557,9 +4016,11 @@ impl RenderCommandEncoder {
         }
         // Each colour attachment the fragment function reads (`[[color(n)]]`), through its
         // texture's second element at the fragment's own pixel: a 2D texture (a 2D multisample
-        // one in a multisampled pass) whose first level and layer the pass renders, which a shader
-        // reaches and the device reads attachments through, and whose image no other attachment
-        // of the pass shares (a surface's planes share one hazard id).
+        // one in a multisampled pass), or a 2D array texture (a multisampled one) the function
+        // fetches at layer 0 (`Draws::arrays`) where the pass renders one layer, whose first level
+        // and layer the pass renders, which a shader reaches and the device reads attachments
+        // through, and whose image no other attachment of the pass shares (a surface's planes
+        // share one hazard id).
         for &color in &draws.fetched {
             let fetched = || {
                 Err(Error::Unsupported(Gap::Draw {
@@ -3573,12 +4034,17 @@ impl RenderCommandEncoder {
             let texture = &target.texture;
             let a = &target.attachment;
             let hazard = texture.hazard_id();
-            let shaped = matches!(
-                texture.descriptor().texture_type,
-                crate::TextureType::Type2D | crate::TextureType::Type2DMultisample
-            );
+            let arrayed = draws.arrays & 1 << color != 0;
+            let shaped = match texture.descriptor().texture_type {
+                crate::TextureType::Type2D | crate::TextureType::Type2DMultisample => !arrayed,
+                crate::TextureType::Type2DArray | crate::TextureType::Type2DMultisampleArray => {
+                    arrayed && a.layers == 1
+                }
+                _ => false,
+            };
             let readable = core.attachment_reads
                 && shaped
+                && target.stand_in.is_none()
                 && texture.attachment_reads()
                 && texture.base() == [a.level, a.layer]
                 && texture.second_resource_id().index != 0
@@ -3624,18 +4090,19 @@ impl RenderCommandEncoder {
     /// hold copied; then the copies it needs first, its textures over a buffer in an image of
     /// their own (`crate::over`), where `overs`, and the textures over a Managed buffer's device
     /// copy it reaches (`crate::over::ManagedOvers`), each recorded between the rendering's end
-    /// and its new beginning. `index` is its index buffer and its indirect arguments' buffer, an
-    /// execution's range buffer among them; a patch draw reads the tessellation factor buffer as
-    /// such. An execution's (`commands`) reaches memory outside its resources through its
-    /// commands' slots.
+    /// and its new beginning. `index` is its index buffer, its indirect arguments' buffer, an
+    /// execution's range buffer among them, and a patch draw's patch and control-point index
+    /// buffers; a patch draw reads the tessellation factor buffer as such, but for an execution
+    /// (`commands`), whose commands carry their own factors' addresses. An execution reaches
+    /// memory outside its resources through its commands' slots.
     fn draw_reaches(
         &mut self,
         reads: Option<AttachmentReads>,
-        index: [Option<&Buffer>; 2],
+        index: [Option<&Buffer>; 4],
         overs: bool,
         commands: bool,
     ) -> Result<(), Error> {
-        if self.results.counting() && self.ends_rendering(reads.as_ref(), index, overs) {
+        if self.results.counting() && self.ends_rendering(reads.as_ref(), index, overs, commands) {
             return Err(self.interrupt_refused());
         }
         match reads {
@@ -3669,7 +4136,7 @@ impl RenderCommandEncoder {
         let draws = &state.inner.compiled.draws;
         let tables = &self.tables;
         let factors = (self.factors.as_ref())
-            .filter(|_| draws.patches)
+            .filter(|_| draws.patches && !commands)
             .map(|(buffer, _)| &**buffer);
         let building = (self.building.as_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
@@ -3786,12 +4253,14 @@ impl RenderCommandEncoder {
     /// moves an image to the feedback layout, pays the barrier owed before an attachment read, or
     /// reads what an attachment's shadow does not hold; and, not looking at whether a copy is
     /// owed, where it looks at textures over a buffer in an image of their own (`overs`), or
-    /// reaches a Managed buffer with textures over its device copy.
+    /// reaches a Managed buffer with textures over its device copy; an execution's (`commands`)
+    /// reads no tessellation factor buffer of the encoder's.
     fn ends_rendering(
         &self,
         reads: Option<&AttachmentReads>,
-        index: [Option<&Buffer>; 2],
+        index: [Option<&Buffer>; 4],
         overs: bool,
+        commands: bool,
     ) -> bool {
         if overs {
             return true;
@@ -3817,7 +4286,7 @@ impl RenderCommandEncoder {
         let tables = &self.tables;
         let managed = |buffer: &Arc<BufferInner>| buffer.managed_overs().is_some();
         let factors = (self.factors.as_ref())
-            .filter(|_| draws.patches)
+            .filter(|_| draws.patches && !commands)
             .map(|(buffer, _)| &**buffer);
         (draws.buffers.iter())
             .filter_map(|&(table, slot, _)| tables[table].buffer(slot))
@@ -3930,6 +4399,15 @@ impl RenderCommandEncoder {
                 device.cmd_set_primitive_restart_enable(command, restart);
                 self.topology = Some((topology, restart));
             }
+            // A pass's own sample locations, once, before its first draw: the dynamic state of
+            // every pipeline its draws take (`Raster::positions`), which no other pipeline's bind
+            // disturbs between them. The command buffer records on a device that enabled the
+            // extension, as the pass's positions are there.
+            if let Some(positions) =
+                (self.pass.positions.as_ref()).filter(|_| dirty & LOCATIONS != 0)
+            {
+                positions.record(command);
+            }
         }
     }
 
@@ -4029,6 +4507,15 @@ impl RenderCommandEncoder {
                     .map(|r| r.barrier(r.layout, r.attachment.home)),
             );
         }
+        // Each stand-in the pass stores from moves to the transfer source layout, for its copy
+        // into the plane.
+        let out = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        let attachment = vk::ImageLayout::ATTACHMENT_OPTIMAL;
+        back.extend(
+            (self.pass.stand_ins())
+                .filter(|s| s.copy_out)
+                .map(|s| s.barrier(attachment, out)),
+        );
         let device = &core.device;
         // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
         // into while the encoder holds it, and keeps the query's pool until it retires.
@@ -4085,6 +4572,27 @@ impl RenderCommandEncoder {
                 device.cmd_copy_image_to_buffer(self.command, image, source, copy.buffer, &[region])
             };
             (core.counters).resolve_copied(u64::from(width) * u64::from(height) * copy.texel);
+            building.owe_pass();
+        }
+        // Each stand-in the pass stores from copies its render area into the plane, after the
+        // barrier that moved it: a copy Metal does not make. The barrier that orders the copy
+        // before later commands is owed.
+        for s in self.pass.stand_ins().filter(|s| s.copy_out) {
+            // SAFETY: the command buffer records outside any rendering and keeps the plane's
+            // texture, which holds the stand-in, until it retires; the stand-in is in the
+            // transfer source layout and the plane in its home layout, general; the region, the
+            // render area, lies in both, which are of one format.
+            unsafe {
+                device.cmd_copy_image(
+                    self.command,
+                    s.image,
+                    out,
+                    s.plane,
+                    vk::ImageLayout::GENERAL,
+                    &[s.region(self.pass.reach, false)],
+                )
+            };
+            (core.counters).plane_copied(false, s.bytes(self.pass.reach));
             building.owe_pass();
         }
         self.command_buffer.close_encoder(building);
@@ -4191,9 +4699,73 @@ unsafe fn record_reference(device: &ash::Device, command: vk::CommandBuffer, ref
 }
 
 /// The topology of a draw of `primitive_type`, and whether it restarts strips.
+/// A patch draw's patch index buffer and control-point index buffer, each with its offset, as
+/// Metal's validation takes them for a state of the control-point index type `index_type`: a
+/// control-point index buffer where the type is not `None` and none where it is, a patch index
+/// buffer's offset a multiple of 4, and a control-point index buffer's a multiple of the index
+/// size. Each is the device's, its indices at such a multiple of its allocation.
+fn patch_reads<'a>(
+    core: &Arc<Core>,
+    reads: PatchReads<'a>,
+    index_type: TessellationControlPointIndexType,
+) -> Result<[Option<(&'a Buffer, u64)>; 2], Error> {
+    let index_size = match (index_type, reads.control_points) {
+        (TessellationControlPointIndexType::None, None) => 0,
+        (TessellationControlPointIndexType::None, Some(_)) => {
+            return Err(Error::Refused(Refusal::IndexedPatchDrawWithoutIndexType));
+        }
+        (index_type, None) => {
+            return Err(Error::Refused(Refusal::PatchDrawWithIndexType {
+                index_type,
+            }));
+        }
+        (TessellationControlPointIndexType::UInt16, Some(_)) => 2,
+        (_, Some(_)) => 4,
+    };
+    if let Some((_, offset)) = reads.patches {
+        if offset % 4 != 0 {
+            return Err(Error::Refused(Refusal::PatchIndexBufferOffset { offset }));
+        }
+    }
+    if let Some((_, offset)) = reads.control_points {
+        if offset % index_size != 0 {
+            return Err(Error::Refused(Refusal::ControlPointIndexBufferOffset {
+                offset,
+                index_size,
+            }));
+        }
+    }
+    let sized = [
+        reads.patches.map(|(buffer, offset)| (buffer, offset, 4)),
+        (reads.control_points).map(|(buffer, offset)| (buffer, offset, index_size)),
+    ];
+    for (buffer, offset, size) in sized.into_iter().flatten() {
+        if !buffer.is_of(core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        let place = buffer.device_range().1 + offset;
+        if !place.is_multiple_of(size) {
+            return Err(Error::Refused(Refusal::ArgumentPlace {
+                place,
+                alignment: size,
+            }));
+        }
+    }
+    Ok([reads.patches, reads.control_points])
+}
+
 fn primitives(primitive_type: PrimitiveType) -> (vk::PrimitiveTopology, bool) {
     let (topology, restart) = input_assembly(primitive_type);
     (vk::PrimitiveTopology::from_raw(topology.as_raw()), restart)
+}
+
+/// The topology an execution of `buffer`'s commands draws: a patch list for patch draws of
+/// either kind, each patch one vertex, else triangles.
+fn executed_topology(buffer: &IndirectCommandBuffer) -> (vk::PrimitiveTopology, bool) {
+    match buffer.draw().patches() {
+        true => (vk::PrimitiveTopology::PATCH_LIST, false),
+        false => primitives(PrimitiveType::Triangle),
+    }
 }
 
 /// Fills `push`, the push bytes of a draw of `state`, and `blocks`, each function's parameter
@@ -4203,10 +4775,16 @@ fn primitives(primitive_type: PrimitiveType) -> (vk::PrimitiveTopology, bool) {
 /// image the pass `moved` to the feedback layout reads through its second element in that layout,
 /// and one in `shadow_slots`, which reads a shadow, through its second element, the shadow's; a
 /// colour attachment of `pass` the fragment function reads is read through its texture's second
-/// element; the alpha test's code and the encoder's viewport count are the encoder's.
+/// element; the alpha test's code and the encoder's viewport count are the encoder's; a patch
+/// draw's addresses are those of its tessellation factors, its patch indices and its control-point
+/// indices, `[factors, patches, control_points]`, each 0 where it has none.
 fn fill_push(
     (push, blocks): (&mut Vec<u8>, &mut [Vec<u8>; 2]),
-    (tables, (nil, zero, whole), factors): (&[Tables; 2], (u64, u64, u64), u64),
+    (tables, (nil, zero, whole), [factors, patches, control_points]): (
+        &[Tables; 2],
+        (u64, u64, u64),
+        [u64; 3],
+    ),
     [alpha_test, viewports]: [u32; 2],
     (moved, shadow_slots, pass): (&[Moved], &[(usize, u32)], &Pass),
     state: &RenderPipelineState,
@@ -4281,6 +4859,10 @@ fn fill_push(
             FieldValue::TessellationFactors => {
                 bytes[at..at + 8].copy_from_slice(&factors.to_le_bytes());
             }
+            FieldValue::PatchIndices => bytes[at..at + 8].copy_from_slice(&patches.to_le_bytes()),
+            FieldValue::ControlPointIndices => {
+                bytes[at..at + 8].copy_from_slice(&control_points.to_le_bytes());
+            }
             FieldValue::AlphaTestReference => {
                 bytes[at..at + 4].copy_from_slice(&alpha_test.to_le_bytes());
             }
@@ -4306,6 +4888,7 @@ fn fill_push(
             // at its address.
             FieldValue::DispatchRegion
             | FieldValue::StageInRegion
+            | FieldValue::StageInStride(_)
             | FieldValue::PrivateArena
             | FieldValue::BindOffset { .. } => {}
         }
@@ -4441,7 +5024,9 @@ fn slot(index: u32) -> Result<usize, Error> {
 }
 
 /// The Vulkan viewport of `v`: its height negated, from `y + height`, so the draw follows Metal's
-/// clip space; a viewport of no width or height takes one pixel, behind an empty scissor.
+/// clip space; a viewport of no width or height takes one pixel, behind an empty scissor. Its
+/// depths are cut to `[0, 1]`, as Vulkan takes them: a range past it is drawn through only where
+/// nothing reads the depth (`RenderCommandEncoder::draws_refused`).
 pub(crate) fn vk_viewport(v: &Viewport) -> vk::Viewport {
     let width = if v.width == 0.0 { 1.0 } else { v.width };
     let height = if v.height == 0.0 { 1.0 } else { v.height };
@@ -4450,8 +5035,8 @@ pub(crate) fn vk_viewport(v: &Viewport) -> vk::Viewport {
         y: (v.origin_y + height) as f32,
         width: width as f32,
         height: (-height) as f32,
-        min_depth: v.znear as f32,
-        max_depth: v.zfar as f32,
+        min_depth: v.znear.clamp(0.0, 1.0) as f32,
+        max_depth: v.zfar.clamp(0.0, 1.0) as f32,
     }
 }
 

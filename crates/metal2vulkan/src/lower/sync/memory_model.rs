@@ -30,16 +30,19 @@
 //!   decoration covers every shared resource, not only the ones the coherent accesses reach: a
 //!   stronger guarantee than Metal's default threadgroup coherence, which Metal permits. A
 //!   coherent access through a device address has no variable to decorate, so it needs the Vulkan
-//!   model on every profile.
+//!   model on every profile: through a wide pointer it selects the model itself, and a function
+//!   whose coherent accesses took the `GLSL450` form and that reaches a slot at its device address
+//!   selects it once the slots are placed ([`finish_coherent_slots`]); a device without
+//!   `vulkanMemoryModel` and its device scope refuses both, naming the feature.
 //! - **Accesses under the Vulkan model** ([`coherence`]). The model orders only `NonPrivatePointer`
 //!   accesses between invocations, so every ordinary word access of shared memory (buffer views,
 //!   device addresses, the threadgroup arena) carries it, keeping the ordering barriers give it
 //!   under `GLSL450`; a coherent access adds `MakePointerAvailable` (a store) or
 //!   `MakePointerVisible` (a load) at `Device` scope, which is why the model also needs the device
-//!   scope. A storage-image access takes the texel operands of the same coherence
-//!   ([`Coherence::texel`]). Outside an interlocked body, a function with a storage image (a
-//!   storage slot's, a staged attachment's, or a heap storage class's) and a coherent access is not
-//!   implemented: its `NonPrivateTexel` accesses are not measured.
+//!   scope. A storage-image read or write (a storage slot's, a staged attachment's, or a heap
+//!   storage class's) takes the texel operands of the same coherence ([`Coherence::texel`]):
+//!   `NonPrivateTexel`, which a barrier orders with other invocations' accesses as under
+//!   `GLSL450`; the runtime's `coherent_texels` test measures one such handoff on each device.
 //! - **An interlocked body**: every access of memory another invocation may write is made available
 //!   and visible at `Device` scope, which is what a fragment-interlock critical section orders
 //!   (`VK_EXT_fragment_shader_interlock`: only coherent accesses inside it are ordered with the
@@ -49,7 +52,7 @@
 //!   device-address, and storage-image access carries `MakePointer*`/`MakeTexel*` at `Device`
 //!   scope ([`coherence`]). A body that reaches memory through a device address (a slot lowered
 //!   to its device address, or a wide pointer), which no decoration covers, selects the Vulkan
-//!   model once the slots are placed ([`finish_interlock`]); a device without
+//!   model once the slots are placed ([`finish_coherent_slots`]); a device without
 //!   `vulkanMemoryModel` and its device scope refuses it, naming the feature.
 //! - **Requirements** ([`finish`], [`check`]). The Vulkan model needs `vulkanMemoryModel`; under
 //!   it, every `Device`-scope operation (a device fence, a device atomic, and the two relaxed
@@ -63,8 +66,9 @@
 //!   `Device` scope (the widest scope of one logical device, as for Metal's legacy all-devices
 //!   fence) over every memory a stage can reach (`UniformMemory`, `ImageMemory`, and
 //!   `WorkgroupMemory` in a kernel), with the ordering mapped as `air.atomic.fence`'s (`seq_cst`
-//!   is `AcquireRelease`, and a `seq_cst` fence is also ordered with the command buffer's other
-//!   sequentially consistent fences, `barrier::seq_cst_order`). `unordered` and `monotonic` are
+//!   is `AcquireRelease`, and a `seq_cst` fence also adds to the device's fence word,
+//!   `barrier::total_order`).
+//!   `unordered` and `monotonic` are
 //!   not fence orderings in LLVM and never decode here; a relaxed ordering would emit nothing.
 
 use crate::air::intrinsics::MemFlags;
@@ -87,13 +91,13 @@ use std::borrow::Cow;
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemoryModelStrategy {
-    /// A system-scope LLVM `fence`: `OpMemoryBarrier(Device, order | memories)`; a `seq_cst` one
-    /// is also ordered with the command buffer's other sequentially consistent fences
-    /// (`barrier::seq_cst_order`).
+    /// A system-scope LLVM `fence`: `OpMemoryBarrier(Device, order | memories)`, and for a
+    /// `seq_cst` one (`total`) the add to the device's fence word after it
+    /// (`barrier::total_order`).
     Fence {
         flags: MemFlags,
         order: MemoryOrder,
-        seq_cst: bool,
+        total: bool,
     },
     /// A single-thread fence: nothing is emitted.
     NoFence,
@@ -102,7 +106,6 @@ pub enum MemoryModelStrategy {
 impl FamilyStrategy for MemoryModelStrategy {
     fn name(&self, _: &FamilyPlans) -> Cow<'static, str> {
         Cow::Borrowed(match self {
-            MemoryModelStrategy::Fence { seq_cst: true, .. } => "memory_model.fence.seq_cst",
             MemoryModelStrategy::Fence { .. } => "memory_model.fence",
             MemoryModelStrategy::NoFence => "memory_model.fence.none",
         })
@@ -110,10 +113,9 @@ impl FamilyStrategy for MemoryModelStrategy {
 
     fn words(&self) -> u32 {
         match self {
-            // The instruction and its scope and semantics constants; a sequentially consistent
-            // one's status word address and atomic.
-            MemoryModelStrategy::Fence { seq_cst, .. } => {
-                12 + barrier::SEQ_CST_WORDS * u32::from(*seq_cst)
+            // The instruction and its scope and semantics constants, and a `seq_cst` fence's add.
+            MemoryModelStrategy::Fence { total, .. } => {
+                12 + barrier::TOTAL_ORDER_WORDS * u32::from(*total)
             }
             MemoryModelStrategy::NoFence => 0,
         }
@@ -232,41 +234,29 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     {
         note_device_scope(cx);
     }
-    // Outside an interlocked body, storage-image accesses under the Vulkan model are not
-    // implemented (module docs), nor beside coherent accesses in their `GLSL450` form, so that a
-    // function's outcome does not hang on which form the profile takes. A heap storage class is
-    // no per-stage descriptor, so it is asked of the texture family.
-    let storage_images =
-        cx.descriptors.storage_images > 0 || cx.families.texture.heap_storage_images();
-    let model = &cx.families.memory_model;
-    if (model.model == BarrierModel::Vulkan || model.coherent_resources)
-        && storage_images
-        && !interlocked(&cx.families)
-    {
-        return Err(not_implemented());
-    }
     check(&cx.families.memory_model, cx.profile)
 }
 
-/// Complete an interlocked body's model once its slots are placed (`slots`): a body that reaches
-/// memory through a device address (a slot lowered to its device address, or a wide pointer through
-/// the root table) selects the Vulkan model, whose per-access operands make those accesses
-/// coherent; `GLSL450` has no decoration for them.
-pub fn finish_interlock(cx: &mut SelectCx<'_>, slots: &[Option<SlotChoice>]) -> Result<(), Error> {
-    if !interlocked(&cx.families) || cx.families.memory_model.model == BarrierModel::Vulkan {
+/// Complete the model of an interlocked body, or of a function whose coherent accesses took the
+/// `GLSL450` form, once its slots are placed (`slots`): one that reaches memory through a device
+/// address (a slot lowered to its device address) selects the Vulkan model, whose per-access
+/// operands make those accesses coherent; `GLSL450` has no decoration for them. A device without
+/// `vulkanMemoryModel` and its device scope refuses it ([`check`]).
+pub fn finish_coherent_slots(
+    cx: &mut SelectCx<'_>,
+    slots: &[Option<SlotChoice>],
+) -> Result<(), Error> {
+    let model = &cx.families.memory_model;
+    let coherent = interlocked(&cx.families) || model.coherent_resources;
+    if !coherent || model.model == BarrierModel::Vulkan {
         return Ok(());
     }
-    let addressed = cx.families.access.dynamic.used
-        || slots.iter().flatten().any(|s| s.form == BufferForm::Psb);
+    let addressed = slots.iter().flatten().any(|s| s.form == BufferForm::Psb);
     if !addressed {
         return Ok(());
     }
     require_vulkan(cx);
     check(&cx.families.memory_model, cx.profile)
-}
-
-fn not_implemented() -> Error {
-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::MemoryModel)).into()
 }
 
 /// The memory-model family's module-scope objects (none: the serializer derives the
@@ -317,12 +307,11 @@ pub fn select(
         SyncScope::SingleThread => Ok(MemoryModelStrategy::NoFence),
         SyncScope::System => {
             note_device_scope(cx);
-            let seq_cst = a.ordering == Ordering::SeqCst;
-            if seq_cst {
-                barrier::require_seq_cst(cx)?;
+            let total = a.ordering == Ordering::SeqCst;
+            if total {
+                barrier::total_order(cx);
             }
             Ok(MemoryModelStrategy::Fence {
-                seq_cst,
                 flags: MemFlags {
                     device: true,
                     threadgroup: cx.stage.has_workgroup(),
@@ -331,6 +320,7 @@ pub fn select(
                     object_data: false,
                 },
                 order,
+                total,
             })
         }
     }
@@ -347,14 +337,14 @@ pub fn emit(
         MemoryModelStrategy::Fence {
             flags,
             order,
-            seq_cst,
+            total,
         } => {
             let sem: Semantics = barrier::semantics(*flags, *order, barrier::memory_model(cx.plan));
             fb.memory_barrier(Scope::Device, sem)?;
-            match seq_cst {
-                true => barrier::seq_cst_order(cx, fb, Scope::Device, *flags),
-                false => Ok(()),
+            if *total {
+                barrier::add_to_fence_word(cx, fb, sem)?;
             }
+            Ok(())
         }
         MemoryModelStrategy::NoFence => Ok(()),
     }

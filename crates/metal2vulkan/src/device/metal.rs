@@ -2,7 +2,7 @@
 //! drives translation.
 
 use crate::device::description::AllocationLimits;
-use crate::device::profile::{BufferAccess, DeviceProfile};
+use crate::device::profile::DeviceProfile;
 use crate::device::requirements::{FormatUsage, VkFeature};
 use crate::device::subgroup::{tier, OpBits, SimdClass};
 use crate::error::{Capability, Feature, Unsupported};
@@ -29,8 +29,8 @@ pub struct MetalDeviceProperties {
     /// whose simdgroups are emulated takes scratch beside them, which its pipeline's
     /// `max_total_threads_per_threadgroup` accounts for. Capped by an Apple GPU's 32 KiB.
     pub max_threadgroup_memory_length: u32,
-    /// `Tier2` when buffer pointers (Profile A) and texture/sampler handles (descriptor indexing)
-    /// are both available; `Tier1` (inline constants and statically rooted buffers) otherwise.
+    /// `Tier2` when texture and sampler handles (descriptor indexing) are available; `Tier1`
+    /// (inline constants and statically rooted buffers) otherwise.
     pub argument_buffers_tier: ArgumentBuffersTier,
     /// `Tier1` when every Metal read-write tier-1 format (`R32Float`, `R32Uint`, `R32Sint`) has a
     /// storage-image choice, `Tier2` when every tier-2 format has one as well (on Vulkan 1.2 the
@@ -38,10 +38,11 @@ pub struct MetalDeviceProperties {
     /// that reports their storage images anyway; formatless access alone is not enough), else
     /// `None`.
     pub read_write_texture_tier: ReadWriteTextureTier,
-    /// The largest buffer a shader can address: `maxStorageBufferRange` in Profile F (larger
-    /// windows are refused at plan time); the allocation limit in Profile A.
+    /// The largest buffer a shader can address: the device's allocation limit
+    /// (`maxBufferSize` where it states one, within `maxMemoryAllocationSize`).
     pub max_buffer_length: u64,
-    /// Sample counts usable for both color and depth attachments, of an Apple GPU's 1, 2 and 4.
+    /// Sample counts usable for color, depth and stencil attachments alike, of the 1, 2, 4 and 8
+    /// a Mac's Metal renders (8 on a Mac's AMD GPU and on Apple10, not on Apple9).
     pub raster_sample_counts: vk::SampleCountFlags,
     /// Per-stage simd feasibility. A kernel's simdgroups that no subgroup tier runs are emulated,
     /// for operations in workgroup-uniform control flow.
@@ -64,22 +65,27 @@ pub struct MetalDeviceProperties {
 /// own limit, so no vendor's driver offers a guest more than an Apple GPU does, as
 /// `isDepth24Stencil8PixelFormatSupported` answers Apple's no everywhere.
 pub(crate) mod apple_gpu {
-    use crate::vk::SampleCountFlags;
-
     /// `maxThreadsPerThreadgroup` on each axis and `maxTotalThreadsPerThreadgroup`: "Maximum
     /// threads per threadgroup", 1024 from Apple4.
     pub(crate) const MAX_THREADS_PER_THREADGROUP: u32 = 1024;
     /// `maxThreadgroupMemoryLength`: "Maximum total threadgroup memory allocation", 32 KiB from
     /// Apple4.
     pub(crate) const MAX_THREADGROUP_MEMORY_LENGTH: u32 = 32 * 1024;
-    /// `supportsTextureSampleCount:` answers yes for 1, 2 and 4: "Maximum sample count in render
-    /// passes with MSAA" is 4 to Apple9 (8 from Apple10).
-    pub(crate) const TEXTURE_SAMPLE_COUNTS: SampleCountFlags = SampleCountFlags::COUNT_1
-        .union(SampleCountFlags::COUNT_2)
-        .union(SampleCountFlags::COUNT_4);
     /// "Maximum 2D texture width and height": 16384 from Apple3 (32768 from Apple10).
     pub(crate) const MAX_TEXTURE_DIMENSION_2D: u32 = 16_384;
 }
+
+/// The sample counts `supportsTextureSampleCount:` may answer yes for, where the device renders
+/// them into a color, a depth and a stencil attachment: 1, 2, 4 and 8. A Mac's AMD GPU answers yes
+/// for each (an AMD Radeon Pro 5300M under macOS 26.7.1: yes for 1, 2, 4 and 8, no for 16; job
+/// 82204), as Apple10 does ("Maximum sample count in render passes with MSAA" is 8 from Apple10),
+/// where the Apple9 GPUs the runtime otherwise answers as take 1, 2 and 4 alone (an Apple M3 Max
+/// under macOS 27.0.1: yes for 1, 2 and 4, no for 3, 5, 8, 16 and 32; job 82550). Neither Mac
+/// answers yes for 16.
+pub(crate) const TEXTURE_SAMPLE_COUNTS: vk::SampleCountFlags = vk::SampleCountFlags::COUNT_1
+    .union(vk::SampleCountFlags::COUNT_2)
+    .union(vk::SampleCountFlags::COUNT_4)
+    .union(vk::SampleCountFlags::COUNT_8);
 
 /// Metal's read-write tier-1 formats.
 pub const READ_WRITE_TIER1_FORMATS: &[PixelFormat] = &[
@@ -171,8 +177,7 @@ impl MetalDeviceProperties {
             .min(apple_gpu::MAX_THREADS_PER_THREADGROUP);
         let per_axis = [threads; 3];
         let d = &f.descriptors;
-        let argument_buffers_tier = if f.buffer_access == BufferAccess::Addressed
-            && d.runtime_descriptor_array
+        let argument_buffers_tier = if d.runtime_descriptor_array
             && d.partially_bound
             && d.update_after_bind_sampled_image
             && d.update_after_bind_storage_image
@@ -182,12 +187,9 @@ impl MetalDeviceProperties {
             ArgumentBuffersTier::Tier1
         };
         let read_write_texture_tier = read_write_texture_tier(profile);
-        let max_buffer_length = match f.buffer_access {
-            BufferAccess::Floor => u64::from(l.max_storage_buffer_range),
-            _ => match allocation.max_buffer_size {
-                0 => allocation.max_memory_allocation_size,
-                cap => cap.min(allocation.max_memory_allocation_size),
-            },
+        let max_buffer_length = match allocation.max_buffer_size {
+            0 => allocation.max_memory_allocation_size,
+            cap => cap.min(allocation.max_memory_allocation_size),
         };
         let stage = |s: Stage| {
             let mut cross_lane = OpBits::NONE;
@@ -215,7 +217,8 @@ impl MetalDeviceProperties {
             max_buffer_length,
             raster_sample_counts: l.framebuffer_color_sample_counts
                 & l.framebuffer_depth_sample_counts
-                & apple_gpu::TEXTURE_SAMPLE_COUNTS,
+                & l.framebuffer_stencil_sample_counts
+                & TEXTURE_SAMPLE_COUNTS,
             simd: SimdSupport {
                 vertex: stage(Stage::Vertex),
                 fragment: stage(Stage::Fragment),
@@ -242,17 +245,10 @@ fn unsupported_features(profile: &DeviceProfile) -> Vec<Unsupported> {
     let f = profile.fields();
     let feature = Capability::Feature;
     let mut out = Vec::new();
-    // 64-bit integer arithmetic needs no `shaderInt64`: it is held as two words.
     if !f.leaf.float64 {
         out.push(Unsupported::needs(
             Feature::Float64Arithmetic,
             feature(VkFeature::ShaderFloat64),
-        ));
-    }
-    if f.buffer_access == BufferAccess::Floor {
-        out.push(Unsupported::needs_any_of(
-            Feature::ArgumentBufferPointers,
-            vec![profile.addressed_needs()],
         ));
     }
     if !f.fragment.pixel_interlock {

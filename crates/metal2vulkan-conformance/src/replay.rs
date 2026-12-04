@@ -452,7 +452,9 @@ pub fn reads_opaque_black_border(spec: &crate::case::SamplerSpec) -> bool {
 /// - **maths**: the native-maths class (`native-transcendentals`, `native-division`, `native-fma`,
 ///   `native-dot`, `native-mix`, `native-min-max`, `native-nan-encoding`), the device's functions
 ///   and precision bounds (`device-transcendentals`, `device-arithmetic`), the device's denormals
-///   and NaN bits (`device-denormals`, `device-nan-encoding`), and the device's compiler's grouping
+///   and NaN bits (`device-denormals`, `device-nan-encoding`), the device's half denormals where
+///   it computes `half` under the 16-bit float controls without `DenormPreserve` for 16 bits, the
+///   one form built there (`device-half-denormals`), and the device's compiler's grouping
 ///   and fusion of the fast-math arithmetic the AIR's flags let it rewrite (`fast-math-rewrites`:
 ///   the module states each operation in the AIR's order and reproduces no grouping of Metal's);
 /// - **rounding**: the native-half class (`native-half-conversion`, `native-half-quantize`), and
@@ -477,8 +479,8 @@ pub fn reads_opaque_black_border(spec: &crate::case::SamplerSpec) -> bool {
 ///   visibility result (`device-occlusion-count`), announced by every such mode set.
 ///
 /// **What is not here**, and stays each case's to declare: a note of what the device **lacks**
-/// (`device-signed-zero-inf-nan`, `device-anisotropic-filter`, `device-point-size`,
-/// `restricted-depth-range`, `restricted-depth-upload`), of an emulation's own precision (`grad-from-bias`,
+/// (`device-signed-zero-inf-nan`, `device-point-size`, `restricted-depth-range`,
+/// `restricted-depth-upload`), of an emulation's own precision (`grad-from-bias`,
 /// `pixel-sampler-scaling`, `bicubic-filter-arithmetic`), of a Metal form not measured or not built
 /// (`blended-write-rounding`, `device-interpolation`, `reduction-order`), a native answer whose
 /// catalogue entry states the bound the cases that read it hold it to (the device's decode of a
@@ -505,6 +507,7 @@ pub const NATIVE_NOTES: &[crate::degradation::Degradation] = {
         D::DeviceTranscendentals,
         D::DeviceArithmetic,
         D::DeviceDenormals,
+        D::DeviceHalfDenormals,
         D::DeviceNanEncoding,
         D::FastMathRewrites,
         D::NativeHalfConversion,

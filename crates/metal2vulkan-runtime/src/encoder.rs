@@ -18,7 +18,7 @@ use crate::kept::{Handle, Lent, Uncounted};
 use crate::memory::BlockId;
 use crate::over::{self, Reached, Span};
 use crate::pipeline::{
-    address_word, Compiled, ComputePipelineState, FieldValue, Form, Interface, Kernel, Place,
+    address_word, Compiled, ComputePipelineState, FieldValue, Form, Interface, Kernel, Need, Place,
     VariantRefusal, Which, PUSH_STAGES, SQUARE,
 };
 use crate::record::Reach;
@@ -27,8 +27,9 @@ use crate::sampler::SamplerState;
 use crate::texture::{Region, StorageGap, Texture, TextureObject};
 use ash::vk;
 use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
+use metal2vulkan::metal::TextureUsage;
 use metal2vulkan::pipeline::{
-    grid_tile, nonuniform_region_bytes, region_bytes, DEEP_THREADGROUP, GRID_TILE_THREADS,
+    grid_tile, nonuniform_region_bytes, region_bytes, Stage, DEEP_THREADGROUP, GRID_TILE_THREADS,
 };
 use std::ops::BitOr;
 use std::sync::Arc;
@@ -98,7 +99,9 @@ pub enum Resource<'a> {
     IndirectCommandBuffer(&'a IndirectCommandBuffer),
 }
 
-/// What a buffer slot holds.
+/// What a buffer slot holds. A binding carries the stride its call bound it with, the low 32 bits
+/// of the `attributeStride` (0 for a plain bind), which a `[[stage_in]]` layout of
+/// `MTLBufferLayoutStrideDynamic` at the slot fetches at ([`FieldValue::StageInStride`]).
 #[derive(Clone, Default)]
 enum Slot {
     #[default]
@@ -106,9 +109,46 @@ enum Slot {
     Buffer {
         buffer: Lent<Buffer>,
         offset: u64,
+        stride: u32,
     },
-    /// Where a `set_bytes` copy lies in the parameter ring, and its length.
-    Bytes(Placed, u32),
+    /// Where a `set_bytes` copy lies in the parameter ring, its length, and its stride.
+    Bytes(Placed, u32, u32),
+}
+
+impl Slot {
+    /// The stride the slot's binding carries, 0 where nothing is bound.
+    fn stride(&self) -> u32 {
+        match self {
+            Slot::Buffer { stride, .. } | Slot::Bytes(_, _, stride) => *stride,
+            Slot::Empty => 0,
+        }
+    }
+}
+
+/// The stride a slot keeps of an `attributeStride` argument: its low 32 bits, as Metal's fetch
+/// reads it, so `MTLAttributeStrideStatic` (`u64::MAX`) is `2^32 - 1`.
+fn attribute_stride(stride: u64) -> u32 {
+    stride as u32
+}
+
+/// [`Refusal::TextureUsageAtSlot`] where a texture of `usage` (its usage as Metal answers it) is
+/// bound at texture slot `index`, which a function of `stage` uses, and lacks the usage `asked`
+/// that the function's access there asks (`crate::pipeline::slot_usage`). A dispatch and a draw
+/// check each texture their functions' slots reach before they record anything.
+pub(crate) fn check_usage(
+    stage: Stage,
+    index: u32,
+    asked: TextureUsage,
+    usage: TextureUsage,
+) -> Result<(), Error> {
+    match usage.contains(asked) {
+        true => Ok(()),
+        false => Err(Error::Refused(Refusal::TextureUsageAtSlot {
+            stage,
+            index,
+            usage,
+        })),
+    }
 }
 
 /// [`Refusal::BufferOffsetAlignment`] where `buffer`, bound at `offset` to buffer argument
@@ -322,6 +362,9 @@ pub(crate) enum Module {
     Partial,
     /// The emulated-SIMD-group variant.
     Emulated,
+    /// An observing kernel's partial-threadgroups variant on emulated SIMD groups, for a ragged
+    /// grid at a threadgroup that is not whole SIMD groups of its partial-threadgroups variant.
+    EmulatedPartial,
 }
 
 /// The last dispatch's module and workgroup size, and its `VkPipeline`.
@@ -331,6 +374,8 @@ struct Last {
     content: u64,
     module: Module,
     local: [u32; 3],
+    /// It is the module's words twin (`pipeline::Twins`).
+    words: bool,
     pipeline: vk::Pipeline,
 }
 
@@ -535,6 +580,8 @@ impl ComputeCommandEncoder {
 
     /// `setBuffer:offset:atIndex:` (`setBuffers:offsets:withRange:` is a loop of it). `None`
     /// unbinds the slot. The command buffer keeps the buffer, and so its block, until it retires.
+    /// The slot's stride is 0, as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) says.
     ///
     /// Err: [`Refusal::BufferIndex`] for an index of 31 or more; [`Refusal::OtherDevice`] for
     /// another device's buffer.
@@ -544,15 +591,57 @@ impl ComputeCommandEncoder {
         offset: u64,
         index: u32,
     ) -> Result<(), Error> {
+        self.bind_buffer(buffer, offset, 0, index)
+    }
+
+    /// `setBuffer:offset:attributeStride:atIndex:` (`setBuffers:offsets:attributeStrides:withRange:`
+    /// is a loop of it): `buffer` bound as [`set_buffer`](Self::set_buffer) binds it, with
+    /// `stride`, at which a kernel's `[[stage_in]]` layout of `MTLBufferLayoutStrideDynamic` whose
+    /// buffer index is `index` fetches its elements, pushed at each later dispatch. The slot keeps
+    /// the stride's low 32 bits, as Metal's fetch reads it: a stride past 32 bits reads as its
+    /// remainder modulo 2^32, and `MTLAttributeStrideStatic` (`u64::MAX`) as 2^32 - 1, which reads
+    /// the element at the bind offset and zeros past it. A layout of a fixed stride reads its own,
+    /// whatever the bind's, as Metal's does.
+    ///
+    /// Metal documents no answer for a plain bind of a slot a dynamic layout reads
+    /// (`setBuffer:offset:atIndex:`, `setBufferOffset:atIndex:` or `setBytes:length:atIndex:`).
+    /// The runtime reads a stride of 0 there, as an M3 Max on macOS 27.0.1 did: every element is
+    /// the one at the bind offset, and a plain bind clears the stride an earlier bind of the slot
+    /// set.
+    ///
+    /// Err: as [`set_buffer`](Self::set_buffer).
+    pub fn set_buffer_with_attribute_stride(
+        &mut self,
+        buffer: Option<&Buffer>,
+        offset: u64,
+        stride: u64,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.bind_buffer(buffer, offset, attribute_stride(stride), index)
+    }
+
+    /// Binds `buffer` at `offset` with `stride` at slot `index`
+    /// ([`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride)).
+    fn bind_buffer(
+        &mut self,
+        buffer: Option<&Buffer>,
+        offset: u64,
+        stride: u32,
+        index: u32,
+    ) -> Result<(), Error> {
         let slot = self.slot(index)?;
         let bound = match buffer {
             Some(buffer) => {
+                // The same buffer at the same offset changes no dispatch's facts, whatever its
+                // stride.
                 if let Slot::Buffer {
                     buffer: held,
                     offset: at,
-                } = &self.slots[slot]
+                    stride: kept,
+                } = &mut self.slots[slot]
                 {
                     if held.address() == buffer.address() && *at == offset {
+                        *kept = stride;
                         return Ok(());
                     }
                 }
@@ -565,6 +654,7 @@ impl ComputeCommandEncoder {
                     // buffer commits.
                     buffer: unsafe { building.lend_buffer(buffer) },
                     offset,
+                    stride,
                 }
             }
             None => Slot::Empty,
@@ -598,7 +688,9 @@ impl ComputeCommandEncoder {
     ///
     /// Err, binding nothing: [`Refusal::TextureArgumentIndex`] for an index of 128 or more;
     /// [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureWithoutIndex`]
-    /// for a texture shaders reach through its views alone.
+    /// for a texture shaders reach through its views alone. A texture whose usage lacks what the
+    /// kernel's access at the slot asks binds, as Metal's does, and the dispatch is
+    /// [`Refusal::TextureUsageAtSlot`].
     pub fn set_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error> {
         if index >= TEXTURE_SLOTS {
             return Err(Error::Refused(Refusal::TextureArgumentIndex { index }));
@@ -707,7 +799,7 @@ impl ComputeCommandEncoder {
     /// dispatch of the encoder as the origin and the size, each a `uvec4` with a zero `w`. Such an
     /// attribute's element is the region's origin plus the thread's position on the step's axis
     /// over the step rate, clamped to the region's size less 1 (a size of 0 clamps nothing); an
-    /// indexed step's is the origin plus the index its index buffer holds at the clamped position.
+    /// indexed step's is the origin plus the index its index buffer holds at that clamped quotient.
     /// A thread past the region, whose fetch Metal leaves undefined, so reads the region's last
     /// element. A dispatch of a kernel that reads the region on an encoder that set none is
     /// [`Gap::NoStageInRegion`].
@@ -735,15 +827,42 @@ impl ComputeCommandEncoder {
         }))
     }
 
-    /// `setBufferOffset:atIndex:`.
+    /// `setBufferOffset:atIndex:`. The slot's stride is 0, as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) says.
     ///
     /// Err: [`Refusal::BufferIndex`] for an index of 31 or more; [`Refusal::NoBufferAtIndex`]
     /// where no buffer is bound there.
     pub fn set_buffer_offset(&mut self, offset: u64, index: u32) -> Result<(), Error> {
+        self.offset_buffer(offset, 0, index)
+    }
+
+    /// `setBufferOffset:attributeStride:atIndex:`: the buffer bound at `index` moved to `offset`,
+    /// as [`set_buffer_offset`](Self::set_buffer_offset) moves it, with `stride` in place of the
+    /// slot's, kept as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) keeps it.
+    ///
+    /// Err: as [`set_buffer_offset`](Self::set_buffer_offset).
+    pub fn set_buffer_offset_with_attribute_stride(
+        &mut self,
+        offset: u64,
+        stride: u64,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.offset_buffer(offset, attribute_stride(stride), index)
+    }
+
+    /// Moves the buffer bound at slot `index` to `offset`, with `stride`
+    /// ([`set_buffer_offset_with_attribute_stride`](Self::set_buffer_offset_with_attribute_stride)).
+    fn offset_buffer(&mut self, offset: u64, stride: u32, index: u32) -> Result<(), Error> {
         let slot = self.slot(index)?;
         match &mut self.slots[slot] {
-            Slot::Buffer { offset: bound, .. } => {
+            Slot::Buffer {
+                offset: bound,
+                stride: kept,
+                ..
+            } => {
                 *bound = offset;
+                *kept = stride;
                 self.changed();
                 Ok(())
             }
@@ -752,13 +871,34 @@ impl ComputeCommandEncoder {
     }
 
     /// `setBytes:length:atIndex:`: the bytes are copied into the parameter ring now, as Metal
-    /// copies them, and the slot's address is the copy's.
+    /// copies them, and the slot's address is the copy's. The slot's stride is 0, as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) says.
     ///
     /// Err: [`Refusal::BufferIndex`] for an index of 31 or more; [`Limit::BytesLength`] past one
     /// ring chunk (64 KiB; Metal documents the call for data under 4 KB);
     /// [`Limit::MemoryAllocations`] where the ring's next block would take the device past its
     /// allocation count; [`Error::Vulkan`] where the ring cannot grow.
     pub fn set_bytes(&mut self, bytes: &[u8], index: u32) -> Result<(), Error> {
+        self.bind_bytes(bytes, 0, index)
+    }
+
+    /// `setBytes:length:attributeStride:atIndex:`: the bytes copied and bound as
+    /// [`set_bytes`](Self::set_bytes) copies and binds them, with `stride`, kept as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) keeps it.
+    ///
+    /// Err: as [`set_bytes`](Self::set_bytes).
+    pub fn set_bytes_with_attribute_stride(
+        &mut self,
+        bytes: &[u8],
+        stride: u64,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.bind_bytes(bytes, attribute_stride(stride), index)
+    }
+
+    /// Copies `bytes` and binds the copy with `stride` at slot `index`
+    /// ([`set_bytes_with_attribute_stride`](Self::set_bytes_with_attribute_stride)).
+    fn bind_bytes(&mut self, bytes: &[u8], stride: u32, index: u32) -> Result<(), Error> {
         let slot = self.slot(index)?;
         if bytes.len() as u64 > CHUNK {
             return Err(Error::Limit(Limit::BytesLength {
@@ -775,7 +915,7 @@ impl ComputeCommandEncoder {
             self.changed();
         }
         // At most one chunk, 64 KiB.
-        self.slots[slot] = Slot::Bytes(placed, bytes.len() as u32);
+        self.slots[slot] = Slot::Bytes(placed, bytes.len() as u32, stride);
         Ok(())
     }
 
@@ -922,13 +1062,22 @@ impl ComputeCommandEncoder {
     /// runs stays valid under it. Metal states no retention for `useHeap:`; keeping is the safe
     /// reading. It declares no access: a dispatch touches its bound slots and the `use_resource`
     /// declarations, and a kernel that reaches a heap's resources through addresses outside its
-    /// slots already orders against every write since the last barrier.
+    /// slots already orders against every write since the last barrier, and every dispatch that
+    /// writes after it before the next barrier orders against it. It is a read of each texture
+    /// of the heap placed over another resource's bytes and not yet moved from the undefined
+    /// layout it is made in (`crate::alias`), which a kernel may reach next through an address:
+    /// its move goes here, after every earlier command of the command buffer that read the bytes
+    /// it may change.
     ///
     /// Err: [`Error::NoSuchBlock`] for a number no handle names.
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
         let building = self.building();
         let block = building.device.block(heap)?;
         building.keep_block(&block);
+        let unmoved = crate::alias::unmoved(building.device.core(), heap);
+        if !unmoved.is_empty() {
+            building.places(unmoved.iter().map(|place| (Some(place), Access::Read)))?;
+        }
         Ok(())
     }
 
@@ -979,7 +1128,9 @@ impl ComputeCommandEncoder {
     /// [`Refusal::BufferOffsetAlignment`] for a buffer the kernel reaches bound off the alignment
     /// its function holds it to, which nothing records (a function kernel's argument of 8 or 16
     /// bound at a multiple of 4 runs on its kernel's variant that holds it to 4);
-    /// [`Gap::SwizzledReadWrite`]; [`Gap::BicubicTexels`];
+    /// [`Gap::SwizzledReadWrite`]; [`Gap::OpenClLineTexture`]; [`Refusal::TextureUsageAtSlot`]
+    /// for a texture the kernel's slot reaches whose usage lacks what the kernel's access there
+    /// asks; [`Gap::BicubicTexels`];
     /// [`Limit::LevelElements`] where no run of level elements holds a texture of several levels
     /// the kernel writes or reads at a level other than the constant 0;
     /// [`Limit::ThreadgroupMemory`], the imageblock's cells at the size
@@ -1099,7 +1250,28 @@ impl ComputeCommandEncoder {
                     return Err(Error::Unsupported(Gap::SwizzledReadWrite { slot }));
                 }
             }
+            // Each texture the kernel's slots reach, of the usage its access there asks.
+            for &(slot, asked) in &inner.whole.interface.usages {
+                if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                    check_usage(Stage::Kernel, slot, asked, texture.metal_usage())?;
+                }
+            }
             let interface = &inner.whole.interface;
+            // A 1D texture bound for a kernel of OpenCL mode, which reads each 1D image as the 2D
+            // texture Apple's OpenCL binds for it and never a 1D one.
+            if interface.open_cl_mode {
+                for &(slot, _) in &interface.textures {
+                    if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                        let line = matches!(
+                            texture.descriptor().texture_type,
+                            crate::TextureType::Type1D | crate::TextureType::Type1DArray
+                        );
+                        if line {
+                            return Err(Error::Unsupported(Gap::OpenClLineTexture { slot }));
+                        }
+                    }
+                }
+            }
             // A bicubic sample's texture, of a format the filter's treatment is known for.
             for field in &interface.fields {
                 if let FieldValue::BicubicTexels(slot) = field.value {
@@ -1233,7 +1405,13 @@ impl ComputeCommandEncoder {
             lengths: &self.threadgroup_lengths,
             imageblock: self.imageblock,
         };
-        let (choice, module, kernel) = decide(inner, direct, size, limits.max_shared_memory)?;
+        let (choice, module, kernel) = decide(
+            inner,
+            direct,
+            size,
+            limits.max_shared_memory,
+            Need::Dispatch(state.descriptor()),
+        )?;
         let Choice {
             local,
             nominal,
@@ -1246,8 +1424,22 @@ impl ComputeCommandEncoder {
         if direct.is_some_and(|(_, groups, _)| groups.contains(&0)) {
             return Ok(());
         }
+        // The module's words twin where a texture buffer held as words is bound where it reaches
+        // one.
+        let textures = &self.textures;
+        let words = kernel.binds_words(
+            core,
+            |slot| matches!(textures.get(slot as usize), Some(Some(t)) if t.held_as_words()),
+        );
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if words {
+            core.counters.ran_twin();
+        }
         let vk_pipeline = match self.last {
-            Some(last) if (last.content, last.module, last.local) == (inner.id, module, local) => {
+            Some(last)
+                if (last.content, last.module, last.local, last.words)
+                    == (inner.id, module, local, words) =>
+            {
                 last.pipeline
             }
             _ => {
@@ -1261,7 +1453,7 @@ impl ComputeCommandEncoder {
                 // A variant past the kernel's cells is held by the command buffer from its first
                 // dispatch, so no make evicts it while the command buffer is not retired.
                 let site = inner.first_use(variant);
-                kernel.pipeline(core, variant, site, |listed| {
+                kernel.pipeline(core, (variant, words), site, |listed| {
                     recording(&mut self.building).hold_variant(listed)
                 })?
             }
@@ -1270,6 +1462,7 @@ impl ComputeCommandEncoder {
             content: inner.id,
             module,
             local,
+            words,
             pipeline: vk_pipeline,
         });
         let interface = &kernel.interface;
@@ -1300,6 +1493,9 @@ impl ComputeCommandEncoder {
         };
         let wrote = {
             let building = recording(&mut self.building);
+            // The dispatch's segment marks what it does and takes the copies back owed to it, in
+            // a new one past a signal.
+            building.open_segment()?;
             // Heap textures it writes that an alias's write left stale move from undefined first
             // (`crate::alias`).
             if building.aliased() {
@@ -1447,10 +1643,10 @@ impl ComputeCommandEncoder {
             // it: the barrier is owed once the dispatch is recorded, to the next command.
             recording(&mut self.building).owe(Owed::Unbound);
         }
-        if recorded.is_ok() && module == Module::Emulated {
+        if recorded.is_ok() && matches!(module, Module::Emulated | Module::EmulatedPartial) {
             recording(&mut self.building).count(Metric::EmulatedSimdgroupDispatches);
         }
-        if recorded.is_ok() && module == Module::Partial {
+        if recorded.is_ok() && matches!(module, Module::Partial | Module::EmulatedPartial) {
             recording(&mut self.building).count(match ragged {
                 true => Metric::PartialVariantRaggedGrids,
                 false => Metric::PartialVariantWholeGrids,
@@ -1544,17 +1740,20 @@ pub(crate) fn size_checked(interface: &Interface, size: [u32; 3]) -> Result<(), 
 
 /// What a dispatch at threadgroup size `size`, direct over `direct` or indirect, of the content
 /// `compiled` runs, on a device of `max` bytes of threadgroup memory, decided once for the
-/// dispatch and for [`ComputePipelineState::prepare_dispatch`]: [`choose`]'s choice, then its
-/// module, an observer's partial-threadgroups variant for a ragged grid, and the emulated variant
-/// for a threadgroup that is not whole groups of a module that runs only whole ones (the
-/// partial-threadgroups variant has none), each lowered with the state. An observer's whole grids,
-/// threadgroup dispatches and indirect dispatches run its plain module.
-pub(crate) fn decide(
-    compiled: &Compiled,
+/// dispatch and for [`ComputePipelineState::prepare_dispatch`] (`need`): [`choose`]'s choice,
+/// then its module, an observer's partial-threadgroups variant for a ragged grid, and the emulated
+/// variant for a threadgroup that is not whole groups of a module that runs only whole ones, each
+/// lowered with the state; for a ragged grid at a threadgroup that is not whole groups of the
+/// partial-threadgroups variant, that variant on emulated SIMD groups, lowered at the first such
+/// need ([`Compiled::emulated_partial_kernel`]). An observer's whole grids, threadgroup
+/// dispatches and indirect dispatches run its plain module.
+pub(crate) fn decide<'a>(
+    compiled: &'a Compiled,
     direct: Option<Direct>,
     size: [u32; 3],
     max: u32,
-) -> Result<(Choice, Module, &Kernel), Error> {
+    need: Need<'_>,
+) -> Result<(Choice, Module, &'a Kernel), Error> {
     let choice = choose(&compiled.form, direct, size);
     let partial_threadgroups = |site: PartialThreadgroupsSite| {
         Error::Unsupported(Gap::PartialThreadgroups {
@@ -1569,6 +1768,7 @@ pub(crate) fn decide(
                 static_length: compiled.static_length(),
                 max,
             },
+            VariantRefusal::Structure(cause) => PartialThreadgroupsSite::Structure { cause },
             VariantRefusal::Translator => PartialThreadgroupsSite::Translator,
         })
     };
@@ -1590,9 +1790,14 @@ pub(crate) fn decide(
     match short(kernel) {
         None => Ok((choice, choice.module, kernel)),
         Some(width) if choice.module == Module::Partial => {
-            Err(partial_threadgroups(PartialThreadgroupsSite::SimdGroups {
-                width,
-            }))
+            let simd_groups = |_: VariantRefusal| {
+                partial_threadgroups(PartialThreadgroupsSite::SimdGroups { width })
+            };
+            // A key's reader of a variant not made yet decides with the partial-threadgroups
+            // variant, which declares the threadgroup arguments the key reads as this one does:
+            // nothing is lowered for a key.
+            let emulated = compiled.emulated_partial_kernel(need, simd_groups)?;
+            Ok((choice, Module::EmulatedPartial, emulated.unwrap_or(kernel)))
         }
         Some(width) => {
             let partial_simdgroups = |_: VariantRefusal| {
@@ -1741,7 +1946,7 @@ fn check_alignments(
             _ => continue,
         };
         match slots.get(slot as usize) {
-            Some(Slot::Buffer { buffer, offset }) => {
+            Some(Slot::Buffer { buffer, offset, .. }) => {
                 let at = buffer.gpu_address().wrapping_add(*offset);
                 if words && mask > 3 && at & mask != 0 && at & 3 == 0 {
                     bound |= 1 << slot;
@@ -1811,10 +2016,10 @@ impl Parameters {
             match field.value {
                 FieldValue::BufferAddress { slot, .. } => {
                     let address = match slots.get(slot as usize) {
-                        Some(Slot::Buffer { buffer, offset }) => {
+                        Some(Slot::Buffer { buffer, offset, .. }) => {
                             buffer.gpu_address().wrapping_add(*offset)
                         }
-                        Some(Slot::Bytes(placed, _)) => placed.address,
+                        Some(Slot::Bytes(placed, ..)) => placed.address,
                         Some(Slot::Empty) | None => nil,
                     };
                     let word = address_word(address);
@@ -1826,8 +2031,10 @@ impl Parameters {
                 }
                 FieldValue::BufferBounds(slot) => {
                     let bounds = match slots.get(slot as usize) {
-                        Some(Slot::Buffer { buffer, offset }) => bounds(buffer.length(), *offset),
-                        Some(Slot::Bytes(_, length)) => bounds(u64::from(*length), 0),
+                        Some(Slot::Buffer { buffer, offset, .. }) => {
+                            bounds(buffer.length(), *offset)
+                        }
+                        Some(Slot::Bytes(_, length, _)) => bounds(u64::from(*length), 0),
                         Some(Slot::Empty) | None => [0; 8],
                     };
                     bytes[at..at + 8].copy_from_slice(&bounds);
@@ -1892,9 +2099,15 @@ impl Parameters {
                         bytes[at..at + 32].copy_from_slice(stage_in);
                     }
                 }
+                FieldValue::StageInStride(slot) => {
+                    let stride = slots.get(slot as usize).map_or(0, Slot::stride);
+                    bytes[at..at + 4].copy_from_slice(&stride.to_le_bytes());
+                }
                 // A compute content has none of these (`pipeline::interface`).
                 FieldValue::Word(_)
                 | FieldValue::TessellationFactors
+                | FieldValue::PatchIndices
+                | FieldValue::ControlPointIndices
                 | FieldValue::AlphaTestReference
                 | FieldValue::FetchedColor(_)
                 | FieldValue::RenderTargetArrayLength
@@ -1955,12 +2168,13 @@ struct Parameters {
 ///   off 4 where it is 4): the block's bytes past the buffer, padding before the next buffer at a
 ///   multiple of 256 that no zeroing of the buffer reaches, which hold zero or the same device's
 ///   earlier bytes (a device's blocks are ranges of its own allocations), never another device's;
-/// - a `set_bytes` copy: its bytes, from its own first byte, at a multiple of `align` in the
-///   ring's buffer (`crate::ring`), with 0;
+/// - a `set_bytes` copy: its bytes, from its own first byte, whose device address is a multiple
+///   of `align` and whose offset in the ring's buffer is a multiple of the device's
+///   `minStorageBufferOffsetAlignment` (`crate::ring`), with 0;
 /// - nothing bound, or a buffer or a copy of no bytes: a null descriptor, with 0.
 fn view(slots: &[Slot], slot: u32, align: u64) -> (Descriptor, u32) {
     match slots.get(slot as usize) {
-        Some(Slot::Buffer { buffer, offset }) if buffer.length() > 0 => {
+        Some(Slot::Buffer { buffer, offset, .. }) if buffer.length() > 0 => {
             let (reached, at) = buffer.device_range();
             let start = at & !(align - 1);
             let ahead = at - start;
@@ -1968,8 +2182,8 @@ fn view(slots: &[Slot], slot: u32, align: u64) -> (Descriptor, u32) {
             let word = u32::try_from(ahead + offset).unwrap_or(u32::MAX);
             ((reached, start, ahead + buffer.length()), word)
         }
-        Some(Slot::Bytes(placed, length)) if *length > 0 => {
-            debug_assert!(placed.offset % align == 0);
+        Some(Slot::Bytes(placed, length, _)) if *length > 0 => {
+            debug_assert!(placed.address % align == 0);
             ((placed.buffer, placed.offset, u64::from(*length)), 0)
         }
         _ => (NULL, 0),
@@ -2147,7 +2361,9 @@ impl Building {
         // an owed barrier orders in either kind.
         let ordered = serial || owed.is_some();
         let mut depends = Depends::default();
+        let mut writes = false;
         for ([tracked, own], access) in accesses.each(interface).filter(|_| ordered) {
+            writes |= access.writes();
             let Some(on) = hazards.dependency(tracked, access) else {
                 continue;
             };
@@ -2161,9 +2377,12 @@ impl Building {
                 None => depends.shared = true,
             }
         }
+        // A read through an address outside every resource may have been of anything: it orders
+        // after every write before it and before every write after it.
         let unbound = ordered
             && ((interface.reads_unbound && hazards.wrote())
-                || (interface.writes_unbound && hazards.touched()));
+                || (interface.writes_unbound && hazards.touched())
+                || (writes && hazards.read_wild()));
         let conflict = serial && (depends.any() || unbound);
         if owed.is_some() || conflict || args {
             let cause = if depends.write {

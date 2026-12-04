@@ -17,16 +17,18 @@
 //! carry its bits beside its value (`leaf::carried`), so a load stored unchanged keeps the bits
 //! its arm read, a NaN's payload included. Containment is the
 //! normative check (`memory::contain`) against the storage view's bound size (`OpArrayLength`,
-//! the padded range).
+//! the padded range). Four 4-byte stores of one block at consecutive words of one slot, with
+//! nothing between them that touches memory, are emitted together where the last stands
+//! ([`quad`]): one 16-byte store where each invocation finds their address a multiple of 16 and the
+//! 16 bytes inside the slot, else the four.
 //!
-//! **Slots** ([`finish_slots`]). An accessed slot is a storage view. A storage slot whose range is
-//! not provably within `maxStorageBufferRange` declares `RuntimeFact::BufferRangeLimit`. On
-//! Profile A a `BufferRangeLimit` variant (`LowerInputs.psb_slots`) and the per-stage
-//! descriptor-limit fallback move storage slots to their device addresses (`BufferForm::Psb`, the PSB leaf of `psb`, reached through the root
-//! table), which declare `RuntimeFact::DeviceAddresses`. The pulled vertex fetch's source buffers
-//! are slots under the same rules ([`pulled`]): one sharing a read-only buffer argument's Metal
-//! index is that argument's slot, widened to a `Whole` storage slot; any other is a read-only
-//! `Whole` storage slot of its own.
+//! **Slots** ([`finish_slots`]). A kernel's slot that its device binds
+//! (`DeviceProfile::binds_kernel_buffers`) and that only its own typed accesses reach is a storage
+//! view of set 0 at its pushed bind offset; every other slot is read at its device address
+//! (`BufferForm::Psb`, the PSB leaf of `psb`), and declares `RuntimeFact::DeviceAddresses`. The
+//! pulled vertex fetch's source buffers are slots under the same rules ([`pulled`]): one sharing a
+//! read-only buffer argument's Metal index is that argument's slot, widened to a `Whole` storage
+//! slot; any other is a read-only `Whole` storage slot of its own.
 //!
 //! **Census names**. A slot's form is decided after its accesses are selected, so a strategy's
 //! census name reads the finished plan ([`AccessPlan::check`], [`BufferReach`]): an access that
@@ -71,9 +73,9 @@
 //! **Pointer values** ([`mod@pointer`]): `null`, `undef`, and `poison` pointers are the null root
 //! (a `select` side, a phi's incoming value, a GEP base, an access's pointer); compares of device
 //! and constant pointers compare offsets within one object and Metal addresses (`SlotGuestBase`
-//! plus displacement, or a wide pointer's root entry) otherwise; on Profile F a stored or converted
-//! static pointer is its Metal address; an instruction on a handle of a family lowered elsewhere is
-//! refused as that family.
+//! plus displacement, or a wide pointer's address) otherwise; a stored or converted static pointer
+//! is its Metal address; an instruction on a handle of a family lowered elsewhere is refused as
+//! that family.
 //!
 //! **Volatile accesses**. A volatile load or store is selected as the same instruction without
 //! `volatile` and then takes its volatile form (`volatile_form`): every word load and store it
@@ -105,6 +107,7 @@ pub(crate) mod phis;
 pub mod pointer;
 pub(crate) mod psb;
 pub mod pulled;
+pub mod quad;
 pub(crate) mod root_sets;
 pub mod table;
 pub mod tile;
@@ -118,10 +121,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
 use crate::air::ir::{AddrSpace, CastOp, Const, Inst, InstId, InstKind, Type, Value, ValueId};
 use crate::budget::Meter;
-use crate::device::profile::{BufferAccess, Limits};
-use crate::device::requirements::VkLimit;
 use crate::device::DeviceProfile;
-use crate::error::{Capability, Error, Feature, LowerFamily, Unsupported};
+use crate::error::{AccessCause, Error, Feature, ImageblockCause, LowerFamily, Unsupported};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{DescriptorCounts, FamilyPlans, Plan, SelectCx, SlotChoice};
 use crate::lower::strategy::FamilyStrategy;
@@ -160,6 +161,12 @@ pub enum AccessStrategy {
     Load(Access),
     /// A leaf store.
     Store(Access),
+    /// Four 4-byte stores of one block at consecutive words of one slot, emitted where the last
+    /// of them stands ([`quad`]): one 16-byte store where its offset is a multiple of 16, else
+    /// the four.
+    Quad(Box<quad::Quad>),
+    /// A store of a [`quad::Quad`] other than its last: nothing here.
+    Joined,
     /// An arena pointer or access (threadgroup and private arenas).
     Local(local::LocalStrategy),
     /// A memory atomic.
@@ -174,7 +181,7 @@ pub enum AccessStrategy {
     Dynamic(dynamic::DynStrategy),
     /// A texture or sampler handle value, or a handle-array offset.
     Handle(handle::HandleStrategy),
-    /// A pointer compare, or a static pointer converted or stored on Profile F.
+    /// A pointer compare, or a static pointer converted or stored.
     Value(pointer::PointerValue),
     /// A pointer stored into or loaded from a forwarding pointer cell.
     Cell(cell::CellStrategy),
@@ -460,12 +467,14 @@ impl AccessPlan {
         )
     }
 
-    /// The containment check target `t` takes as emitted (`emit::prepare`): the in-shader check,
-    /// unless it is a device-address slot and containment is off (`psb_contained`).
+    /// The containment check target `t` is named by: the in-shader check for a storage view, and
+    /// for a device-address slot that reads its pushed length ([`AccessPlan::bounded`]), against
+    /// which its accesses at an offset that is not a constant are checked (`emit::prepare`); none
+    /// for any other device-address slot, which no access reaches at a run-time offset.
     pub fn check(&self, t: &Target) -> Check {
-        match (self.by_address(t), self.psb_contained) {
-            (true, false) => Check::None,
-            _ => Check::InShader,
+        match self.by_address(t) && !self.bounded.contains(&t.slot) {
+            true => Check::None,
+            false => Check::InShader,
         }
     }
 
@@ -511,6 +520,8 @@ impl FamilyStrategy for AccessStrategy {
             AccessStrategy::Pointer(PtrOp::Select { .. }) => "access.pointer_select".into(),
             AccessStrategy::Load(a) => a.name("access.load", slots),
             AccessStrategy::Store(a) => a.name("access.store", slots),
+            AccessStrategy::Quad(q) => q.stores[0].name("access.store_quad", slots),
+            AccessStrategy::Joined => "access.store_joined".into(),
             AccessStrategy::Local(l) => l.name(&slots.local).into(),
             AccessStrategy::Atomic(a) => a.name(slots),
             AccessStrategy::Blob(b) => b.name().into(),
@@ -536,6 +547,8 @@ impl FamilyStrategy for AccessStrategy {
             AccessStrategy::Pointer(PtrOp::Copy { .. }) => 2,
             AccessStrategy::Pointer(PtrOp::Select { .. }) => 6,
             AccessStrategy::Load(a) | AccessStrategy::Store(a) => a.words(),
+            AccessStrategy::Quad(q) => q.words(),
+            AccessStrategy::Joined => 0,
             AccessStrategy::Local(l) => l.words(),
             AccessStrategy::Atomic(a) => a.words(),
             AccessStrategy::Blob(b) => b.words(),
@@ -558,8 +571,9 @@ pub(crate) fn not_lowered(family: LowerFamily) -> Error {
     Unsupported::not_implemented(Feature::Lowering(family)).into()
 }
 
-fn refuse() -> Error {
-    not_lowered(LowerFamily::Access)
+/// The access family's refusal of the structure `cause` names.
+fn refuse(cause: AccessCause) -> Error {
+    Unsupported::access(cause).into()
 }
 
 /// The candidate slots and null-ness of static-root buffer pointer `v`, or the refusal of any
@@ -567,7 +581,7 @@ fn refuse() -> Error {
 fn static_roots(cx: &SelectCx<'_>, v: Value, m: &mut Meter) -> Result<(Vec<Target>, bool), Error> {
     let s = statics(cx, v)?;
     if s.in_blob {
-        return Err(refuse());
+        return Err(refuse(AccessCause::ConstantAddress));
     }
     Ok((held(s, m)?, s.null))
 }
@@ -590,7 +604,7 @@ fn buffer_roots(
 /// held, reads them here at no cost per root.
 fn statics<'c>(cx: &'c SelectCx<'_>, v: Value) -> Result<&'c root_sets::Statics, Error> {
     let Some(Repr::BufPtr { roots, wide: false }) = cx.memory.repr(v) else {
-        return Err(refuse());
+        return Err(refuse(AccessCause::PointerForm));
     };
     let set = cx
         .root_sets
@@ -639,15 +653,13 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<DemoteTy, Error> {
     if let Some(e) = phis::incoming(cx, v)?.and_then(|i| phis::fat_refusal(cx, i)) {
         return Err(e);
     }
-    Ok(DemoteTy::FatPtr { wide: false })
+    Ok(DemoteTy::FatPtr)
 }
 
-/// The SPIR-V type of a pointer representation `ty`: `uvec2` for a narrow fat pointer, `u32`
-/// for an arena offset or a handle index, `u64vec4` for a wide fat pointer, `u64` for a device
-/// address, `None` for the others.
+/// The SPIR-V type of a pointer representation `ty`: `uvec2` for a fat pointer, `u32` for an arena
+/// offset or a handle index, `u64` for a device address, `None` for the others.
 pub fn spirv_type(mb: &mut ModuleBuilder, ty: &DemoteTy) -> BResult<Option<TypeId>> {
     match ty {
-        DemoteTy::FatPtr { wide: true } => Ok(Some(dynamic::wide_type(mb)?)),
         DemoteTy::Address => Ok(Some(mb.ty(SType::Int {
             width: 64,
             signed: false,
@@ -656,7 +668,7 @@ pub fn spirv_type(mb: &mut ModuleBuilder, ty: &DemoteTy) -> BResult<Option<TypeI
             width: 32,
             signed: false,
         })?)),
-        DemoteTy::FatPtr { wide: false } => {
+        DemoteTy::FatPtr => {
             let u = mb.ty(SType::Int {
                 width: 32,
                 signed: false,
@@ -683,21 +695,25 @@ pub enum SlotLowering {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccessPlan {
     pub slots: Vec<Option<SlotLowering>>,
-    /// Device-address accesses are bounds-checked (robust buffer access does not cover them):
-    /// every profile's but the identity domains', whose slots are checked against their pushed
-    /// lengths instead.
-    pub psb_contained: bool,
     /// The narrow units device-address accesses load and store directly (`psb::narrow_units` of
     /// the profile): a sub-word store there is one narrow store instead of two word atomics.
     pub psb_units: Units,
-    /// The function compiles under the identity domains: a device-address slot's address is its
-    /// own field ([`address_field`]).
-    pub identity: bool,
     /// Under the identity domains with containment on ([`identity_contained`]), the buffer slots
     /// an access may reach at a byte offset that is not a translation-time constant
     /// ([`note_variable`]): each reads its `PushField::SlotBounds`, and each of those accesses
     /// whose emitted offset is not a constant is checked against its buffer (`emit::prepare`).
     pub variable: BTreeSet<SlotRef>,
+    /// Under the identity domains with containment on ([`identity_contained`]), the buffer slots
+    /// a load, a copy's read or a pulled fetch may reach, at any offset ([`note_variable`]): a
+    /// read of one of `variable` whose emitted offset is not a constant is checked, and where the
+    /// slot is reached by its device address reads `PushField::ZeroAddress` outside its buffer
+    /// (`emit::prepare`, `pulled`), whatever offset its own access proved.
+    pub read: BTreeSet<SlotRef>,
+    /// The memory-plan slots reached by their device address that read their
+    /// `PushField::SlotBounds` ([`AccessPlan::variable`]): an access of one whose emitted offset
+    /// is not a constant is checked against it (`emit::prepare`), and every access of one is
+    /// named checked ([`AccessPlan::check`]).
+    pub bounded: BTreeSet<usize>,
     /// Under the identity domains, a kernel on a device that binds its buffer arguments
     /// (`DeviceProfile::binds_kernel_buffers`): its storage views are its slots' buffers, each
     /// bound over its buffer, and its pipeline's robust buffer access 2 contains them
@@ -712,9 +728,16 @@ pub struct AccessPlan {
     /// The function's index words ([`index`]): planned with the index extensions.
     pub index_words: BTreeSet<InstId>,
     /// The function's handle words ([`handle`]): integer loads of a handle-array element or of an
-    /// argument-buffer member's resource id that only `inttoptr`s back to the handle read, held as
-    /// the handle index.
+    /// argument-buffer member's resource id that only `inttoptr`s back to the handle read, and the
+    /// members of the word webs that hold one class's handles (`memory::provenance::WordWebs`),
+    /// held as the handle index.
     pub handle_words: BTreeMap<InstId, handle::HandleWord>,
+    /// The constant handles ([`handle`]): each `ptrtoint` constant a planned word web merges, and
+    /// each non-null pointer constant a handle phi takes in, with its handle index.
+    pub handle_constants: BTreeMap<crate::air::ir::ConstId, u32>,
+    /// The handle phis whose every constant incoming value is a handle: null, or one of
+    /// `handle_constants` ([`handle`]).
+    pub constant_phis: BTreeSet<InstId>,
     /// The encodings the loads of each pointer-cell slot group read ([`cell`]), by group: planned
     /// before any store is selected ([`cell::plan_reads`]).
     pub cell_reads: BTreeMap<InstId, cell::Reads>,
@@ -738,14 +761,6 @@ pub struct AccessPlan {
     pub typed_slots: BTreeSet<usize>,
     /// The pulled vertex fetch's source buffers, by Metal index ([`pulled`]).
     pub pulled: Vec<pulled::PulledSlot>,
-    /// Some texture handle is loaded from an argument buffer: the function reads the stage's
-    /// handle table ([`handle`]), one more storage descriptor, and its search reads the ids as
-    /// this.
-    pub handle_table: Option<handle::HandleIds>,
-    /// Some sampler handle is loaded from an argument buffer: the function reads the stage's
-    /// sampler table ([`handle`]), one more storage descriptor, and its search reads the ids as
-    /// this.
-    pub sampler_table: Option<handle::HandleIds>,
     /// Memory-plan slots whose Metal address (`SlotGuestBase`) a pointer compare reads
     /// ([`mod@pointer`]): a slot no access bounds gets the window `Whole`, so the binder plans it
     /// and writes the field.
@@ -818,18 +833,13 @@ pub struct AccessPlan {
     /// (`memory::handles::Lookup::Flagged`).
     pub heap_unreadable: bool,
     /// A heap texture's read through a sampler may hand back its border texels
-    /// (`lower::texture::Through`), which its handle-table entry holds
-    /// (`memory::handles::FLAG_BORDER_TEXELS`): the search yields each heap handle's entry index
-    /// beside its element (`memory::handles::Lookup::Indexed`), by which the read loads them, and
-    /// every use reads the entry's other flags it needs from the entry.
+    /// (`lower::texture::Through`), which bits 0-11 of the texture's resource ID's word hold
+    /// (`docs/RESOURCE-ID.md`), as they do a slot's: each heap handle carries its word's low bits
+    /// (`lower::texture::HANDLE_WORD`), which the read takes them from.
     pub heap_border: bool,
     /// The relaxed atomic loads an exit of a loop holding them depends on ([`atomic::spin`]): each
     /// acquires its memory. Planned before any instruction is selected.
     pub spins: BTreeSet<InstId>,
-    /// The stage binds the command buffer's `ExecutionStatus` buffer
-    /// (`SyntheticBinding::ExecutionStatus`), one more storage descriptor, on a device that does
-    /// not address buffers, and why ([`absent::StatusBinding`]).
-    pub status_binding: Option<absent::StatusBinding>,
 }
 
 impl AccessPlan {
@@ -843,14 +853,7 @@ impl AccessPlan {
         use crate::memory::handles::Lookup;
         let (alpha, class, red_blue) = (self.heap_alpha, self.carries_class(), self.heap_red_blue);
         let unreadable = self.heap_unreadable;
-        if self.heap_border {
-            Lookup::Indexed {
-                alpha,
-                class,
-                red_blue,
-                unreadable,
-            }
-        } else if alpha || class || red_blue || unreadable {
+        if alpha || class || red_blue || unreadable {
             Lookup::Flagged {
                 alpha,
                 class,
@@ -870,40 +873,21 @@ pub struct Declared {
     pub views: Vec<Option<View>>,
     /// The arenas.
     pub local: local::LocalDecl,
-    /// The stage's `ArgumentTable`, when the placement spilled fields there.
-    pub table: Option<table::Table>,
     /// The constant blob's words, when the function reads the blob.
-    pub blob: Option<crate::memory::blob::BlobDecl>,
-    /// The storage view of each pulled source buffer with a descriptor slot of its own, by Metal
-    /// index ([`pulled`]).
-    pub pulled: Vec<(u32, View)>,
-    /// The stage's handle table and its search, when a texture handle is loaded from an
-    /// argument buffer.
-    pub handle_table: Option<handle::HandleTable>,
-    /// The stage's sampler table and its search, when a sampler handle is loaded from an
-    /// argument buffer.
-    pub sampler_table: Option<handle::HandleTable>,
+    pub blob: Option<crate::memory::blob::ModuleWords>,
     /// The unit views of each accessed slot, by memory-plan slot index.
     pub units: Vec<views::UnitViews>,
-    /// The module's resident-set search, when a function searches it more than once
-    /// ([`dynamic`]).
-    pub resolve: Option<crate::spirv::ids::FuncId>,
     /// A tile function's attachment images and render area ([`tile`]).
     pub tile: tile::TileDecl,
     /// The stage's function-table directory and search and its snapshot, when a table is read by
     /// its resource id.
     pub function_tables: Option<function_table::FunctionTables>,
-    /// The stage's view of the command buffer's `ExecutionStatus` buffer, where it binds the
-    /// buffer ([`absent::declare`]).
-    pub status: Option<View>,
 }
 
 /// The module's routines the access family's strategies call, each charged once to the census: the
-/// handle-table and function-table-directory searches and the resident-set search.
+/// function-table-directory search.
 pub fn routine_words(plan: &AccessPlan) -> impl Iterator<Item = (&'static str, u64)> + '_ {
-    handle::routine_words(plan)
-        .chain(function_table::routine_words(plan.function_tables))
-        .chain(dynamic::routine_words(&plan.dynamic))
+    function_table::routine_words(plan.function_tables)
 }
 
 /// Plan a used resource parameter (buffer, argument buffer, threadgroup, indirect constant).
@@ -928,7 +912,7 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
                 return Ok(());
             }
             match statics(cx, Value::Arg(crate::air::ir::ArgIdx::new(b.param)))? {
-                s if s.in_blob => Err(refuse()),
+                s if s.in_blob => Err(refuse(AccessCause::ConstantAddress)),
                 _ => Ok(()),
             }
         }
@@ -937,8 +921,10 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
         ParamRole::Threadgroup(_) | ParamRole::Payload { .. } => local::select_param(cx, b),
         // The imageblock's value (a struct holding its opaque base) has no lowered form: a kernel
         // reaches the imageblock only through its intrinsics.
-        ParamRole::Imageblock(_) => Err(Unsupported::not_implemented(Feature::Imageblocks).into()),
-        _ => Err(refuse()),
+        ParamRole::Imageblock(_) => {
+            Err(Unsupported::imageblocks(ImageblockCause::ParameterValue).into())
+        }
+        _ => Err(refuse(AccessCause::Parameter)),
     }
 }
 
@@ -987,40 +973,20 @@ pub fn param_value(
     fb.module().const_value(c)
 }
 
-/// Whether a storage slot's descriptor range is provably within `maxStorageBufferRange`: a
-/// `Bounded` window's range is at most `round_up(len + align - 1, 16)`, with `align` the descriptor
-/// base alignment `max(minStorageBufferOffsetAlignment, 16)`.
-fn storage_range_fits(window: Window, limits: &Limits) -> bool {
-    match window {
-        Window::Bounded { len, .. } => {
-            let align = views::base_alignment(limits.min_storage_buffer_offset_alignment);
-            views::descriptor_range(len, align)
-                .is_some_and(|r| r <= u64::from(limits.max_storage_buffer_range))
-        }
-        _ => false,
-    }
-}
-
 /// Choose the form of every accessed slot and of every pulled vertex source buffer, and add their
 /// descriptors to `cx.descriptors`. Returns the form of each accessed slot, by memory-plan slot
 /// index (`None` for slots the function does not access).
 ///
-/// A slot is a storage view unless a `BufferRangeLimit` variant (`LowerInputs.psb_slots`)
-/// moves it to its device address, or, on Profile A, the per-stage descriptor limits are exceeded:
-/// then the highest-index storage slots move to device addresses, one at a time, until the
-/// storage-buffer and resource counts fit (a deterministic per-function choice). Every
-/// device-address slot declares `DeviceAddresses` and reads the root table
-/// (`PushField::RootTableAddress`) instead of its bind residual.
+/// A slot is its device address, read from its own `SlotGuestBase`, and declares
+/// `DeviceAddresses`; a kernel's slot on a device that binds its buffer arguments
+/// (`DeviceProfile::binds_kernel_buffers`) is its storage view, unless a wide pointer, a typed
+/// atomic or the stage-in fetch reaches it or the dispatch binds it below its argument's
+/// alignment.
 ///
 /// A pulled source buffer ([`pulled`]) shares the accessed slot of its Metal index, widened to a
-/// `Whole` storage slot that the fetch reads too (a window outside the first 2³² bytes above the
-/// bind offset is refused), or is a read-only `Whole` storage slot of its own; either takes part
-/// in the rules above like any storage slot.
-///
-/// Each step of the fallback moves one storage view, so the descriptors and push fields of the
-/// slots' forms are kept in a census the step updates, and the order of the slots it moves is
-/// sorted once: the fallback takes one pass over the slots, metered, where it recounted every slot
-/// per slot moved before. The working tables are charged while they run.
+/// `Whole` slot that the fetch reads too (a window outside the first 2³² bytes above the bind
+/// offset is refused), or is a read-only `Whole` slot of its own, its device address. The working
+/// tables are charged while they run.
 pub fn finish_slots(
     cx: &mut SelectCx<'_>,
     m: &mut Meter,
@@ -1032,80 +998,9 @@ pub fn finish_slots(
     result
 }
 
-/// The ledger bytes `place_slots` works in per memory-plan slot: its form and window, and its
-/// place in the fallback's order.
-const SLOT_WORK_BYTES: usize = std::mem::size_of::<Option<SlotLowering>>()
-    + std::mem::size_of::<Option<Window>>()
-    + std::mem::size_of::<(u32, Moved)>();
-
-/// The descriptors and push fields of the slots' forms while [`finish_slots`] moves them: the
-/// storage views, and the push fields with each device-address slot's `SlotBindOffset` replaced by
-/// the field its address is read from ([`slot_address_field`]). A move updates it in place.
-struct Census {
-    storage: u32,
-    fields: BTreeSet<PushField>,
-    /// Under the identity domains the spilled fields are a parameter block at a pushed address.
-    identity: bool,
-    /// A device-address slot reads its own address ([`slot_address_field`]).
-    own_addresses: bool,
-    /// The stage's push base and the device's window bytes, which decide where the fields spill.
-    push_window: (u32, u32),
-}
-
-impl Census {
-    /// The census of `forms` over the function's push fields `push`; `dynamic` when a wide
-    /// pointer reads the root table.
-    fn new(
-        push: &BTreeSet<PushField>,
-        (dynamic, identity, own_addresses, push_window): (bool, bool, bool, (u32, u32)),
-        forms: impl Iterator<Item = (SlotRef, SlotLowering)>,
-        m: &mut Meter,
-    ) -> Result<Census, Error> {
-        let mut c = Census {
-            storage: 0,
-            fields: push.clone(),
-            identity,
-            own_addresses,
-            push_window,
-        };
-        if dynamic {
-            c.fields.insert(PushField::RootTableAddress);
-        }
-        for (slot, l) in forms {
-            m.tick(1)?;
-            match l {
-                SlotLowering::View => c.storage = c.storage.saturating_add(1),
-                SlotLowering::Psb { .. } => {
-                    c.fields.remove(&PushField::SlotBindOffset(slot));
-                    c.fields.insert(slot_address_field(own_addresses, slot));
-                }
-            }
-        }
-        Ok(c)
-    }
-
-    /// The slots' descriptors in `stage`: their views, and the `ArgumentTable` when the push fields
-    /// spill.
-    fn counts(&self, stage: crate::pipeline::sym::Stage) -> DescriptorCounts {
-        DescriptorCounts {
-            // Under the identity domains the spilled fields are a parameter block at a pushed
-            // address, no descriptor.
-            uniform_buffers: u32::from(
-                !self.identity && table::spills(stage, self.push_window, &self.fields),
-            ),
-            storage_buffers: self.storage,
-            ..DescriptorCounts::default()
-        }
-    }
-
-    /// A storage view of `slot` became its device address.
-    fn addressed(&mut self, slot: SlotRef) {
-        self.storage = self.storage.saturating_sub(1);
-        self.fields.remove(&PushField::SlotBindOffset(slot));
-        self.fields
-            .insert(slot_address_field(self.own_addresses, slot));
-    }
-}
+/// The ledger bytes `place_slots` works in per memory-plan slot: its form and window.
+const SLOT_WORK_BYTES: usize =
+    std::mem::size_of::<Option<SlotLowering>>() + std::mem::size_of::<Option<Window>>();
 
 /// The push field a device-address slot's address is read from: its own ([`address_field`]) where
 /// `own`, under the identity domains outside a device-replay variant, else the root table, where a
@@ -1127,37 +1022,66 @@ fn address_field(slot: SlotRef) -> PushField {
 }
 
 /// The bias of a buffer slot's `SlotGuestBase` word under the identity domains, 2^31: the runtime
-/// pushes the slot's address less it. The translator adds the bias back with carry across
-/// two words before using the address ([`pointer::slot_address`]).
+/// pushes the slot's address less it. An access adds its 32-bit byte offset plus the bias, one
+/// 32-bit add, to the word as an unsigned value: into the word's low half, with the carry into its
+/// high half ([`psb::prepare_direct`]), which is the address plus the offset read as signed. Every
+/// other read of the word adds the bias back the same way ([`pointer::slot_address`]). Neither is
+/// a 64-bit add of a constant.
 pub(crate) const SLOT_ADDRESS_BIAS: u64 = 1 << 31;
 
-/// Whether profile `p` takes the identity domains, where a pointer is a device address used
-/// directly.
-pub(crate) fn identity(p: &DeviceProfile) -> bool {
-    p.fields().pointer_domain == crate::device::PointerDomain::Identity
-}
-
-/// Whether a function selected in `cx` bounds its slots' device-address accesses under the
-/// identity domains: the function is no device-replay variant, whose slots' addresses are its
-/// replayed command's.
+/// Whether a function selected in `cx` bounds its slots' device-address accesses: the function is
+/// no device-replay variant, whose slots' addresses are its replayed command's.
 pub(crate) fn identity_contained(cx: &SelectCx<'_>) -> bool {
-    identity(cx.profile) && !cx.inputs.replay_bindings
+    !cx.inputs.replay_bindings
 }
 
 /// An access of buffer slot `slot`, a read where `read`, whose byte offset is a translation-time
 /// constant only where `fixed`. Under the identity domains with containment on
 /// ([`identity_contained`]), a slot an access may reach at another offset is checked
-/// ([`AccessPlan::variable`]): it reads its `PushField::SlotBounds`, and a read of it reads
-/// `PushField::ZeroAddress` outside. An access at a constant offset stays unchecked.
+/// ([`AccessPlan::variable`]) and reads its `PushField::SlotBounds`, and a read is noted at any
+/// offset ([`AccessPlan::read`]): which reads take `PushField::ZeroAddress` is known once the
+/// slots' forms are ([`place_zero_address`]). An access at a constant offset of a slot no other
+/// access reaches at another stays unchecked.
 pub(crate) fn note_variable(cx: &mut SelectCx<'_>, slot: SlotRef, fixed: bool, read: bool) {
-    if fixed || !identity_contained(cx) {
+    if !identity_contained(cx) {
+        return;
+    }
+    if read {
+        cx.families.access.read.insert(slot);
+    }
+    if fixed {
         return;
     }
     cx.families.access.variable.insert(slot);
     cx.push.insert(PushField::SlotBounds(slot));
-    if read {
-        cx.push.insert(PushField::ZeroAddress);
-    }
+}
+
+/// Place `PushField::ZeroAddress` where some read may be checked on a slot reached by its device
+/// address (`emit::prepare`, `pulled`): a slot of `variable` that a read reaches
+/// ([`AccessPlan::read`]), in the device-address form of `lowering` (by memory-plan slot index)
+/// or `own` (a pulled fetch's own source slots); and nowhere else. A read of a storage view
+/// clamps its offset instead, and an atomic outside its buffer runs nothing. A read whose own
+/// offset the memory plan proves one value counts too: emission checks it where its emitted
+/// offset is not a constant (a select or a phi of pointers), which is not known before it, so
+/// where every such read's emitted offset is a constant the field is placed and not read. A
+/// `seq_cst` fence's add reaches the device's fence word past it too
+/// (`sync::barrier::total_order`), so a function with one keeps the field.
+fn place_zero_address(
+    cx: &mut SelectCx<'_>,
+    lowering: &[Option<SlotLowering>],
+    own: &[(SlotRef, SlotLowering)],
+) {
+    let access = &cx.families.access;
+    let checked_read =
+        |slot: &SlotRef| access.variable.contains(slot) && access.read.contains(slot);
+    let shared = (cx.memory.slots.iter().zip(lowering))
+        .any(|(plan, l)| matches!(l, Some(SlotLowering::Psb { .. })) && checked_read(&plan.slot));
+    let pulled =
+        (own.iter()).any(|(s, l)| matches!(l, SlotLowering::Psb { .. }) && checked_read(s));
+    match shared || pulled || cx.families.barrier.fence_word {
+        true => cx.push.insert(PushField::ZeroAddress),
+        false => cx.push.remove(&PushField::ZeroAddress),
+    };
 }
 
 /// Whether static-root pointer `ptr`'s byte offset from its roots is a translation-time
@@ -1169,12 +1093,6 @@ pub(crate) fn fixed_offset(cx: &SelectCx<'_>, ptr: Value) -> bool {
 /// [`finish_slots`]'s placement, in its charged working tables.
 fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotChoice>>, Error> {
     let p = cx.profile;
-    let limits = &p.fields().limits;
-    let addressed = p.fields().buffer_access == BufferAccess::Addressed;
-    let range_variant = || -> Error {
-        // Profile F honors `BufferRangeLimit` at plan time; it has no device address.
-        Unsupported::needs_any_of(Feature::BufferRange, vec![p.addressed_needs()]).into()
-    };
     let memory = cx.memory;
     let stage = cx.stage;
     let sources: Vec<SlotRef> = cx
@@ -1188,11 +1106,11 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
     if replay || cx.inputs.flat_grid || cx.inputs.folded_groups {
         plan_replay(cx, &sources)?;
     }
-    let own_addresses = identity(p) && !replay;
-    // Under the identity domains a kernel on a device that binds its buffer arguments reaches
-    // each through its storage view, bound over its buffer and contained by the pipeline's
-    // robustness (`DeviceProfile::binds_kernel_buffers`); a slot a wide pointer, a typed atomic or
-    // the stage-in fetch reaches keeps its device address, as every slot of another stage does.
+    let own_addresses = !replay;
+    // A kernel on a device that binds its buffer arguments reaches each through its storage view,
+    // bound over its buffer and contained by the pipeline's robustness
+    // (`DeviceProfile::binds_kernel_buffers`); a slot a wide pointer, a typed atomic or the
+    // stage-in fetch reaches keeps its device address, as every slot of another stage does.
     let bound = own_addresses && stage == Stage::Kernel && p.binds_kernel_buffers();
     let shared_slot = |s: SlotRef| {
         memory
@@ -1223,142 +1141,30 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
             window
         };
         windows.push(Some(window));
-        // A slot a wide pointer may reach is read through its root entry; a slot a typed atomic
-        // reaches needs a typed pointer, which only its device address gives; a replay variant
-        // reads every slot through its root entry, which the replay's preprocess writes from the
-        // replayed command's record.
-        // Under the identity domains every slot is its device address, but a kernel's that its
-        // device binds (`bound`), other than one the dispatch binds at a multiple of 4 below its
-        // argument's alignment (`LoweringInputs::word_bound_buffers`): a view's `uvec4` and
-        // `uvec2` units take the bind offset to be a multiple of that alignment (`memory::leaf`).
+        // Every slot is its device address, but a kernel's that its device binds (`bound`), other
+        // than one the dispatch binds at a multiple of 4 below its argument's alignment
+        // (`LoweringInputs::word_bound_buffers`): a view's `uvec4` and `uvec2` units take the bind
+        // offset to be a multiple of that alignment (`memory::leaf`). A slot a wide pointer may
+        // reach, or a typed atomic, which needs a typed pointer, keeps its device address; a
+        // replay variant reads every slot through its root entry, which the replay's preprocess
+        // writes from the replayed command's record.
         let binds = bound && !shared && !cx.inputs.word_bound_buffers.contains(&plan.slot);
-        if replay
-            || (identity(p) && !binds)
-            || cx.families.access.dynamic.slots.contains(&i)
-            || cx.families.access.typed_slots.contains(&i)
+        let l = if binds
+            && !cx.families.access.dynamic.slots.contains(&i)
+            && !cx.families.access.typed_slots.contains(&i)
         {
-            lowering.push(Some(psb_lowering(window)?));
-            continue;
-        }
-        let mut l = SlotLowering::View;
-        // A bound slot's descriptor range holds its buffer: the device's range holds the longest
-        // (`DeviceProfile::binds_kernel_buffers`).
-        if !bound && !storage_range_fits(window, limits) {
-            cx.facts
-                .insert(RuntimeFact::BufferRangeLimit { slot: plan.slot });
-        }
-        if cx.inputs.psb_slots.contains(&plan.slot) {
-            if !addressed {
-                return Err(range_variant());
-            }
-            l = psb_lowering(window)?;
-        }
+            SlotLowering::View
+        } else {
+            psb_lowering(window)?
+        };
         lowering.push(Some(l));
     }
-    // Source buffers no accessed slot shares: read-only `Whole` storage slots of their own, whose
-    // range is never provably within `maxStorageBufferRange`; a replay variant's are read through
-    // their root entries, as its other slots are, and under the identity domains each is its device
-    // address, as every slot is there.
+    // Source buffers no accessed slot shares: read-only `Whole` slots of their own, each its device
+    // address, as every slot is.
     let mut own: Vec<(SlotRef, SlotLowering)> = Vec::new();
     for &s in &sources {
-        if shared_slot(s).is_some() {
-            continue;
-        }
-        if replay || identity(p) {
+        if shared_slot(s).is_none() {
             own.push((s, psb_lowering(Window::Whole)?));
-            continue;
-        }
-        cx.facts.insert(RuntimeFact::BufferRangeLimit { slot: s });
-        let l = if cx.inputs.psb_slots.contains(&s) {
-            if !addressed {
-                return Err(range_variant());
-            }
-            psb_lowering(Window::Whole)?
-        } else {
-            SlotLowering::View
-        };
-        own.push((s, l));
-    }
-    // The push fields as they will be once the slot forms are final: a device-address slot reads
-    // the root table instead of its residual. The `ArgumentTable` is one more uniform buffer when
-    // they spill (the synthetic bindings count against the limits).
-    let forms = memory
-        .slots
-        .iter()
-        .zip(&lowering)
-        .filter_map(|(plan, l)| l.map(|l| (plan.slot, l)))
-        .chain(own.iter().copied());
-    let mut census = Census::new(
-        &cx.push,
-        (
-            cx.families.access.dynamic.used,
-            identity(p),
-            own_addresses,
-            (crate::lower::push::base(cx), p.push_window()),
-        ),
-        forms,
-        m,
-    )?;
-    if addressed {
-        // The storage views the step may move, the highest Metal index first: the accessed slots
-        // (by their chosen windows) in memory-plan order, then the source buffers of their own.
-        // A stable sort read from its end takes the last of equal indices, as the search for the
-        // greatest index per step once did.
-        let storage = SlotLowering::View;
-        let mut order: Vec<(u32, Moved)> = Vec::new();
-        for (i, (plan, (l, w))) in memory
-            .slots
-            .iter()
-            .zip(lowering.iter().zip(&windows))
-            .enumerate()
-        {
-            m.tick(1)?;
-            if let (Some(l), Some(w)) = (l, w) {
-                if *l == storage {
-                    order.push((plan.slot.index, Moved::Accessed(i, *w)));
-                }
-            }
-        }
-        for (k, (s, l)) in own.iter().enumerate() {
-            m.tick(1)?;
-            if *l == storage {
-                order.push((s.index, Moved::Own(k)));
-            }
-        }
-        order.sort_by_key(|(index, _)| *index);
-        loop {
-            m.tick(1)?;
-            let total = cx.descriptors.plus(&census.counts(stage));
-            let storage_bound = matches!(
-                total.exceeded(limits),
-                Some((
-                    VkLimit::MaxPerStageDescriptorStorageBuffers | VkLimit::MaxPerStageResources,
-                    _,
-                    _
-                ))
-            );
-            if !storage_bound {
-                break;
-            }
-            let Some((_, moved)) = order.pop() else {
-                break;
-            };
-            match moved {
-                Moved::Accessed(i, window) => {
-                    let psb = psb_lowering(window)?;
-                    if let (Some(l), Some(plan)) = (lowering.get_mut(i), memory.slots.get(i)) {
-                        *l = Some(psb);
-                        census.addressed(plan.slot);
-                    }
-                }
-                Moved::Own(k) => {
-                    let psb = psb_lowering(Window::Whole)?;
-                    if let Some((s, l)) = own.get_mut(k) {
-                        *l = psb;
-                        census.addressed(*s);
-                    }
-                }
-            }
         }
     }
     let mut slots = Vec::with_capacity(memory.slots.len());
@@ -1395,6 +1201,9 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
             }
             SlotLowering::Psb { .. } => {
                 addressed_slot(cx, plan.slot);
+                if cx.families.access.variable.contains(&plan.slot) {
+                    cx.families.access.bounded.insert(i);
+                }
                 if let Some(align) = address_alignment(cx, plan) {
                     // A word memory's base is a multiple of 4; a slot each of whose accesses is
                     // one narrow unit needs only that unit's alignment.
@@ -1449,20 +1258,24 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
     if bound && views {
         cx.families.access.robust_views = true;
         cx.facts.insert(RuntimeFact::RobustStorageBuffers);
-        // A checked load outside its buffer reads the zero range only where a checked slot is
-        // left.
-        if cx.families.access.variable.is_empty() {
-            cx.push.remove(&PushField::ZeroAddress);
-        }
     }
-    let counts = census.counts(stage);
-    cx.descriptors = cx.descriptors.plus(&counts);
+    place_zero_address(cx, &lowering, &own);
+    // A bound kernel's storage views are its only descriptors of this family.
+    let storage = slots
+        .iter()
+        .flatten()
+        .filter(|c| c.form == BufferForm::Descriptor)
+        .count();
+    cx.descriptors = cx.descriptors.plus(&DescriptorCounts {
+        storage_buffers: u32::try_from(storage).unwrap_or(u32::MAX),
+        ..DescriptorCounts::default()
+    });
     let window = (crate::lower::push::base(cx), p.push_window());
     cx.families.access.argument_table = table::spills(stage, window, &cx.push);
-    // Under the identity domains a function whose fields spill, of any stage, reads them from a
-    // parameter block whose address its window holds first: a render pipeline's stages too, in
-    // their shares of the device's one range (`push::vertex_end`).
-    if cx.families.access.argument_table && identity(p) {
+    // A function whose fields spill, of any stage, reads them from a parameter block whose address
+    // its window holds first: a render pipeline's stages too, in their shares of the device's one
+    // range (`push::vertex_end`).
+    if cx.families.access.argument_table {
         cx.push.insert(PushField::ArgumentTableAddress);
     }
     let mut sourced: Vec<pulled::PulledSlot> = own
@@ -1484,11 +1297,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
     cx.families.access.pulled = sourced;
     cx.families.access.unwritten = unwritten_slots(cx, &lowering, &sources);
     cx.families.access.slots = lowering;
-    // The root table's bounds; under the identity domains a slot's accesses are checked against
-    // its pushed length instead (`variable`).
-    cx.families.access.psb_contained = !identity(p);
     cx.families.access.psb_units = psb::narrow_units(p);
-    cx.families.access.identity = identity(p);
     Ok(slots)
 }
 
@@ -1505,7 +1314,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
 /// ([`AccessPlan::reach`]). 1 for an argument with no alignment or one of 1, which states none;
 /// `None` for a buffer-table element and an argument buffer.
 fn address_alignment(cx: &SelectCx<'_>, plan: &SlotPlan) -> Option<u32> {
-    if !identity(cx.profile) || plan.element.is_some() || plan.argument_buffer {
+    if plan.element.is_some() || plan.argument_buffer {
         return None;
     }
     let twos = cx
@@ -1545,7 +1354,6 @@ fn unwritten_slots(
                 .any(|&(key, _)| module.symbols().get(key) == Some(BUFFER_NO_ALIAS))
         })
     };
-    let identity = identity(cx.profile);
     cx.memory
         .slots
         .iter()
@@ -1555,9 +1363,7 @@ fn unwritten_slots(
             let unwritten = !plan.access.write && !plan.wide.write && unaliased(plan.param);
             let read_only = match l {
                 Some(SlotLowering::View) => unwritten,
-                Some(SlotLowering::Psb { .. }) if identity => {
-                    unwritten || plan.space == AddrSpace::Constant
-                }
+                Some(SlotLowering::Psb { .. }) => unwritten || plan.space == AddrSpace::Constant,
                 _ => false,
             };
             read_only
@@ -1574,29 +1380,20 @@ fn unwritten_slots(
 /// flat variant (`LoweringInputs::flat_grid`) or a folded variant
 /// (`LoweringInputs::folded_groups`), before its slots' forms are chosen: a kernel with neither a
 /// stage-input descriptor or fetch (`sources`) nor a tile function's attachments, or for a replay
-/// variant also a vertex function whose fetch is all pulled or a fragment function, or for a folded variant
-/// also an object function (whose draw's pieces fold its grid, `bind::mesh_arguments`), on a
-/// profile with device addresses. A replay variant reads every `SlotGuestBase` the selection asked for from its
-/// slot's root entry instead ([`replay_guest_base`]), so the push block holds the root table's
-/// address in its place; and a kernel that reads a grid builtin reads its `DispatchRegion` from the
-/// region record the replay's preprocess writes per command and region ([`replay_region`]), so the
-/// push block holds that record's address in its place. A flat variant reads the record's
-/// `threads_per_grid` whatever builtins it reads, from a replay's record or, bound as any other
-/// kernel, from the record a preprocess writes for its dispatch beside the group counts; and it
-/// runs no emulated simdgroups: its threads return early past the grid, which no workgroup
-/// barrier may follow. A folded variant reads its group counts and every grid builtin's region
-/// from the record a preprocess writes for its dispatch, whatever builtins it reads; its
-/// workgroups past Metal's last threadgroup return early as wholes, so it runs emulated
-/// simdgroups too.
+/// variant also a vertex function whose fetch is all pulled or a fragment function, or for a folded
+/// variant also an object function (whose draw's pieces fold its grid, `bind::mesh_arguments`). A
+/// replay variant reads every `SlotGuestBase` the selection asked for from its slot's root entry
+/// instead ([`replay_guest_base`]), so the push block holds the root table's address in its place;
+/// and a kernel that reads a grid builtin reads its `DispatchRegion` from the region record the
+/// replay's preprocess writes per command and region ([`replay_region`]), so the push block holds
+/// that record's address in its place. A flat variant reads the record's `threads_per_grid`
+/// whatever builtins it reads, from a replay's record or, bound as any other kernel, from the
+/// record a preprocess writes for its dispatch beside the group counts; and it runs no emulated
+/// simdgroups: its threads return early past the grid, which no workgroup barrier may follow. A
+/// folded variant reads its group counts and every grid builtin's region from the record a
+/// preprocess writes for its dispatch, whatever builtins it reads; its workgroups past Metal's last
+/// threadgroup return early as wholes, so it runs emulated simdgroups too.
 fn plan_replay(cx: &mut SelectCx<'_>, sources: &[SlotRef]) -> Result<(), Error> {
-    let p = cx.profile;
-    if p.fields().buffer_access != BufferAccess::Addressed {
-        return Err(Unsupported::needs_any_of(
-            Feature::GpuEncodedIndirectCommands,
-            vec![p.addressed_needs()],
-        )
-        .into());
-    }
     // A replayed command is a compute dispatch with no stage-in region and no tile pass, or a
     // draw whose vertex function fetches no attribute in fixed function: its buffers are the
     // record's, read through the slot table, which a pulled attribute's read reaches and
@@ -1711,15 +1508,6 @@ pub fn replay_guest_base(
     fb.convert(crate::spirv::ir::ConvOp::Bitcast, base, uvec2)
 }
 
-/// A storage slot the per-stage limit fallback moves to its device address.
-#[derive(Clone, Copy)]
-enum Moved {
-    /// Memory-plan slot `.0`, with its chosen window.
-    Accessed(usize, Window),
-    /// The `.0`th source buffer of its own.
-    Own(usize),
-}
-
 /// The device-address lowering of a slot with `window`: the window's start fixes how the `u32`
 /// pointer offset maps back to a 64-bit displacement from the bind offset, which is exact for every
 /// window of at most 2³² bytes. A `Bounded` window longer than that holds constant offsets the
@@ -1728,13 +1516,13 @@ fn psb_lowering(window: Window) -> Result<SlotLowering, Error> {
     match window {
         Window::Whole => Ok(SlotLowering::Psb { start: 0 }),
         Window::Bounded { start, len } if len <= 1u64 << 32 => Ok(SlotLowering::Psb { start }),
-        Window::Bounded { .. } => Err(refuse()),
+        Window::Bounded { .. } => Err(refuse(AccessCause::OffsetWidth)),
     }
 }
 
-/// Accept the push placement: every field placed in the `ArgumentTable` is read from the table's
-/// uniform buffer ([`table`]), whose descriptor [`finish_slots`] counted from the same field set,
-/// and the table fits `maxUniformBufferRange`.
+/// Accept the push placement: every field placed in the `ArgumentTable` is read from the parameter
+/// block at the pushed `ArgumentTableAddress`, which [`finish_slots`] placed from the same field
+/// set.
 pub fn accept_placement(cx: &SelectCx<'_>, placement: &PushPlacement) -> Result<(), Error> {
     let spilled = placement
         .fields
@@ -1744,18 +1532,6 @@ pub fn accept_placement(cx: &SelectCx<'_>, placement: &PushPlacement) -> Result<
         return Err(
             cx.invariant("the push placement disagrees with the counted ArgumentTable descriptor")
         );
-    }
-    let range = cx.profile.fields().limits.max_uniform_buffer_range;
-    if placement.argument_table_size > range && !cx.families.access.identity {
-        return Err(Unsupported::needs(
-            Feature::DescriptorCount,
-            Capability::Limit {
-                limit: VkLimit::MaxUniformBufferRange,
-                required: u64::from(placement.argument_table_size),
-                available: u64::from(range),
-            },
-        )
-        .into());
     }
     Ok(())
 }
@@ -1767,25 +1543,19 @@ pub fn table_field(
     fb: &mut FunctionBuilder<'_>,
     field: PushField,
 ) -> BResult<SValue> {
-    let read = match &cx.decl.families.access.table {
-        Some(t) => table::read(fb, t, field)?,
-        // Under the identity domains the table is the parameter block at the pushed address.
-        None if cx.plan.families.access.identity => {
-            let offset = cx.plan.push.fields.iter().find_map(|f| match f.loc {
-                PushLoc::ArgumentTable { offset } if f.field == field => Some(offset),
-                _ => None,
-            });
-            match offset {
-                Some(offset) => {
-                    let block = cx.push_field(fb, PushField::ArgumentTableAddress)?;
-                    let mut lines = Vec::new();
-                    for line in table::lines(offset, field) {
-                        lines.push((line, cx.block_line(fb, block, line)?));
-                    }
-                    Some(table::field_of_lines(fb, &lines, offset, field)?)
-                }
-                None => None,
+    // The table is the parameter block at the pushed address.
+    let offset = cx.plan.push.fields.iter().find_map(|f| match f.loc {
+        PushLoc::ArgumentTable { offset } if f.field == field => Some(offset),
+        _ => None,
+    });
+    let read = match offset {
+        Some(offset) => {
+            let block = cx.push_field(fb, PushField::ArgumentTableAddress)?;
+            let mut lines = Vec::new();
+            for line in table::lines(offset, field) {
+                lines.push((line, cx.block_line(fb, block, line)?));
             }
+            Some(table::field_of_lines(fb, &lines, offset, field)?)
         }
         None => None,
     };
@@ -1805,27 +1575,12 @@ pub fn declare(
 ) -> BResult<Declared> {
     let mut d = Declared {
         local: local::declare(mb, plan)?,
-        table: match plan.families.access.identity {
-            true => None,
-            false => table::declare(mb, &plan.push)?,
-        },
         blob: match &plan.families.access.blob {
-            Some(b) => Some(crate::memory::blob::declare(mb, plan.stage, b)?),
+            Some(b) => Some(crate::memory::blob::declare(mb, b)?),
             None => None,
-        },
-        pulled: pulled::declare(mb, &plan.families.access)?,
-        handle_table: handle::declare_table(mb, plan)?,
-        sampler_table: handle::declare_sampler_table(mb, plan)?,
-        resolve: match dynamic::defines_search(&plan.families.access.dynamic) {
-            true => {
-                let wide = dynamic::wide_type(mb)?;
-                Some(crate::memory::roots::define_resolve(mb, wide)?)
-            }
-            false => None,
         },
         tile: tile::declare(mb, &plan.families.access)?,
         function_tables: function_table::declare(mb, plan)?,
-        status: absent::declare(mb, plan.stage, &plan.families.access)?,
         ..Declared::default()
     };
     for (i, s) in plan.slots.iter().enumerate() {
@@ -1873,7 +1628,7 @@ fn const_index(cx: &SelectCx<'_>, v: Value) -> Option<i64> {
 /// `pointer::null_operand`); any other constant is refused.
 fn operand(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
     if matches!(v, Value::Const(_)) && !pointer::null_constant(cx, v) {
-        return Err(refuse());
+        return Err(refuse(AccessCause::ConstantOperand));
     }
     cx.values
         .id(v)
@@ -1890,7 +1645,7 @@ fn index_form(cx: &SelectCx<'_>, v: Value) -> Result<IndexForm, Error> {
         Type::Int(bits @ 2..=31) => IndexForm::Narrow { bits: *bits },
         Type::Int(32) => IndexForm::Word,
         Type::Int(33..=64) => IndexForm::Wide,
-        _ => return Err(refuse()),
+        _ => return Err(refuse(AccessCause::IndexType)),
     })
 }
 
@@ -1986,14 +1741,18 @@ fn gep_offset_indexed(
         } else {
             match types.get(cur) {
                 Some(Type::Struct { fields, .. }) => {
-                    let k = const_index(cx, i).ok_or_else(refuse)?;
-                    let k = usize::try_from(k).map_err(|_| refuse())?;
+                    let k = const_index(cx, i)
+                        .ok_or_else(|| refuse(AccessCause::AddressComputation))?;
+                    let k =
+                        usize::try_from(k).map_err(|_| refuse(AccessCause::AddressComputation))?;
                     let off = layouts
                         .field_offsets(cur)
                         .and_then(|o| o.get(k).copied())
-                        .ok_or_else(refuse)?;
+                        .ok_or_else(|| refuse(AccessCause::AddressComputation))?;
                     konst = konst.wrapping_add(off);
-                    cur = *fields.get(k).ok_or_else(refuse)?;
+                    cur = *fields
+                        .get(k)
+                        .ok_or_else(|| refuse(AccessCause::AddressComputation))?;
                     continue;
                 }
                 Some(Type::Array { elem, len }) => {
@@ -2007,7 +1766,7 @@ fn gep_offset_indexed(
                 _ => (None, Indexed::Vector),
             }
         };
-        let scale = scale.ok_or_else(refuse)?;
+        let scale = scale.ok_or_else(|| refuse(AccessCause::AddressComputation))?;
         match const_index(cx, i) {
             Some(k) => konst = konst.wrapping_add((k as u64).wrapping_mul(scale)),
             None if scale == 0 => {}
@@ -2058,7 +1817,7 @@ fn blob_roots(
 ) -> Result<(Vec<Target>, bool, bool), Error> {
     let (targets, null, in_blob) = buffer_roots(cx, ptr, m)?;
     if in_blob && write {
-        return Err(refuse());
+        return Err(refuse(AccessCause::ReadOnlyStore));
     }
     if in_blob {
         blob::use_blob(cx)?;
@@ -2217,7 +1976,7 @@ fn select_coherent(
         }
     };
     if !matches!(c.space, AddrSpace::Device | AddrSpace::Constant) {
-        return Err(refuse());
+        return Err(refuse(AccessCause::CoherentMemory));
     }
     // The intrinsic states no alignment: the value's natural (ABI) one.
     let align = cx
@@ -2330,7 +2089,7 @@ pub fn select(
                 .value_ty(*val)
                 .ok_or_else(|| cx.invariant("a stored value without a type"))?;
             if is_ptr_ty(cx, ty) {
-                return Err(refuse());
+                return Err(refuse(AccessCause::PointerStore));
             }
             Ok(AccessStrategy::Store(select_access(
                 cx,
@@ -2367,12 +2126,12 @@ pub fn select(
             let t = select_side(cx, *t)?;
             let f = select_side(cx, *f)?;
             let c = match c {
-                Value::Const(_) => return Err(refuse()),
+                Value::Const(_) => return Err(refuse(AccessCause::ConstantCondition)),
                 c => operand(cx, *c)?,
             };
             Ok(AccessStrategy::Pointer(PtrOp::Select { c, t, f }))
         }
-        _ => Err(refuse()),
+        _ => Err(refuse(AccessCause::Operation)),
     }
 }
 
@@ -2468,6 +2227,6 @@ fn volatile_form(s: AccessStrategy) -> Result<AccessStrategy, Error> {
         AccessStrategy::Handle(handle::HandleStrategy::SamplerLookup(a)) => AccessStrategy::Handle(
             handle::HandleStrategy::SamplerLookup(Box::new(a.volatile())),
         ),
-        _ => return Err(refuse()),
+        _ => return Err(refuse(AccessCause::Volatile)),
     })
 }

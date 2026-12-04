@@ -172,7 +172,7 @@ impl FunctionBuilder<'_> {
                 }
                 self.bool_ty(x.n)?
             }
-            BinOp::IAddCarry | BinOp::ISubBorrow | BinOp::UMulExtended | BinOp::SMulExtended => {
+            BinOp::IAddCarry | BinOp::UMulExtended | BinOp::SMulExtended => {
                 // The struct members, and so both operands, share one type; all but
                 // `SMulExtended` require it unsigned.
                 let unsigned = op != BinOp::SMulExtended;
@@ -227,7 +227,7 @@ impl FunctionBuilder<'_> {
     /// (`VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS` 101.2145 on the UHD Graphics 630) answers garbage
     /// high words for both, different from run to run, while its 32-bit forms and its 64-bit
     /// divisions are exact there (the runtime's device test
-    /// `a_kernel_s_64_bit_multiply_high_and_division_are_exact`, measured in job m3-max-32600).
+    /// `a_kernel_s_64_bit_multiply_high_and_division_are_exact`).
     fn mul_extended_from_halves(
         &mut self,
         op: BinOp,

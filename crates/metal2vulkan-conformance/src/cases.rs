@@ -47,6 +47,7 @@ pub mod blend_interactions;
 pub mod blend_sweeps;
 pub mod blit_encoder_commands;
 pub mod blit_indirect_commands;
+pub mod block_writes_only;
 pub mod border_swizzles;
 pub mod buffer_bind_off_alignment;
 pub mod buffer_blits;
@@ -71,6 +72,7 @@ pub mod compute_render_chains;
 pub mod compute_threadgroups;
 pub mod copy_out_strides;
 pub mod denormal_word_fetches;
+pub mod depth_colour_reads;
 pub mod depth_resolve_pairs;
 pub mod depth_stencil_copies;
 pub mod depth_stencil_space;
@@ -110,6 +112,7 @@ pub mod heap_metal_sizes;
 pub mod host_detach;
 pub mod host_page_writes;
 pub mod imageblock_sizes;
+pub mod imageblock_slice_past_grid;
 pub mod indirect_command_depth;
 pub mod indirect_commands;
 pub mod indirect_private_types;
@@ -118,6 +121,7 @@ pub mod int_attributes;
 pub mod layered_targets;
 pub mod level_sizes;
 pub mod library_facts;
+pub mod managed_naming;
 pub mod math_routines;
 pub mod mesh_barriers;
 pub mod mesh_commands;
@@ -182,8 +186,10 @@ pub mod simdgroup_lockstep;
 pub mod snorm_tile_store;
 pub mod sparse_heaps;
 pub mod sparse_mappings;
+pub mod sparse_status;
 pub mod sparse_tiles;
 pub mod srgb_fetch;
+pub mod srgb_storage_fragment_writes;
 pub mod srgb_storage_writes;
 pub mod stage_in_regions;
 pub mod stage_in_unread;
@@ -382,6 +388,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
         cases.push(Box::new(case));
     }
     for case in depth_texel_reads::all() {
+        cases.push(Box::new(case));
+    }
+    for case in depth_colour_reads::all() {
         cases.push(Box::new(case));
     }
     for case in extended_range_two_planes::all() {
@@ -590,6 +599,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.extend(sparse_mappings::all());
     cases.extend(command_buffer_facts::all());
     cases.extend(empty_command_buffers::all());
+    cases.extend(managed_naming::all());
     cases.extend(fresh_contents::all());
     cases.extend(sample_positions::all());
     cases.extend(
@@ -615,6 +625,11 @@ pub fn all() -> Vec<Box<dyn Case>> {
         cases.push(Box::new(case));
     }
     cases.push(Box::new(srgb_storage_writes::SrgbStorageWrites));
+    cases.push(Box::new(block_writes_only::BlockWritesOnlyWrites));
+    cases.push(Box::new(sparse_status::SparseStatusPlain));
+    cases.push(Box::new(
+        srgb_storage_fragment_writes::SrgbStorageFragmentWrites,
+    ));
     cases.extend(norm_storage_writes::NormStorageWrites::all());
     cases.extend(texel_swizzles::all());
     for case in swizzled_storage::all() {
@@ -656,6 +671,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.push(Box::new(buffer_bind_off_alignment::BufferBindOffAlignment));
     cases.push(Box::new(threadgroup_start::ThreadgroupStart));
     cases.push(Box::new(imageblock_sizes::ImageblockSizes));
+    cases.push(Box::new(
+        imageblock_slice_past_grid::ImageblockSlicePastGrid,
+    ));
     cases.push(Box::new(nan_integer_conversions::NanIntegerConversions));
     cases.push(Box::new(function_constants_half3::FunctionConstantsHalf3));
     cases.push(Box::new(bicubic_texel_classes::BicubicTexelClasses));

@@ -170,12 +170,12 @@ pub const fn shape(f: PushField) -> FieldShape {
     match f {
         PushField::ArgumentTableAddress
         | PushField::RootTableAddress
-        | PushField::ExecutionStatusAddress
         | PushField::CaptureIndexAddress
         | PushField::MergedDrawAddress
-        | PushField::CommandRecordsAddress
         | PushField::ReplayRegionAddress
         | PushField::TessellationFactorAddress
+        | PushField::PatchIndexAddress
+        | PushField::ControlPointIndexAddress
         | PushField::PrivateArenaAddress => FieldShape::U64,
         // A Metal address, low word first: the same eight bytes as a `u64`, readable without
         // `shaderInt64`.
@@ -187,10 +187,6 @@ pub const fn shape(f: PushField) -> FieldShape {
         PushField::DepthClampRange => FieldShape::UVec2,
         // The alpha test reference's code.
         PushField::AlphaTestReference => FieldShape::U32,
-        // The blend color and one minus it, four `f32`s' bits each.
-        // The blend color as the encoder set it, four `f32`s' bits.
-        PushField::HalfBlendColor => FieldShape::UVec4Array(1),
-        // A draw's depth bias: its constant, slope and clamp as `f32`s' bits, and a zero word.
         // Base vertex, base instance.
         PushField::BaseVertexInstance => FieldShape::UVec2,
         // The draw's vertices per primitive, and the stencil bit a draw keeps.
@@ -200,7 +196,10 @@ pub const fn shape(f: PushField) -> FieldShape {
         // A constexpr sampler's index in its use's sampler array, and the sampled-texture array's
         // element a fetched color attachment is read through.
         PushField::ConstexprSampler(_) | PushField::FetchedColor { .. } => FieldShape::U32,
-        // The residual is below `min{Storage,Uniform}BufferOffsetAlignment`.
+        // A slot's residual, its bind offset less its descriptor base modulo 2^32: hundreds or
+        // thousands of bytes where several bind offsets share one descriptor range
+        // (`tests::engine_access`'s `a_constant_slot_reads_exactly_far_above_its_descriptor_base`);
+        // and a pulled vertex buffer layout's stride.
         PushField::SlotBindOffset(_) | PushField::VertexBufferStride(_) => FieldShape::U32,
         // The bytes of a slot's buffer before its bind offset, and its length: each at most 2 GiB
         // under the identity domains.
@@ -234,9 +233,6 @@ pub const fn shape(f: PushField) -> FieldShape {
         | PushField::ControlPointIndexOffset => FieldShape::U32,
         // A band's viewport half extent and half width, four `f32`s.
         PushField::LineBand => FieldShape::UVec4Array(1),
-        // The whole indices from the bound index offset to the buffer's end, unsaturated:
-        // `firstIndex + indexCount` reaches `2^33`.
-        PushField::IndexCapacity => FieldShape::U64,
         // The floor's tail word, pushed zero.
         PushField::TailWord => FieldShape::U32,
     }
@@ -771,25 +767,31 @@ mod tests {
         }
     }
 
-    /// The control stage's push range fits below a post-tessellation vertex function's window in
-    /// either form, with every factor step and scale, so link places it at 0 beside any pair of
-    /// functions; a fragment function behind such a vertex function that pushes nothing starts
-    /// past it too, and behind any other at 0.
+    /// The control stage's push range fits below a post-tessellation vertex function's window with
+    /// every factor step, scale and control-point index type its form takes, so
+    /// link places it at 0 beside any pair of functions; a fragment function behind such a vertex
+    /// function that pushes nothing starts past it too, and behind any other at 0.
     #[test]
     fn the_control_stage_fits_below_a_post_tessellation_window() {
+        use crate::metal::TessellationControlPointIndexType as IndexType;
         use crate::metal::TessellationFactorStepFunction as Step;
-        use crate::pipeline::link::tessellation::control::Control;
+        use crate::pipeline::link::tessellation::control::{address_fits, Control};
         let steps = [
             Step::Constant,
             Step::PerPatch,
             Step::PerInstance,
             Step::PerPatchAndPerInstance,
         ];
-        for addressed in [false, true] {
-            for step in steps {
-                for scale in [false, true] {
-                    let (bytes, align) = Control::push_bytes(addressed, step, scale);
-                    assert!(bytes <= TESSELLATION_BASE, "{addressed} {step:?} {scale}");
+        let types = [IndexType::None, IndexType::UInt16, IndexType::UInt32];
+        for step in steps {
+            for scale in [false, true] {
+                for index_type in types {
+                    if !address_fits(step, scale, index_type) {
+                        continue;
+                    }
+                    let (bytes, align) = Control::push_bytes(step, scale, index_type);
+                    let case = format!("{step:?} {scale} {index_type:?}");
+                    assert!(bytes <= TESSELLATION_BASE, "{case}");
                     assert_eq!(TESSELLATION_BASE % align, 0);
                 }
             }
@@ -916,7 +918,6 @@ mod tests {
         let kinds = |stage: Stage, i: u32| {
             [
                 PushField::RootTableAddress,
-                PushField::ExecutionStatusAddress,
                 PushField::DispatchRegion,
                 PushField::BaseVertexInstance,
                 PushField::SlotBindOffset(slot(stage, i)),
@@ -946,82 +947,8 @@ mod tests {
         }
     }
 
-    /// `ExecutionStatusAddress` is always in the push block, where its readers find it: the
-    /// resident-miss count, and `spirv::requirements::writes`, which knows the `ExecutionStatus`
-    /// buffer by a load of this member and so needs no `ArgumentTable` path. The kind order (the
-    /// derived `Ord` of `PushField`) puts it after `ArgumentTableAddress` and `RootTableAddress`,
-    /// the only kinds that sort before it, of which a function places one at most (the first is
-    /// the identity domains', the second the table domains'), and placement fills the window as a
-    /// prefix of that order, so the field sits in the first 16 bytes of its stage window whatever
-    /// else the function pushes; every window holds 64. Checked for every stage, with neither
-    /// address and with each, alone and with every later kind at its largest count (every buffer
-    /// slot's residual and guest base, 31 strides), which spills.
-    #[test]
-    fn the_status_address_is_always_placed_in_the_push_block() {
-        for stage in [Stage::Vertex, Stage::Fragment, Stage::Kernel] {
-            let slot = |index| SlotRef {
-                stage,
-                class: SlotClass::Buffer,
-                index,
-            };
-            let kinds = [
-                PushField::ArgumentTableAddress,
-                PushField::RootTableAddress,
-                PushField::ExecutionStatusAddress,
-                PushField::DispatchRegion,
-                PushField::BaseVertexInstance,
-                PushField::SlotBindOffset(slot(0)),
-                PushField::SlotGuestBase(slot(0)),
-                PushField::VertexBufferStride(0),
-            ];
-            let before: Vec<PushField> = kinds
-                .into_iter()
-                .filter(|k| *k < PushField::ExecutionStatusAddress)
-                .collect();
-            assert_eq!(
-                before,
-                [PushField::ArgumentTableAddress, PushField::RootTableAddress]
-            );
-            let mut later =
-                BTreeSet::from([PushField::DispatchRegion, PushField::BaseVertexInstance]);
-            for i in 0..31 {
-                later.insert(PushField::SlotBindOffset(slot(i)));
-                later.insert(PushField::SlotGuestBase(slot(i)));
-                later.insert(PushField::VertexBufferStride(i));
-            }
-            let (start, end) = window(stage, 0, LEAST_BYTES);
-            let firsts = [
-                None,
-                Some(PushField::RootTableAddress),
-                Some(PushField::ArgumentTableAddress),
-            ];
-            for first in firsts {
-                for rest in [BTreeSet::new(), later.clone()] {
-                    let spills = !rest.is_empty();
-                    let mut fields = rest;
-                    fields.insert(PushField::ExecutionStatusAddress);
-                    fields.extend(first);
-                    let placement = place(stage, 0, LEAST_BYTES, &fields);
-                    let status = placement
-                        .fields
-                        .iter()
-                        .find(|f| f.field == PushField::ExecutionStatusAddress)
-                        .expect("placed");
-                    let at = start + 8 * u32::from(first.is_some());
-                    assert_eq!(
-                        status.loc,
-                        PushLoc::Push { offset: at },
-                        "{stage:?} {first:?}"
-                    );
-                    assert!(at + status.size <= end);
-                    assert_eq!(placement.argument_table_size > 0, spills, "{stage:?}");
-                }
-            }
-        }
-    }
-
     /// A vertex function's index address is a hole the consumer fills, which must be in the push
-    /// block: the placement order puts it right after the two other addresses, so the vertex
+    /// block: the placement order puts it right after the root table's address, so the vertex
     /// window holds it whatever else the function reads, and its layout follows the window's
     /// other fields.
     #[test]
@@ -1039,23 +966,20 @@ mod tests {
             later.insert(PushField::VertexBufferStride(i));
         }
         let (start, end) = window(Stage::Vertex, 0, LEAST_BYTES);
-        for (root, status) in [(false, false), (true, false), (false, true), (true, true)] {
+        for root in [false, true] {
             let mut fields = later.clone();
             fields.insert(PushField::CaptureIndexAddress);
             if root {
                 fields.insert(PushField::RootTableAddress);
             }
-            if status {
-                fields.insert(PushField::ExecutionStatusAddress);
-            }
             let placement = check_in(Stage::Vertex, 0, LEAST_BYTES, &fields);
-            let at = start + 8 * (u32::from(root) + u32::from(status));
+            let at = start + 8 * u32::from(root);
             let index = placement
                 .fields
                 .iter()
                 .find(|f| f.field == PushField::CaptureIndexAddress)
                 .expect("placed");
-            assert_eq!(index.loc, PushLoc::Push { offset: at }, "{root} {status}");
+            assert_eq!(index.loc, PushLoc::Push { offset: at }, "{root}");
             assert!(at + index.size <= end);
             let layout = placement
                 .fields

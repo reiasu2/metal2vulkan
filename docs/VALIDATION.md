@@ -75,6 +75,13 @@ keeps a Private device copy of every Managed buffer, as a discrete GPU does, and
 `has_unified_memory` answers false; its Vulkan device, memory types and every other answer are its
 own. So lavapipe runs both forms.
 
+The bound form of a compute function's buffer arguments (`DeviceProfile::binds_kernel_buffers`) has
+its evidence in the device tests on real cards whose query takes it, where each test prints the form
+its dispatches took (`M2V-FORM`) and `tests::pool_reach` asserts the form the query chose; CI's
+lavapipe legs take the address form, since lavapipe's `maxStorageBufferRange` of 128 MiB is below
+the 2 GiB and 15 bytes the query needs there (the harness on lavapipe: `bound_dispatches` 0 on all
+48 of its workloads, the 43 that dispatch each at their addresses).
+
 Lint the gated code without running it, in its own target directory:
 
 ```sh
@@ -102,6 +109,13 @@ test, each line printed with the test's name. One test makes a deliberately inva
 checks that its log holds exactly that message. A test process opens one instance at a time, and
 the variables are set before it starts a thread: run the tests one at a time per process (nextest
 does; libtest's runner with `--test-threads=1`).
+
+The replay player's device tests (`metal2vulkan-validation`'s `replay::rt_replay`, Linux and macOS)
+run under the same layer, through the helper the candidate runs use (`candidate::LayerOn`), at its
+settings (errors and warnings, synchronization validation on, no message limit): each test's pipeline cache directory (`ScratchCache`) puts the layer over
+the process's instances while it lives, each device the test opens must name an active validation
+tool, and when the cache goes, after the test's devices, any message in the log fails the test.
+`METAL2VULKAN_TEST_UNVALIDATED` does not reach them: they need the layer.
 
 On a machine that has no layer, `METAL2VULKAN_TEST_UNVALIDATED=1` (off unless the value is `1`)
 runs the device tests without it: the helper enables nothing, every device must then list no
@@ -276,7 +290,7 @@ changes the harness sets the base for the next.
 |---|---|---|
 | `metric` | A deterministic count per frame or per command buffer: submissions, passes, barriers, bytes copied, pipelines created; and the replay player's totals of a play (`replay-rt/STREAM/RANGE/NAME`, [REPLAY-STREAM.md](REPLAY-STREAM.md) section 10), each one two plays of one stream at one commit on one card gave alike, printed only by a play that finished its range and skipped nothing | It is larger than the base's; a replay total, when it differs from the base's either way, or when the base has it and the leg does not (`EQUAL_METRICS`) |
 | `instructions` | User-space CPU instructions per draw or per dispatch, and per harness run, the p50 over the row's timed runs: the whole process's (`harness-<runtime>/<row>/per_run`), and where the runtime names its threads, theirs with the harness's thread (`.../own_per_run`) and the rest, a driver's own threads (`.../others_per_run`) | It is more than 1% over the base's; the harness's counts are judged by the instructions gate instead (below) |
-| `gauge` | Live objects of one resource kind, the key ending in the point it was read at: `@100` and `@200` (loop iterations), `@drop` (after the device dropped) | `@drop` is not 0, or `@200` differs from `@100`; for the memory pool's `blocks`, which frees allocations an earlier workload left idle once the most bytes in use over its window falls and the device is quiet for 20 ms, only `@200` over `@100` |
+| `gauge` | Live objects of one resource kind, the key ending in the point it was read at: `@100` and `@200` (loop iterations: the harness's 100th and 200th runs, its churn rows' 100th and 200th iterations (`harness-RUNTIME/churn_all_day/KIND`, `harness-RUNTIME/churn_rest/KIND`, each iteration making and releasing every kind of its group), and a play's frames 100 and 200, where a play's record is the runtime's objects of a kind the program makes one at a time past the play's own, `replay-rt/STREAM/KIND_excess`, [REPLAY-STREAM.md](REPLAY-STREAM.md) section 10), `@drop` (after the device dropped) | `@drop` is not 0, or `@200` differs from `@100`; for the memory pool's `blocks`, which frees allocations an earlier workload left idle once the most bytes in use over its window falls and the device is quiet for 20 ms, only `@200` over `@100` |
 | `time` | A duration in microseconds: what a program waits on in a harness workload's run, timed on the host: for the frame rows (`frame`, `frame_5cb`), their throughput, two runs in flight, from one run's last completed handler to the next's, and their latency from idle as rows of their own (`<row>_from_idle`), one run in flight, from its first commit to its last completed handler; for another workload that times its command buffers, its last command buffer's commit-to-complete time (the others' lateness is a column of the harness's table and no record), else the host wall time a run adds (a run's GPU time is a record of its own, `harness-gpu-<runtime>/<row>`, parked here) | Only as a cross-GPU outlier: its ratio to the base's is more than 1.25 times the median of that ratio over at least 3 GPUs. A leg with such an outlier of a harness row's time has its harness timed once more after every leg is in, and an outlier fails the leg only where both passes agree |
 | `size` | The size a harness row whose size follows the device ran at (`long_4cb`) | Never: it says what work the row's times measured |
 | `locks` | The lock budget's locked instructions per million added commands (`lock_budget/draw`, `lock_budget/bound_draw`, `lock_budget/dispatch`; rt's `tests::locks`), the whole process's in user space, on a node whose matrix setup names its CPU's event in `M2V_LOCK_EVENT` (`cpu_core/r21d0`, `r1e25`) | The test fails past 0.25 per added command, on every node alike; on a node whose setup names the event, a GPU leg missing any of the three fails; elsewhere each budget test passes counting nothing and prints `M2V-MATRIX uncounted lock_budget/<key>`, which the leg's line shows as `not counted` |
@@ -372,7 +386,11 @@ scripts/linux-gate --cpus N [--slot NAME] [--platform amd64|arm64] \
 - `scripts/qualify-public-cases` (also run by CI) runs the public cases on lavapipe against their
   committed Metal rows, and fails on anything but a match.
 - lavapipe's vector width follows the host (128 bits on arm64, 256 on x86 with AVX2);
-  `LP_NATIVE_VECTOR_WIDTH=256` forces the wider one.
+  `LP_NATIVE_VECTOR_WIDTH=256` forces the wider one, and `LP_NATIVE_VECTOR_WIDTH=128` the narrower
+  (subgroups of 4), at which CI runs the runtime's device tests a second time. Give a run at a
+  forced width a Mesa shader cache directory of its own (`MESA_SHADER_CACHE_DIR`): llvmpipe keys
+  its disk cache without the width (Mesa 26.2.4), and a cache shared between widths hands a shader
+  texture functions of the other width, which read wrong texels or fault.
 
 ## The private corpus
 
@@ -528,9 +546,11 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   lowers of the kernel on the runtime device's own translator (`Device::translator`, under
   `LoweringInputs::kernel_variant`); variants that contain a target differently refuse the case,
   `not_supported{uncontained:variant ...}` naming the one that differs. The facts are the identity
-  domains' (`DevicePolicy`): a buffer reached through a pointer loaded from an argument buffer is
+  domains': a buffer reached through a pointer loaded from an argument buffer is
   the address the pointer holds, which nothing checks (the runtime's README states it), so such a
-  case is refused as `not_supported{uncontained:unchecked loaded_pointer}`, and an argument
+  case is refused as `not_supported{uncontained:unchecked loaded_pointer}`; threadgroup memory,
+  whose accesses no profile checks (one past it is undefined, as in Metal), is refused the same
+  way as `not_supported{uncontained:unchecked threadgroup}`; and an argument
   buffer's texture array is the descriptor arrays its resource ids' masked indices read
   (`resource-id:shader`), a read past it a texel of a bound texture or zero. Each buffer target,
   and the buffer a texture-buffer target is made over, sits between guards of its declared reach
@@ -543,11 +563,15 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   on both executors (the runtime makes it over its buffer's bytes); a kernel's visible-function
   table runs on both: the run makes it of the state, as the oracle does, each authored entry the
   handle of its linked function, and binds it at its index. A kernel's explicit imageblock runs
-  on both executors at the size the case sets (`setImageblockWidth:height:`); a tile function's
-  implicit one carries `kernel_imageblock`, a kernel's acceleration structure or
-  intersection-function table `kernel_acceleration_structure`, its stage inputs or stage-in region
-  `kernel_stage_input`, and a rasterization-rate map, a render pass's or one whose data a buffer
-  holds, `rasterization_rate_map`: each the runtime's limit, run on Metal alone. The runtime's
+  on both executors at the size the case sets (`setImageblockWidth:height:`). A kernel's stage
+  inputs of a fixed stride run on both executors under the stage-input descriptor and the
+  stage-in region the oracle sets (`executor_contract::stage_inputs`), each input's data its own
+  buffer at the slot its location takes. A tile function's implicit imageblock carries
+  `kernel_imageblock`, a kernel's acceleration structure or intersection-function table
+  `kernel_acceleration_structure`, a stage input of a dynamic stride `dynamic_stage_in_stride`
+  (the runtime's compute encoder binds no stride), and a rasterization-rate map, a render pass's
+  or one whose data a buffer holds, `rasterization_rate_map`: each the runtime's limit, run on
+  Metal alone. The runtime's
   indirect command buffer holds kernel-encoded indexed draws that inherit the pipeline state and
   bind their own buffers; one of compute commands carries `indirect_compute_commands`, one that
   allows other draws `indirect_draw_types`, one whose commands set their own pipeline state or
@@ -580,11 +604,10 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   `not_supported{uncontained:unchecked vertex_input}`. A rasterization-disabled vertex case renders
   into the oracle's 1x1 `R8Unorm` attachment, and a fragment case of no attachment into the
   oracle's pass of none: `renderTargetWidth` and `renderTargetHeight` 1, `defaultRasterSampleCount`
-  the case's samples. A depth/stencil attachment of both aspects, a patch draw through a patch or
-  control-point index buffer, or an out-of-bounds target other than an attribute buffer is refused
-  `not_supported{executor_not_implemented}`: the runtime route makes no such draw. A vertex
-  buffer's dynamic stride carries `dynamic_vertex_stride` and a fragment
-  function's imageblock `fragment_imageblock`, each the runtime's limit. An indexed
+  the case's samples. A depth/stencil attachment of both aspects or an out-of-bounds target other
+  than an attribute buffer is refused `not_supported{executor_not_implemented}`: the runtime
+  route makes no such draw. A vertex buffer's dynamic stride carries `dynamic_vertex_stride` and a
+  fragment function's imageblock `fragment_imageblock`, each the runtime's limit. An indexed
   draw past its index buffer, which the runtime refuses as Metal's validation does
   (`Refusal::IndexBufferOffset`), carries `index_buffer_past_end`, and a depth/stencil attachment
   of both aspects, the oracle's two textures, which the runtime renders into in no one pass yet
@@ -604,17 +627,59 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   case's facts, and no SPIR-V, status, subgroup shape, module containment or artifact. The comparison bounds `ReductionOrder` by the
   simdgroup float sums and products the case's AIR calls, the operations the translator's census
   names for that note.
-- **The verdict.** A row whose bytes equal Metal's, or differ within its comparison class's
-  bound, is a `Match`. A difference is never a match: under a class unbounded by precision notes
-  it is a `NotedDifference` (the notes can explain a difference; whether they explain this one is
-  not checked), counted in its own `noted_difference` column, and otherwise a `Mismatch`. A
-  difference of a case the C3 reviewed list holds under an answer gap its structure meets stays a
+- **The verdict.** A row's output is judged against Metal's one 32-bit little-endian word at a
+  time. An equal word matches. A differing word is excused only by a precision note that reaches
+  it. What reaches a word is read from the case's AIR: the float lanes the word holds, and the
+  operation families whose results feed it (float arithmetic, division, fused multiply-add, `dot`,
+  `mix`, minimum and maximum, other functions, packs, textures, group operations, stage inputs,
+  `half` operations and conversions to or from `half`, and a store another thread of the kernel
+  may make there). A buffer's words are read from the
+  stores that write it. A fragment function's render target's words are read from the colour it
+  returns for that target: each channel of a texel takes the families of the colour's lane it
+  holds, with those of the function's other outputs that decide whether or how the write lands (a
+  depth, a sample mask, a stencil reference, a second blend source) and, where a return or a
+  discard depends on a branch, every branch condition's. A note of the module whose entry writes
+  the output reaches the words its operations feed; a note of any other module reaches every
+  word, and so does every note of a word the scan cannot follow (a load of memory the function
+  writes, a call outside the intrinsic families, an output the scan does not trace: a render
+  target another stage or an imageblock writes, a depth or stencil attachment, a texture). A note
+  with a bound (a lane table, the
+  reassociation bound, the denormal boundary, two NaNs, a `half` texel's ulp) makes a word within
+  it a match; a note with no bound makes it a noted word. A row whose differing words are all
+  within bounds is a `Match`; one with a noted word and no unexcused word is a `NotedDifference`,
+  counted in its own `noted_difference` column; a word no reaching note excuses makes it a
+  `Mismatch`. A difference of a case the C3 reviewed list holds under an answer gap its structure meets stays a
   `Mismatch`, its row and batch line naming the gap (`held_open_by`): the user's decision of
-  2026-10-06 keeps answer gaps open until an exact emulation exists.
+  2026-10-06 keeps answer gaps open until an exact emulation exists. Two gaps are decided by a
+  row's words, never listed by case: a mismatch whose every unexcused word is reached by
+  `FragmentSimdgroupGrouping`, or every one by `QuadsSplitByClipping`, is held open as
+  `helper_thread_words`, and one whose every unexcused word is reached by
+  `UnorderedFetchWithinDraw` as `ordered_fetch_within_draw`. None of these notes excuses a word.
+  In a case held as `helper_thread_words`, the words differ by four mechanisms, each giving a
+  Metal answer, not the reference's:
+  - *Apple's partial quads* (`FragmentSimdgroupGrouping`). Under a function that discards, the
+    M3 Max shades some quads as partial quads, each run naming the quad's other covered pixels as
+    helpers: 3 of the 16 quads of an 8x8 target, 2 to 4 of the 12 of a 7x5 one. lavapipe and the
+    Radeon 780M shade each quad whole and name none.
+  - *The clip seam* (`QuadsSplitByClipping`), lavapipe only. llvmpipe clips the full-screen
+    triangle to the viewport and draws two triangles that meet on the diagonal from (0, H) to
+    (W, 0). A quad that diagonal crosses runs once per piece, each run keeping all four lanes, so a
+    helper query in either run names the other piece's covered pixels as helpers: on an 8x8 target
+    the quad at pixel (6, 0) answers 0xe in one run and 0x1 in the other, where Metal answers 0x0.
+    The Radeon 780M does not split this triangle.
+  - *Lane order* (`FragmentSimdgroupGrouping`), the Radeon 780M. RADV's 32-lane fragment subgroup
+    holds the same 8x4 pixel block as Apple's simdgroup, but orders its quads by 4x4 tile (the
+    quads at (0, 0), (2, 0), (0, 2) and (2, 2), then the right-hand tile's) where Apple orders them
+    row by row, so a lane index, a shuffle or a scan reaches another pixel.
+  - *An 8-lane subgroup* (`FragmentSimdgroupGrouping`), lavapipe on x86. The fragment subgroup
+    holds 8 pixels, the pixels of Apple's lanes 0 to 7, so a fill from lanes 8 to 31 reads a lane
+    that holds no pixel, an inactive lane whose read Metal leaves undefined.
 - **Batches.** `--batch --out OUT` runs every selected case, one process per case, each killed
   whole after `--run-timeout`, resuming from `OUT/done.tsv`; `--batch-report` and
   `--batch-install STORE` read and install the results. A batch starts no GPU run while the
-  tripwire exists.
+  tripwire exists. The report prints, per case and in total, the words matched exactly, within
+  each note's bound and only noted, by note, the unexcused words, and the cases with a differing
+  word the scan could not follow.
 - **What counts.** An observation is current only for the product, executor and runtime versions
   it was made with: a row records the product fingerprint, the executor ABI and `RUNTIME_VERSION`,
   and a change of any makes it stale until it is rerun. A stored observation, a valid module or a

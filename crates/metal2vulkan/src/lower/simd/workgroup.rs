@@ -22,7 +22,9 @@
 //! workgroup-uniform control flow. In a block [`super::uniform`] proves uniform every thread of
 //! the threadgroup executes the operation, so the active lanes of a simdgroup are exactly its
 //! lanes below `N` (the last simdgroup of a threadgroup whose size is not a multiple of 32 is
-//! partially occupied, as in Metal). A kernel with an operation in any other block is emitted
+//! partially occupied, as in Metal; in a kernel's partial threadgroup, `N` is the threads Metal
+//! runs in it, and the invocations past them walk to each exchange never live, as
+//! `super::divergent` walks them). A kernel with an operation in any other block is emitted
 //! predicated ([`super::divergent`]): every invocation executes the operation, and the invocations
 //! that do not execute it in the source publish an inactive flag beside their words
 //! (`EmitCx::active`), so the active lanes are the lanes below `N` whose flag is set; a read of a
@@ -41,8 +43,9 @@
 //!   shuffles keep Metal's rule of reading the calling lane where the source leaves the simdgroup
 //!   or quad;
 //! - simdgroup reductions combine the lanes below `N` in a tree of five exchange rounds
-//!   (`tree_fold`): exact for integers, a narrow float sum rounded after each addition, and a float
-//!   sum's association order the tree's (`ReductionOrder` is recorded as in every tier); prefix
+//!   (`tree_fold`): exact for integers, a narrow float sum rounded after each addition (for `half`,
+//!   Metal's tree, `group::half_tree`), and another float sum's association order the tree's
+//!   (`ReductionOrder` is recorded as in every tier); prefix
 //!   sums take five rounds too (`tree_scan`; a float exclusive sum shifts the operands one lane
 //!   first), exact for integers and associated as the rounds for floats;
 //! - votes and ballots OR each lane's bit into the simdgroup's word (bit `i` is Metal lane `i`)
@@ -75,11 +78,11 @@
 //! `Reconvergence::Guaranteed`.
 
 use crate::air::intrinsics::{GroupOp, MemFlags};
-use crate::air::ir::ValueId;
+use crate::air::ir::{BinOp as AirBin, ValueId};
 use crate::budget::Meter;
 use crate::error::{Error, Feature, LowerFamily, Unsupported};
 use crate::lower::arith::legal::{Form, Held};
-use crate::lower::arith::{narrow, ops, wide};
+use crate::lower::arith::{narrow, ops};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
 use crate::lower::strategy::Strategy;
@@ -94,14 +97,15 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::{ConstId, DemoteTy, GlobalId, TypeId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, GlslOp, GroupArith, MemAccess, MemoryOrder, Scope,
-    Semantics, SpecOp, StorageClass, Type,
+    BinOp, ConstBits, Constant, Contraction, ConvOp, GlslOp, GroupArith, MemAccess, MemoryOrder,
+    Scope, Semantics, SpecOp, StorageClass, Type,
 };
 
 use super::agx::AgxStrategy;
 use super::divergent;
 use super::group::{
-    bin_k, fill_source, k, minus_zero_unless, nth, post, pre, quad_tree, Exchange, Lane, SIMD_WIDTH,
+    bin_k, fill_source, k, minus_zero_unless, nth, post, pre, quad_tree, sixteen_bit_half,
+    Exchange, Lane, SIMD_WIDTH,
 };
 use super::matrix::MatrixStrategy;
 use super::uniform::Uniformity;
@@ -208,7 +212,10 @@ pub fn arena_bytes(arena: Option<u32>, regions: u64) -> u64 {
 /// scratch must fit `maxComputeSharedMemorySize` (else `ThreadgroupMemorySize`). A function that
 /// exchanges values sets the plan's exchange width and depends on
 /// `RuntimeFact::SimdgroupEmulation`. An entry whose only tangled instructions are emulated sites
-/// and threadgroup barriers the lockstep pass placed keeps no reconvergence mode. `given` is the
+/// keeps no reconvergence mode. A kernel of
+/// partial threadgroups with any of the tier's synchronizations is planned predicated too, its
+/// walk starting from Metal's threads (`Predication::partial_groups`), whose count is the `N` of
+/// its exchanges ([`Emu`]). `given` is the
 /// body's uniformity when the caller already holds it (`simd::partly_live`, which keeps its ledger
 /// bytes); otherwise it is computed and released here.
 ///
@@ -238,26 +245,33 @@ pub fn check(
             &computed
         }
     };
+    // A kernel's partial threadgroups (`LoweringInputs::partial_threadgroups`) walk their
+    // invocations past Metal's threads to each synchronization, as on the subgroup tiers
+    // (`divergent::barriers`): they take part in the exchanges, never live.
+    let partial = cx.stage == Stage::Kernel
+        && cx.families.mesh.partial_groups
+        && strategy.iter().flatten().any(divergent::is_sync);
     // The guards' demotions join `cross` only once nothing refuses.
-    let planned = match divergent_site(cx, strategy, u) {
-        Some(_) => divergent::plan(cx, strategy, u, divergent::SyncSet::Emulated, m).map(Some),
-        None => Ok(None),
+    let planned = match (divergent_site(cx, strategy, u), partial) {
+        (None, false) => Ok(None),
+        _ => divergent::plan(cx, strategy, u, divergent::SyncSet::Emulated, m).map(Some),
     };
     if given.is_none() {
         m.release(u.ledger_bytes());
     }
     let (predication, demoted) = match planned? {
-        Some((p, extra)) => (Some(p), Some(extra)),
+        Some((mut p, extra)) => {
+            p.partial_groups = partial;
+            (Some(p), Some(extra))
+        }
         None => (None, None),
     };
-    // An emulated site's result does not depend on subgroup reconvergence, nor does a threadgroup
-    // barrier the lockstep pass placed where the threadgroup runs together.
+    // An emulated site's result does not depend on subgroup reconvergence.
     let other_tangled = cx.tangled.iter().any(|&v| {
-        crate::lower::sync::barrier::reconverges(&cx.families.barrier, v)
-            && !strategy
-                .get(v.index())
-                .and_then(Option::as_ref)
-                .is_some_and(emulated_site)
+        !strategy
+            .get(v.index())
+            .and_then(Option::as_ref)
+            .is_some_and(emulated_site)
     });
     // The widest exchange: a site of a divergent block also publishes its lane's active flag (in
     // a uniform block every invocation is live or none is, so every lane is active and no flag
@@ -306,7 +320,6 @@ pub fn check(
         cx.families.simd.reentry = None;
     }
     cx.families.simd.exchange_words = words;
-    cx.families.simd.guarded_barriers = crate::lower::access::identity(cx.profile);
     cx.families.simd.predication = predication;
     if let Some(fact) = fact {
         cx.facts.insert(fact);
@@ -331,7 +344,7 @@ fn divergent_site(
                 .inst(id)
                 .and_then(|v| strategy.get(v.index()))
                 .and_then(Option::as_ref)
-                .is_some_and(divergent::is_sync);
+                .is_some_and(|s| divergent::is_sync(s) && !crate::lower::texture::shared_slice(s));
             if site {
                 return Some((b.raw(), id.raw()));
             }
@@ -348,9 +361,10 @@ pub struct Declared {
     pub threads: ConstId,
     /// The scratch array, when the function exchanges values.
     pub scratch: Option<GlobalId>,
-    /// `1 < sx·sy·sz`, an `OpSpecConstantOp`, where the plan guards the tier's barriers
-    /// (`SimdPlan::guarded_barriers`) and the function exchanges values: each exchange and vote
-    /// barrier runs only where it holds, a branch the specialization decides.
+    /// `1 < sx·sy·sz`, an `OpSpecConstantOp`, where the function exchanges values: each exchange
+    /// and vote barrier runs only where it holds, a branch the specialization decides, so a
+    /// threadgroup of one thread exchanges with itself alone, in program order, and executes none
+    /// of them.
     pub several: Option<ConstId>,
 }
 
@@ -372,15 +386,10 @@ fn konst(mb: &mut ModuleBuilder, v: u32) -> BResult<ConstId> {
 /// Declare the thread count and, for a function that exchanges `words` per lane, the scratch
 /// in `Workgroup` memory: one slot per lane of `(N + 31) & ~31`, a `u32` or, for more than one
 /// word, a `u32[words]`, so a word's pointer is one access chain at the lane and the constant
-/// word with no slot arithmetic; with `guarded` the condition `1 < N` its barriers run under. The
+/// word with no slot arithmetic, and the condition `1 < N` its barriers run under. The
 /// local-size constants are the dispatch family's for the `stage` (`SpecKey::dispatch_keys`,
 /// default 1).
-pub fn declare(
-    mb: &mut ModuleBuilder,
-    stage: Stage,
-    words: u32,
-    guarded: bool,
-) -> BResult<Declared> {
+pub fn declare(mb: &mut ModuleBuilder, stage: Stage, words: u32) -> BResult<Declared> {
     let u32_ = u32_ty(mb)?;
     let [sx, sy, sz] = SpecKey::dispatch_keys(stage)
         .local
@@ -394,13 +403,9 @@ pub fn declare(
             several: None,
         });
     }
-    let several = if guarded {
-        let one = konst(mb, 1)?;
-        let bool_ = mb.ty(Type::Bool)?;
-        Some(mb.spec_op(SpecOp::ULessThan, bool_, &[one, threads])?)
-    } else {
-        None
-    };
+    let one = konst(mb, 1)?;
+    let bool_ = mb.ty(Type::Bool)?;
+    let several = Some(mb.spec_op(SpecOp::ULessThan, bool_, &[one, threads])?);
     let up = konst(mb, SIMD_WIDTH - 1)?;
     let mask = konst(mb, !(SIMD_WIDTH - 1))?;
     let padded = mb.spec_op(SpecOp::IAdd, u32_, &[threads, up])?;
@@ -431,7 +436,9 @@ pub fn declare(
 /// The emulated tier's exchange state in the open block.
 #[derive(Clone, Copy, Debug)]
 pub struct Emu {
-    /// The threadgroup's threads.
+    /// The threadgroup's threads: `N`, or, in a partial threadgroup's walk, the threads Metal runs
+    /// in it (`EmitCx::entry_threads`), so the lanes past them are outside it as the lanes past
+    /// `N` are.
     n: SValue,
     scratch: Option<GlobalId>,
     /// Words per lane.
@@ -442,7 +449,7 @@ pub struct Emu {
     /// exchange publishes after its values: a lane whose flag is clear is inactive. `None`: every
     /// lane inside the threadgroup is active.
     active: Option<SValue>,
-    /// `1 < N`, where the plan guards the tier's barriers ([`Declared::several`]).
+    /// `1 < N`, where the function exchanges values ([`Declared::several`]).
     several: Option<SValue>,
 }
 
@@ -458,7 +465,10 @@ pub(super) fn emu(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
     let Some(d) = cx.decl.families.simd.emu else {
         return Err(cx.fail("the emulated simdgroup tier is not declared"));
     };
-    let n = fb.module().const_value(d.threads)?;
+    let n = match cx.entry_threads {
+        Some(threads) => threads,
+        None => fb.module().const_value(d.threads)?,
+    };
     let several = match d.several {
         Some(c) => Some(fb.module().const_value(c)?),
         None => None,
@@ -948,7 +958,10 @@ fn quad_scan(
     post(fb, g, acc)
 }
 
-/// `a op b` for the combining operation of a reduction.
+/// `a op b` for the combining operation of a reduction. A `half` sum or product rounds to `half`:
+/// the device's 16-bit instruction, kept apart, where the module computes `half` on it
+/// (`group::sixteen_bit_half`), else the `f32` operation rounded by the module's rounding
+/// ([`narrow::round`]).
 pub(super) fn combine(
     fb: &mut FunctionBuilder<'_>,
     g: &GroupPlan,
@@ -957,6 +970,13 @@ pub(super) fn combine(
 ) -> BResult<SValue> {
     use GroupArith as A;
     match g.arith.ok_or_else(dangling)? {
+        op @ (A::FAdd | A::FMul) if sixteen_bit_half(fb, g.form) => {
+            let op = match op {
+                A::FAdd => AirBin::FAdd,
+                _ => AirBin::FMul,
+            };
+            ops::f16_binary(fb, op, g.form.lanes, Contraction::Forbidden, a, b)
+        }
         A::IAdd => fb.binary(BinOp::IAdd, a, b),
         A::FAdd => {
             let s = fb.binary(BinOp::FAdd, a, b)?;
@@ -1093,8 +1113,9 @@ fn distances() -> impl Iterator<Item = u32> {
 /// does not say which operand `NMin` and `NMax` return for equal zeros, so a device that returns
 /// the second can answer `+0` where the per-round flags answered `-0` (Metal's choice is not
 /// measured). A lane with no active lane in its simdgroup is not live and keeps its own operand.
-/// Integer operations are associative and commutative, so the result is exact; a float sum's
-/// association order is the tree's, which `ReductionOrder` (recorded in every tier) allows; a float
+/// Integer operations are associative and commutative, so the result is exact; a `half` sum or
+/// product is Metal's tree (`group::half_tree`); another float sum's association order is the
+/// tree's, which `ReductionOrder` (recorded in every tier) allows; a float
 /// min or max combines its operands in lane order, so a `±0` tie resolves the same way in every
 /// lane.
 fn tree_fold(
@@ -1406,7 +1427,7 @@ pub(super) fn simd_op(
         }
         G::Ballot => {
             let (w, _) = word(fb, ln, e, base, v()?, false)?;
-            wide::zext_word(fb, g.form, w)
+            ops::zext_word(fb, g.form, w)
         }
         // The ballot of `true`: in a divergent block the active lanes; else every lane of the
         // simdgroup below the thread count.
@@ -1418,7 +1439,7 @@ pub(super) fn simd_op(
                 }
                 None => present(fb, e, base, SIMD_WIDTH)?,
             };
-            wide::zext_word(fb, g.form, w)
+            ops::zext_word(fb, g.form, w)
         }
     }
 }

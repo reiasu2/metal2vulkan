@@ -88,7 +88,6 @@ fn main() {
         "src/executor_contract/rate_map/layout.rs",
         "src/executor_contract/rate_map/value.rs",
         "src/executor_contract/sample_rate.rs",
-        "src/executor_contract/seq_cst_fence.rs",
         "src/requirement.rs",
         "src/check/cfg_fact.rs",
         "src/observation_contract.rs",
@@ -118,8 +117,8 @@ fn main() {
     // the device a run opens and what it enables (`src/device`,
     // `src/ash_interop`), the Vulkan and Metal vocabularies the runtime maps (`src/vk`,
     // `src/metal`, and the AIR front end's `metal2vulkan-air/src/metal`, whose `MTLDataType`
-    // `metal` re-exports), the record and table formats it writes (indirect commands, the rate and
-    // tile maps, function tables; the rate map's and function table's words are the AIR front end's
+    // `metal` re-exports), the record and table formats it writes (indirect commands, the rate
+    // map, function tables; the rate map's and function table's words are the AIR front end's
     // `metal2vulkan-air/src/canon` formats), root tables, handles and the threadgroup regions'
     // alignment (`src/memory`), the dispatch-region encoding (`src/lower/dispatch.rs`, and the
     // used-parameter walk it reads, `src/lower/users.rs`), a patch's factor bytes
@@ -151,7 +150,6 @@ fn main() {
         "metal2vulkan/src/device/mechanism.rs",
         "metal2vulkan/src/device/metal.rs",
         "metal2vulkan/src/device/mod.rs",
-        "metal2vulkan/src/device/policy.rs",
         "metal2vulkan/src/device/profile.rs",
         "metal2vulkan/src/device/requirements.rs",
         "metal2vulkan/src/device/subgroup.rs",
@@ -174,6 +172,7 @@ fn main() {
         "metal2vulkan/src/metal/format/mod.rs",
         "metal2vulkan/src/metal/format/packed_codes.rs",
         "metal2vulkan/src/metal/format/padded_srgb.rs",
+        "metal2vulkan/src/metal/format/texel_words.rs",
         "metal2vulkan/src/metal/format/word.rs",
         "metal2vulkan/src/metal/generated.rs",
         "metal2vulkan/src/metal/mod.rs",
@@ -182,7 +181,6 @@ fn main() {
         "metal2vulkan/src/metal/texel_format.rs",
         "metal2vulkan/src/metal/vertex.rs",
         "metal2vulkan/src/pipeline/table.rs",
-        "metal2vulkan/src/pipeline/tile_map.rs",
         "metal2vulkan/src/vk/generated.rs",
         "metal2vulkan/src/vk/mod.rs",
         "metal2vulkan/src/vk/structs.rs",

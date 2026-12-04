@@ -13,7 +13,6 @@ use crate::error::{
 };
 use crate::metal;
 use crate::pipeline::interface::PatchDomain;
-use crate::pipeline::sym::SampledType;
 use crate::vk;
 
 /// Fixed-function state of a render pipeline.
@@ -50,9 +49,6 @@ pub struct GraphicsState {
     pub rasterizer_discard: bool,
     /// State the consumer must make dynamic (or turn into its own pipeline variants).
     pub dynamic_states: Vec<vk::DynamicState>,
-    /// Framebuffer-fetch inputs. In a pipeline of more than one sample the fragment function runs
-    /// once per covered sample and reads its own sample of each.
-    pub input_attachments: Vec<InputAttachmentUse>,
     /// Metal's `maxVertexAmplificationCount` (1 without vertex amplification): a draw with this
     /// pipeline amplifies each vertex by a count in `[1, max_vertex_amplification_count]`, or,
     /// above 1, by a larger count too, as plain Metal draws one. Above 1 the pipeline is a
@@ -122,6 +118,17 @@ pub struct GraphicsState {
     /// quad, as two triangles) changes what a draw shows only where this is set.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reads_primitive_id: bool,
+    /// Whether the fragment stage's module statically uses `GLSL.std.450`'s
+    /// `InterpolateAtSample`: the function reads a varying at a sample
+    /// (`interpolate_at_sample`), or a sample-qualified varying in the loop over its covered
+    /// samples. Read from the module's instructions, never from names. `false` for a pipeline
+    /// without a fragment function. Vulkan forbids that instruction in a pipeline whose
+    /// `VkPipelineSampleLocationsStateCreateInfoEXT::sampleLocationsEnable` is true
+    /// (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`), so a consumer that
+    /// rasterizes Metal's programmable sample positions through `VK_EXT_sample_locations` cannot
+    /// draw such a pipeline at them.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub interpolates_at_sample: bool,
     /// The fragment function writes memory (`StageInterface::writes_memory`): it stores to a
     /// buffer or a texture, or updates one atomically. `false` for a pipeline without a fragment
     /// function. Metal never runs a function that declares `[[early_fragment_tests]]` for a
@@ -184,11 +191,11 @@ pub struct GraphicsState {
 /// `patch_control_points` (1) control point: its vertex stage passes Vulkan's vertex index (the
 /// patch's position, `patchStart` included) and instance index (the base instance included) to
 /// its control stage, which reads the patch's tessellation factors at the position from the
-/// encoder's factor buffer (`SyntheticBinding::TessellationFactors`) and hands Metal's patch
+/// encoder's factor buffer (`PushField::TessellationFactorAddress`) and hands Metal's patch
 /// index (the position, or the draw's patch index buffer's word there,
-/// `SyntheticBinding::PatchIndices`), the instance index, and each control point's element (the
+/// `PushField::PatchIndexAddress`), the instance index, and each control point's element (the
 /// patch index times `control_points` plus the point's, or the control-point index buffer's
-/// index there, `SyntheticBinding::ControlPointIndices`) to the evaluation stage.
+/// index there, `PushField::ControlPointIndexAddress`) to the evaluation stage.
 ///
 /// Create the pipeline in Vulkan's default tessellation domain origin, `UPPER_LEFT`: chain no
 /// `VkPipelineTessellationDomainOriginStateCreateInfo` other than one naming it. The control
@@ -213,14 +220,15 @@ pub struct TessellationState {
     /// instance stride, the factor scale, the patch index buffer's residual bind offset, and
     /// whether the draw binds one; and a sixth, the control-point index buffer's residual bind
     /// offset, for a pipeline with a control-point index type. Under the identity domains the
-    /// control stage binds no buffer and reads the factors through their address: its fields
-    /// (`PushField::TessellationFactorAddress`, and where read the instance stride and the scale)
-    /// are a vertex-stage placement of `PipelineInterface::push` from this offset, and it reads
-    /// no patch index buffer.
+    /// control stage binds no buffer and reads the factors and the indices through their
+    /// addresses: its fields (`PushField::TessellationFactorAddress`,
+    /// `PushField::PatchIndexAddress`, and where read `PushField::ControlPointIndexAddress` or the
+    /// instance stride and the scale) are a vertex-stage placement of `PipelineInterface::push`
+    /// from this offset.
     pub push_offset: u32,
     /// The descriptor's `tessellationControlPointIndexType`: other than `None`, the pipeline
     /// draws indexed patches only (`DrawCall::IndexedPatches`), whose control-point index buffer
-    /// (`SyntheticBinding::ControlPointIndices`) its control stage reads; `None`, plain patches
+    /// (`PushField::ControlPointIndexAddress`) its control stage reads; `None`, plain patches
     /// only.
     pub control_point_index_type: metal::TessellationControlPointIndexType,
 }
@@ -305,7 +313,6 @@ impl GraphicsState {
             alpha_to_one: false,
             rasterizer_discard: false,
             dynamic_states: Vec::new(),
-            input_attachments: Vec::new(),
             max_vertex_amplification_count: 1,
             declares_layer: false,
             tessellation: None,
@@ -316,6 +323,7 @@ impl GraphicsState {
             writes_depth: false,
             reads_barycentric_coord: false,
             reads_primitive_id: false,
+            interpolates_at_sample: false,
             fragment_writes_memory: false,
             color_outputs: 0,
             sample_mask: None,
@@ -600,37 +608,5 @@ impl BlendState {
                 vk::BlendFactor::CONSTANT_ALPHA | vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA
             )
         })
-    }
-}
-
-/// A framebuffer-fetch input: color attachment `color_index` read as input attachment
-/// `input_attachment_index`. The consumer's render pass provides the self-dependency (or
-/// `dynamicRenderingLocalRead` mapping) that the contract names, and the barriers between draws
-/// it states (`PrecisionNote::UnorderedFetchWithinDraw`). In a pipeline of more than one
-/// sample the attachment is the pass's multisampled one, of `GraphicsState::rasterization_samples`
-/// samples, which the function reads at each invocation's own sample.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct InputAttachmentUse {
-    pub color_index: u32,
-    pub input_attachment_index: u32,
-    /// The numeric type the shader reads.
-    pub format_class: SampledType,
-}
-
-impl InputAttachmentUse {
-    /// Color attachment `color_index` read as input attachment `input_attachment_index`, whose
-    /// sampled type is `format_class`.
-    pub fn new(
-        color_index: u32,
-        input_attachment_index: u32,
-        format_class: SampledType,
-    ) -> InputAttachmentUse {
-        InputAttachmentUse {
-            color_index,
-            input_attachment_index,
-            format_class,
-        }
     }
 }

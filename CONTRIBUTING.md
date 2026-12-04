@@ -53,7 +53,7 @@ they bind people too.
 cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps
-scripts/api-docs   # the translator's API reference; fails on a link to a hidden item
+scripts/api-docs   # the translator's API reference; fails on a link to a hidden item or a job id
 cargo nextest run -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime -p metal2vulkan-devtools -p metal2vulkan-harness --all-features
 cargo nextest run -p metal2vulkan-validation --all-features
 cargo nextest run -p metal2vulkan-conformance --all-features
@@ -67,6 +67,11 @@ limits only with `--cfg m2v_gpu_hazards` too ([docs/VALIDATION.md](docs/VALIDATI
 `VK_LAYER_PATH` at the layer's directory (`scripts/validation-layer`; docs/VALIDATION.md, "The
 validation layer under `metal2vulkan-runtime`'s device tests"). On a machine that has no layer,
 `METAL2VULKAN_TEST_UNVALIDATED=1` runs them without it, and the run says so.
+
+CI runs the device tests, the conformance replay and public case qualification on lavapipe in the
+container image `scripts/lavapipe-image` builds from one Arch Linux Archive date, pinned by
+`scripts/lavapipe-image/pin`, and re-recording the conformance ledger's llvmpipe rows on another
+lavapipe moves that pin and the ledger's `# llvmpipe:` line in the same commit.
 
 To build the command:
 

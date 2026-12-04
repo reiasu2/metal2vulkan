@@ -25,12 +25,9 @@ feature	ComputeDerivatives	rare	derivatives in a kernel
 feature	QuadOperations	app	quad shuffles in kernels on devices without quad operations there
 feature	SimdgroupMatrix	rare	simdgroup matrix kernels
 feature	SimdgroupMatrix16x16x16	rare	16x16x16 simdgroup matrix products (Metal: Apple10 GPUs and later)
-feature	ArgumentBufferPointers	app	argument buffers holding buffer pointers
 feature	ArgumentBufferTextures	app	argument buffers holding textures and samplers (bindless)
 feature	ArgumentBufferObjects	rare	pipeline states and ICBs in argument buffers
 feature	DereferenceLoadedPointer	app	pointers loaded from argument buffers
-feature	PointerToInteger	rare	pointer to integer casts
-feature	PointerCompare	rare	comparing pointers of different roots
 feature	HandleAsPointer	rare	resource handles used as byte pointers
 feature	ConstantGlobalEscaping	rare	a constant global whose address escapes
 feature	ThreadgroupMemorySize	rare	threadgroup memory past a smaller device's limit
@@ -39,8 +36,6 @@ feature	CoherentMemory	rare	coherent(device) accesses
 feature	Int64Atomics	rare	64-bit atomics
 feature	ImageAtomics	rare	texture atomics beyond 32-bit integers
 feature	DescriptorCount	app	many textures or buffers in one stage on a smaller device
-feature	BufferRange	app	a buffer window past a device's descriptor range
-feature	Int64Arithmetic	rare	64-bit integers on a device without shaderInt64
 feature	Float64Arithmetic	rare	doubles (MSL has none outside Apple's own code)
 feature	Format	system	pixel formats a device lacks for a use (CoreVideo's 4:2:x and 10-bit formats among them)
 feature	DivergentImplicitLod	app	implicit-LOD sampling through a dynamically chosen texture
@@ -51,7 +46,7 @@ feature	GatherExtended	rare	gathers with dynamic offsets or components
 feature	StorageImageMultisample	rare	writable multisampled textures
 feature	StorageTextureInVertexStage	rare	writable textures in vertex functions
 feature	CubeArray	rare	cube arrays on a device without imageCubeArray
-feature	SamplerAnisotropy	app	anisotropic samplers an argument buffer lists, on a device without samplerAnisotropy
+feature	SamplerAnisotropy	app	anisotropic samplers on a device without samplerAnisotropy
 feature	SamplerBorderColor	app	border colors a device cannot express
 feature	SamplerLodBias	app	constexpr samplers with an LOD bias
 feature	SamplerCompare	app	compare samplers a device cannot apply to the image
@@ -73,7 +68,6 @@ feature	DivergentInterpolation	rare	an interpolant read at a sample or an offset
 feature	PixelCoverageAtSampleRate	rare	coverage read at sample rate
 feature	InterfaceComponents	rare	too many varyings or attachments for a device
 feature	UnmatchedVarying	none	a Metal link error
-feature	KernelStageIn	rare	kernel stage-in combinations Metal leaves unestablished
 feature	VertexStepRate	app	instanced vertex layouts stepped at a rate above 1
 feature	VertexInputLayout	rare	vertex offsets or strides off their format's alignment, or past a device's limits
 feature	Tessellation	rare	tessellation
@@ -99,7 +93,7 @@ feature	SamplerAddressMode	app	mirror-clamp-to-edge on a device without it
 feature	AlphaToOne	rare	alphaToOneEnabled on a device without alphaToOne
 feature	StageStoresAndAtomics	app	stores or atomics in vertex or fragment functions on a device without the feature
 feature	FunctionConstantArgument	rare	a function-constant-removed argument read
-feature	SamplerBicubicFilter	system	bicubic filtering forms Metal does not establish; macOS 26.6.2 makes a runtime sampler with MTLSamplerMinMagFilterCubic (the consumer's boots), whose mip-filtered form is refused
+feature	SamplerBicubicFilter	system	bicubic filtering forms Metal does not establish, through a constexpr sampler of filter::bicubic (a runtime sampler of MTLSamplerMinMagFilterCubic filters as nearest)
 feature	GroupCount	rare	more threadgroups than a device dispatches, past the binder's split
 feature	IntersectionFunctionTable	rare	ray tracing (out of scope by ruling)
 feature	IndependentBlending	rare	per-attachment blending on a device without independentBlend
@@ -145,5 +139,4 @@ feature	ProgramScopeSharedSlot	rare	MSL 3.2 program-scope buffers aliasing anoth
 feature	ProgramScopeLinked	rare	MSL 3.2 program-scope bindings in a linked visible function or a dynamic library
 feature	ProgramScopeRead	none	a read of a program-scope buffer's global that Apple's compiler is not seen to write
 feature	GenericPointer	system	MSL 4.1 generic pointers held in memory or of two spaces (macOS 27 and later)
-feature	SeqCstFence	rare	a seq_cst fence in a vertex or fragment stage without its stores and atomics
 feature	WideLines	none	a line under the Apple-private setLineWidth: at a width other than 1 drawn as the band, whose pipeline form the translator does not build (a selected slice or viewport, barycentric weights, multiview, synthesized geometry, too many stage outputs)

@@ -5,9 +5,13 @@ use crate::export::ExportHandle;
 use crate::floor::BelowFloor;
 use crate::import::ImportHandle;
 use crate::memory::{BlockId, MemoryClass};
+use crate::OverCause;
 use ash::vk;
-use metal2vulkan::metal::{PixelFormat, PrimitiveTopologyClass, TextureType};
-use metal2vulkan::pipeline::StageSource;
+use metal2vulkan::metal::{
+    PixelFormat, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureType,
+    TextureUsage,
+};
+use metal2vulkan::pipeline::{Stage, StageSource};
 use std::{fmt, io};
 
 mod basis;
@@ -83,7 +87,10 @@ pub enum Error {
     /// counterpart: Metal compiles every pipeline in its own compiler service.
     StageUnfilled(crate::StageRequest),
     /// A call that needs one of the runtime's threads, after
-    /// [`Device::quiesce`](crate::Device::quiesce) stopped them. Metal has no counterpart.
+    /// [`Device::quiesce`](crate::Device::quiesce) stopped them. A take of the pool's memory gets it
+    /// too once the block-maker thread has ended by a panic of what it ran, such as one of the
+    /// consumer's [`BlockMappings`](crate::BlockMappings) hooks: that end stops the pool as a
+    /// quiesce does. Metal has no counterpart.
     Quiesced,
 }
 
@@ -92,6 +99,11 @@ pub enum Error {
 /// declares its own as the last line of its doc comment, `Basis:` and the evidence, which
 /// `docs/REFUSALS.md` lists.
 pub use metal2vulkan::error::RefusalBasis;
+
+/// The structure of a kernel's that the translator's partial-threadgroups variant does not take
+/// ([`PartialThreadgroupsSite::Structure`]): the translator's type. Metal has no counterpart:
+/// Metal runs every partial threadgroup.
+pub use metal2vulkan::error::PartialThreadgroupsCause;
 
 /// A call Metal refuses, with what it was asked.
 #[non_exhaustive]
@@ -211,11 +223,10 @@ pub enum Refusal {
         /// The block named.
         block: BlockId,
     },
-    /// An acquire of another API's writes into a block that is not exported
-    /// ([`Block::external_writes_done`](crate::Block::external_writes_done)), or a release to
-    /// another API of a buffer whose block is not exported
-    /// ([`BlitCommandEncoder::release_to_external`](crate::BlitCommandEncoder::release_to_external)).
-    /// Metal has no counterpart.
+    /// A call about another API's access of a block that is not exported: the mark of its writes
+    /// ([`Block::external_writes_done`](crate::Block::external_writes_done)) or the wait for the
+    /// block's making ([`Block::wait_until_ready`](crate::Block::wait_until_ready)). Metal has no
+    /// counterpart.
     ///
     /// Basis: ours (only an exported block's memory is another API's to write or read).
     NotExported {
@@ -266,8 +277,12 @@ pub enum Refusal {
     /// [`Texture::upload_region`](crate::Texture::upload_region),
     /// [`Texture::get_bytes`](crate::Texture::get_bytes),
     /// [`Device::zero_block_range`](crate::Device::zero_block_range)), and the objects that take
-    /// an upload ([`Device::new_managed_buffer`](crate::Device::new_managed_buffer), and
-    /// [`Device::new_buffer`](crate::Device::new_buffer) zeroing a buffer in a Private block).
+    /// an upload ([`Device::new_managed_buffer`](crate::Device::new_managed_buffer),
+    /// [`Device::new_buffer`](crate::Device::new_buffer) zeroing a buffer in a Private block, and
+    /// [`Buffer::new_texture`](crate::Buffer::new_texture),
+    /// [`Buffer::new_texture_in_place`](crate::Buffer::new_texture_in_place) and their fenced
+    /// twins of a texture in place over host memory's import, whose make waits for the submission
+    /// that carries its restore).
     /// Refused on every device and whatever the runtime holds: a scheduled handler runs on the
     /// submit thread, before its command buffer's submission, and each of these calls may wait
     /// for that thread to submit. On Metal (Apple M3 Max, macOS 27.0.1, the conformance probe
@@ -349,6 +364,23 @@ pub enum Refusal {
     /// at a quad patch draw with no tessellation factor buffer, where the same draw with one set
     /// runs and paints the target, the API validation layer off).
     NoTessellationFactorBuffer,
+    /// `drawIndexedPatches` with a render pipeline state whose control-point index type
+    /// (`tessellationControlPointIndexType`) is `None`: its control stage reads no control-point
+    /// index buffer.
+    ///
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: Metal's validation stops
+    /// `drawIndexedPatches` through a state of the index type `None`, directly and indirectly).
+    IndexedPatchDrawWithoutIndexType,
+    /// `drawPatches` with a render pipeline state whose control-point index type
+    /// (`tessellationControlPointIndexType`) is not `None`: its control stage reads a
+    /// control-point index buffer, which only `drawIndexedPatches` names.
+    ///
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: Metal's validation stops
+    /// `drawPatches` through a state of the index type `UInt16`, directly and indirectly).
+    PatchDrawWithIndexType {
+        /// The state's control-point index type.
+        index_type: TessellationControlPointIndexType,
+    },
     /// [`Device::new_render_pipeline_state`](crate::Device::new_render_pipeline_state) of a vertex
     /// function that writes `[[point_size]]` under the line or the triangle input primitive
     /// topology class (`inputPrimitiveTopology`). The point and the unspecified class make it.
@@ -433,12 +465,11 @@ pub enum Refusal {
     /// whose width or height is not a power of two, 0 included, or whose cells are more than 1024,
     /// whatever the state's `maxTotalThreadsPerThreadgroup`.
     ///
-    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `imageblock_size_rules.m` in
-    /// the conformance crate, job m3-max-70002: Metal's validation layer stops each at the call,
-    /// `width(24) must be a power of 2.`, `height(12) must be a power of 2.`,
-    /// `width(0) must be a power of 2.` and
-    /// `width(64)*height(32) must be less than or equal to 1024`; it takes 16 by 16, 1024 by 1,
-    /// 1 by 1024, 16 by 16 for a state of 64 threads, and a size set before the pipeline state).
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `imageblock_size_rules.m` in the
+    /// conformance crate: Metal's validation layer stops each at the call, `width(24) must be a
+    /// power of 2.`, `height(12) must be a power of 2.`, `width(0) must be a power of 2.` and
+    /// `width(64)*height(32) must be less than or equal to 1024`; it takes 16 by 16, 1024 by 1, 1
+    /// by 1024, 16 by 16 for a state of 64 threads, and a size set before the pipeline state).
     ImageblockSize {
         /// The width asked for.
         width: u32,
@@ -481,14 +512,15 @@ pub enum Refusal {
     /// A dispatch whose kernel, or a draw whose vertex or fragment function, reaches a buffer
     /// bound where its address, the buffer's `gpuAddress` plus the bind offset, is not a multiple
     /// of the alignment the function holds it to: the argument's (`air.arg_type_align_size`, at
-    /// most 16), but 4 for an argument of 8 or 16 that a dispatch of a function's kernel binds at
-    /// a multiple of 4, or 8 where a 64-bit atomic may reach that buffer. Plain Metal runs such a
-    /// dispatch at addresses of its own: an Apple M3 Max reaches each element at its address
-    /// rounded down to the smaller of the element's alignment and 4
-    /// (`probes/misaligned_buffer_binds.m` in the conformance crate), which is not emulated. At a
-    /// multiple of 4 that is each element's own address, which the dispatch reaches through a
-    /// variant of its kernel that holds the buffer to 4 (`LoweringInputs::word_bound_buffers`); a
-    /// draw, and a kernel the consumer compiled, have no such variant.
+    /// most 16), but 4 for an argument of 8 or 16 that a dispatch of a function's kernel, or a
+    /// draw of a function's vertex or fragment function, binds at a multiple of 4, or 8 where a
+    /// 64-bit atomic may reach that buffer. Plain Metal runs such a dispatch or draw at addresses
+    /// of its own: an Apple M3 Max reaches each element at its address rounded down to the
+    /// smaller of the element's alignment and 4 (`probes/misaligned_buffer_binds.m` in the
+    /// conformance crate), which is not emulated. At a multiple of 4 that is each element's own
+    /// address, which the dispatch or draw reaches through a variant of its functions that holds
+    /// the buffer to 4 (`LoweringInputs::word_bound_buffers`); a function the consumer compiled
+    /// has no such variant.
     ///
     /// Basis: metal-documented (Metal's API validation refuses the bind offset: "must be a
     /// multiple of 4 but was set to 2" for a `uint *` argument bound at offset 2, an Apple M3 Max,
@@ -526,7 +558,8 @@ pub enum Refusal {
     },
     /// A texture shaders reach made without an index, or one they do not reach made with one
     /// ([`Device::new_texture`](crate::Device::new_texture)). Shaders reach a texture made for
-    /// shader reads or writes, and a colour render target (a render-target usage of a pixel
+    /// shader reads or writes (the private bit `BlockWritesOnly`, `0x10000`, a write, as Metal
+    /// takes it), and a colour render target (a render-target usage of a pixel
     /// format with no depth or stencil), which a fragment function reads through its attachment;
     /// a depth or stencil target made for neither they do not. A texture shaders reach only
     /// through its views is made without one
@@ -549,12 +582,45 @@ pub enum Refusal {
     /// null descriptor's zeros. Bind a view of it, which has an index of its own. A texture no
     /// shader reaches (a depth or stencil target whose usage asks neither shader reads nor
     /// writes) has no index either, and binds, as Metal's does: its usage asks no shader read of
-    /// it. Metal has no counterpart: Metal gives every texture a resource ID.
+    /// it, and a dispatch or draw whose function uses the slot is
+    /// [`Refusal::TextureUsageAtSlot`]. Metal has no counterpart: Metal gives every texture a
+    /// resource ID.
     ///
     /// Basis: ours (a slot pushes its texture's index, an element of set 1's texture arrays).
     TextureWithoutIndex {
         /// The texture argument index it was bound at.
         index: u32,
+    },
+    /// A dispatch or draw whose function uses a texture slot where the bound texture's usage lacks
+    /// what the function's access there asks: `ShaderRead` for a `sample` or `read` slot, whatever
+    /// the function does there (a size query alone included), `ShaderWrite` for a `write` or
+    /// `read_write` slot, and both for a `read_write` slot it reads. The usage is the texture's:
+    /// Metal's unknown usage takes every use, the private bit `BlockWritesOnly` (`0x10000`) takes
+    /// a write as `ShaderWrite` does (Metal's validation passes the write, an Apple M3 Max, macOS
+    /// 27.0.1), and a view's is its texture's, a view made with a swizzle included (the runtime's
+    /// known gap: its write runs, where Metal's validation stops it). The bind takes the texture,
+    /// as Metal's does; the command binds and records nothing. Without the usage a slot reaches no
+    /// element of the texture's (a texture no shader reaches has no index, a colour render target
+    /// made for neither shader reads nor writes has null elements, a texture not made for shader
+    /// writes has no storage element), so its reads would answer zeros and its writes would be
+    /// dropped.
+    ///
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: `setTexture:atIndex:` binds the
+    /// texture and plain Metal reads and writes its texels; Metal's validation asserts at the
+    /// dispatch "Compute Function(k_read): reads texture (`t[0]`) whose usage (0x04) doesn't
+    /// specify MTLTextureUsageShaderRead (0x01)", "writes texture (`t[0]`) whose usage (0x01)
+    /// doesn't specify MTLTextureUsageShaderWrite (0x02)" for an `access::write` argument the
+    /// function only asks the width of, and at the draw "Fragment Function(f_first): Shader reads
+    /// texture (`t[0]`) whose usage (0x04) doesn't specify MTLTextureUsageShaderRead (0x01)").
+    TextureUsageAtSlot {
+        /// The function's stage: [`Stage::Kernel`],
+        /// [`Stage::Vertex`] or [`Stage::Fragment`].
+        stage: Stage,
+        /// The texture argument index.
+        index: u32,
+        /// The bound texture's usage: its descriptor's, Metal's unknown usage as the four uses
+        /// Metal answers for it.
+        usage: TextureUsage,
     },
     /// A texture with a width, height or depth of 0.
     ///
@@ -649,14 +715,13 @@ pub enum Refusal {
     /// deep are not read.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `blit_buffer_copy_rules.m` in
-    /// the conformance crate, jobs m3-max-43541 and m3-max-43545: Metal's validation layer stops an
-    /// RGBA8Unorm offset of 2, `sourceOffset (2) must be a multiple of 4 bytes`, a row stride of
-    /// 18, `sourceBytesPerRow (18) must be a multiple of 4 bytes`, and the same of a copy into a
-    /// buffer, a row stride of 12 for rows of 16 bytes, an image stride of 12 for images of 16,
-    /// and a region 16 bytes past the buffer's end, `totalBytesUsed(4112) must be <= [sourceBuffer
-    /// length](4096)`; it takes an R8Unorm offset of 2, a row stride of 0 for one row, image
-    /// strides of no whole number of rows, and an image stride on a 2D texture and on a slice of a
-    /// 1D array).
+    /// the conformance crate: Metal's validation layer stops an RGBA8Unorm offset of 2,
+    /// `sourceOffset (2) must be a multiple of 4 bytes`, a row stride of 18, `sourceBytesPerRow
+    /// (18) must be a multiple of 4 bytes`, and the same of a copy into a buffer, a row stride of
+    /// 12 for rows of 16 bytes, an image stride of 12 for images of 16, and a region 16 bytes past
+    /// the buffer's end, `totalBytesUsed(4112) must be <= [sourceBuffer length](4096)`; it takes an
+    /// R8Unorm offset of 2, a row stride of 0 for one row, image strides of no whole number of
+    /// rows, and an image stride on a 2D texture and on a slice of a 1D array).
     BufferCopyLayout {
         /// The region's first byte in the buffer.
         offset: u64,
@@ -671,8 +736,7 @@ pub enum Refusal {
     /// range, or of one past the buffer's end.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `blit_fill_rules.m` in the
-    /// conformance crate, job m3-max-43573: Metal's validation layer stops both,
-    /// `range.length(0) must not be 0` and
+    /// conformance crate: Metal's validation layer stops both, `range.length(0) must not be 0` and
     /// `(range.location + range.length)(68) must be <= [buffer length](64)`).
     FillRange {
         /// The range's first byte.
@@ -686,10 +750,9 @@ pub enum Refusal {
     /// or slices, or of one past the texture's.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `texture_view_rules.m` in the
-    /// conformance crate, job m3-max-43677: Metal's validation layer stops each,
-    /// `(newLevelRange.location + newLevelRange.length)(4) must be <= [texture mipmapLevelCount](3)`,
-    /// `newLevelRange.length must not be 0` and
-    /// `(newSliceRange.location + newSliceRange.length)(4) must be <= (3)`).
+    /// conformance crate: Metal's validation layer stops each, `(newLevelRange.location +
+    /// newLevelRange.length)(4) must be <= [texture mipmapLevelCount](3)`, `newLevelRange.length
+    /// must not be 0` and `(newSliceRange.location + newSliceRange.length)(4) must be <= (3)`).
     TextureViewRange {
         /// The view's first level in the texture.
         level: u32,
@@ -723,13 +786,13 @@ pub enum Refusal {
     /// another, which Metal's validation stops and the runtime makes, as plain Metal makes it.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `texture_view_rules.m` in the
-    /// conformance crate, jobs m3-max-43677 and m3-max-59523: Metal's validation layer stops a
-    /// view of another format of a texture of `ShaderRead` usage, `R32Uint`, `RGBA8Uint`,
-    /// `BGRA8Unorm` and `BGRA8Unorm_sRGB` of `RGBA8Unorm`, `A8Unorm`, `R8Snorm` and `R8Uint` of
-    /// `R8Unorm`, `R16Unorm` of `RG8Unorm`, "texture usage (0x01) doesn't specify
-    /// MTLTextureUsagePixelFormatView (0x10)", and makes it where the usage adds
-    /// `PixelFormatView`; plain Metal makes each, a blit out of it reading the texture's bytes;
-    /// Apple's `makeTextureView` and `MTLTextureUsage.pixelFormatView` pages state the rest).
+    /// conformance crate: Metal's validation layer stops a view of another format of a texture of
+    /// `ShaderRead` usage, `R32Uint`, `RGBA8Uint`, `BGRA8Unorm` and `BGRA8Unorm_sRGB` of
+    /// `RGBA8Unorm`, `A8Unorm`, `R8Snorm` and `R8Uint` of `R8Unorm`, `R16Unorm` of `RG8Unorm`,
+    /// "texture usage (0x01) doesn't specify MTLTextureUsagePixelFormatView (0x10)", and makes it
+    /// where the usage adds `PixelFormatView`; plain Metal makes each, a blit out of it reading the
+    /// texture's bytes; Apple's `makeTextureView` and `MTLTextureUsage.pixelFormatView` pages state
+    /// the rest).
     TextureViewFormat {
         /// The texture's pixel format.
         texture: PixelFormat,
@@ -750,17 +813,60 @@ pub enum Refusal {
     /// [`BlitCommandEncoder::copy_from_texture`](crate::BlitCommandEncoder::copy_from_texture)
     /// between textures of two pixel formats, or of two sample counts.
     ///
-    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `blit_copy_format_pairs.m` in
-    /// the conformance crate: Metal's validation layer stops every pair of two formats it was
-    /// given, sRGB, integer, float, channel order, depth and compressed pairs among them, with
-    /// `[sourceTexture pixelFormat](...) must equal [destinationTexture pixelFormat](...)`, and a
-    /// source of four samples into one of one with
-    /// `[sourceTexture sampleCount](4) must equal [destinationTexture sampleCount](1)`).
+    /// Apple documents one pixel format and one sample count for the copy (the basis), and outside
+    /// that rule the Macs answer apart. The probe `blit_copy_format_pairs.m` in the conformance
+    /// crate copies a 4x4 region of Private textures (and on the M3 Max of Shared ones too) between
+    /// ten pairs of formats of one texel size, `R8Unorm` into `R8Uint`, `R8Snorm` and `R8Sint`,
+    /// `R8Uint` into `R8Unorm`, `RG8Unorm` into `R16Uint`, `R16Float` into `R16Uint`, and
+    /// `RGBA8Unorm` into `R32Uint`, `RGBA8Uint`, `BGRA8Unorm` and `RGBA8Unorm_sRGB`, plainly and
+    /// under Metal's API validation layer. On the Apple M3 Max (macOS 27.0.1), plain Metal copies
+    /// the bytes as they are, and the validation layer stops every pair with
+    /// `[sourceTexture pixelFormat](...) must equal [destinationTexture pixelFormat](...)`, as it
+    /// stops sRGB, float, depth and compressed pairs and a source of four samples into one of one
+    /// (`[sourceTexture sampleCount](4) must equal [destinationTexture sampleCount](1)`). On the
+    /// AMD Radeon Pro 5300M (macOS 26.7.1), Metal copies the bytes as they are, plainly and under
+    /// the validation layer. On the Intel UHD Graphics 630 of the same MacBook (macOS 26.7.1), the
+    /// copy completes, plainly and under the validation layer, and leaves the destination
+    /// unwritten. macOS 26.7.1's validation layer takes a depth or compressed pair of one texel or
+    /// block size too, and stops a pair of two texel sizes, `R8Unorm` into `RGBA8Unorm`, with
+    /// `[sourceTexture pixelFormat](...) must be compatible with [destinationTexture
+    /// pixelFormat](...)`, and two sample counts as macOS 27.0.1's does.
+    ///
+    /// Basis: metal-documented (Apple's page for the region copy,
+    /// `copy(from:sourceSlice:sourceLevel:sourceOrigin:sourceSize:to:...:destinationOrigin:)`, on
+    /// the destination texture: "The pixel format is the same as `sourceTexture`. The sample count
+    /// is the same as `sourceTexture`.").
     TextureCopyMismatch {
         /// The source texture's pixel format.
         source: PixelFormat,
         /// The destination texture's pixel format.
         destination: PixelFormat,
+    },
+    /// A blit copy between a texture placed in a heap
+    /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture)) and a resource whose
+    /// memory meets the texture's, which the two then alias, other than a copy of a whole level
+    /// into a whole level between two textures placed in a heap: a region of a buffer
+    /// ([`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer),
+    /// [`BlitCommandEncoder::copy_from_texture_to_buffer`](crate::BlitCommandEncoder::copy_from_texture_to_buffer)
+    /// and their options forms), a texture in place over a buffer
+    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)), or part of a level of another
+    /// texture placed in a heap
+    /// ([`BlitCommandEncoder::copy_from_texture`](crate::BlitCommandEncoder::copy_from_texture)).
+    /// The whole-level copy is [`Gap::OverlappingCopy`].
+    ///
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `overlapping_alias_copies.m`
+    /// in the conformance crate: Metal's validation layer stops a copy between a buffer and a
+    /// texture over its bytes in a placement heap, either way, and the region method between two
+    /// textures over each other's bytes, over part of a level or all of it, with "blitting between
+    /// aliasing resources is defined on a placement heap only when using a blit method copying
+    /// entire texture surfaces, or when copying between buffers", and `copyFromTexture:toTexture:`
+    /// between a heap texture and a linear texture over a heap buffer at its bytes with "blitting
+    /// between aliasing resources is defined on a placement heap only when both textures are linear
+    /// and have the same bufferBytesPerRow value"; with the layer off, each gives the source's
+    /// bytes from before the copy).
+    AliasingCopy {
+        /// The texture's pixel format.
+        pixel_format: PixelFormat,
     },
     /// A Managed texture's bytes the device cannot copy in place
     /// ([`Device::new_managed_texture`](crate::Device::new_managed_texture)): a place for each
@@ -797,6 +903,34 @@ pub enum Refusal {
         /// The buffer's length.
         len: u64,
     },
+    /// A texture over a buffer asked of
+    /// [`Buffer::new_texture_in_place`](crate::Buffer::new_texture_in_place) that
+    /// [`Buffer::new_texture`](crate::Buffer::new_texture) would make as the counted copy, an
+    /// image of its own that the device copies the bytes into and back: `cause` is why, the cause
+    /// its copies would count under, as
+    /// [`Buffer::texture_copy_cause`](crate::Buffer::texture_copy_cause) answers it. Metal makes
+    /// every texture over a buffer in place.
+    ///
+    /// Basis: ours (the call makes a texture in place or none, so that the consumer keeps the
+    /// bytes in a texture of its own where the device's linear image does not take them).
+    TextureNotInPlace {
+        /// Why `new_texture` would copy it.
+        cause: OverCause,
+    },
+    /// A texture in place over host memory's import whose make the caller's
+    /// [`RestoreFence`](crate::RestoreFence) refused: its `before` answered `reason`, on the make's
+    /// thread, before anything of the restore was recorded. Nothing is saved, moved or written
+    /// back, no texture is made, and the fence's `after` does not run. Only
+    /// [`Buffer::new_texture_fenced`](crate::Buffer::new_texture_fenced) and
+    /// [`Buffer::new_texture_in_place_fenced`](crate::Buffer::new_texture_in_place_fenced) give a
+    /// fence, and only a make that restores the bytes calls it. Metal's make touches no bytes and
+    /// has no such span, so it has no such refusal.
+    ///
+    /// Basis: ours (the caller's own fence refuses its own make; Metal has no span to fence).
+    RestoreFenceRefused {
+        /// The fence's reason, as its `before` answered it.
+        reason: &'static str,
+    },
     /// A texture buffer (`MTLTextureTypeTextureBuffer`) over a buffer
     /// ([`Buffer::new_texture`](crate::Buffer::new_texture)) whose offset is not a multiple of the
     /// device's minimum texture-buffer alignment for its pixel format
@@ -817,33 +951,32 @@ pub enum Refusal {
         /// The device's minimum texture-buffer alignment for the pixel format.
         alignment: u64,
     },
-    /// A texture buffer (`MTLTextureTypeTextureBuffer`) made other than over a buffer:
-    /// [`Device::new_texture`](crate::Device::new_texture),
+    /// A texture buffer (`MTLTextureTypeTextureBuffer`) made other than over a buffer or in a
+    /// heap: [`Device::new_texture`](crate::Device::new_texture),
     /// [`Device::new_texture_for_views`](crate::Device::new_texture_for_views),
-    /// [`Device::new_heap_texture`](crate::Device::new_heap_texture),
-    /// [`Device::new_heap_texture_for_views`](crate::Device::new_heap_texture_for_views),
-    /// [`Device::heap_texture_size_and_align`](crate::Device::heap_texture_size_and_align),
     /// [`Device::new_managed_texture`](crate::Device::new_managed_texture) and
     /// [`Device::new_drawable_texture`](crate::Device::new_drawable_texture) of a texture buffer's
     /// descriptor. The consumer places a buffer of the texture buffer's bytes, as it places every
     /// buffer, and makes it over that buffer with
-    /// [`Buffer::new_texture`](crate::Buffer::new_texture), where Metal's
+    /// [`Buffer::new_texture`](crate::Buffer::new_texture), or makes it in a heap
+    /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture)), where Metal's
     /// `newTextureWithDescriptor:` of a texture buffer's descriptor allocates the bytes itself.
     ///
     /// Basis: ours (a texture buffer's texels are a buffer's bytes, read through a buffer view of
-    /// the buffer; the runtime places no buffer of its own).
+    /// the buffer; the runtime places no buffer of its own outside the consumer's heaps).
     TextureBufferNotOverBuffer,
-    /// A heap texture whose image does not lie in its heap
+    /// A heap texture whose image, or a texture buffer's texels, do not lie in its heap
     /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture),
     /// [`Device::new_heap_texture_for_views`](crate::Device::new_heap_texture_for_views)): past
     /// the heap's end at its offset, at an offset in the block that is not a multiple of the
-    /// image's alignment, or in a heap range that leaves its block. The size and alignment are the
-    /// device's image's, as
+    /// alignment, or in a heap range that leaves its block. The size and alignment are the
+    /// device's image's, or a texture buffer's texels' at its texel-buffer alignment, as
     /// [`Device::heap_texture_size_and_align`](crate::Device::heap_texture_size_and_align)
     /// answers them, which may exceed what another device answered for the same descriptor.
     ///
     /// Basis: ours (an image bound past its heap's range would take memory the heap does not
-    /// hold, and Vulkan binds an image only at its alignment).
+    /// hold, and Vulkan binds an image only at its alignment, and views a texel buffer only at its
+    /// offset alignment).
     HeapTexturePlace {
         /// The texture's offset in the heap.
         offset: u64,
@@ -923,11 +1056,20 @@ pub enum Refusal {
         /// That buffer's length.
         len: u64,
     },
-    /// A copy between buffers whose source and destination share bytes: one buffer's
-    /// overlapping ranges, or two buffers that overlap in one block.
+    /// A copy within one buffer whose source and destination ranges share bytes. Two buffers
+    /// whose ranges share bytes (placed over each other in a heap, or in one block) are aliases,
+    /// and copy as memmove does
+    /// ([`BlitCommandEncoder::copy_from_buffer_to_buffer`](crate::BlitCommandEncoder::copy_from_buffer_to_buffer)).
     ///
-    /// Basis: ours (Metal states no result for such a copy, and `vkCmdCopyBuffer` reads no byte
-    /// it also writes, `VUID-vkCmdCopyBuffer-pRegions-00117`; the runtime does not emulate one).
+    /// Basis: metal-documented (Apple's page for `copy(from:sourceOffset:to:destinationOffset:size:)`:
+    /// "You can pass the same buffer to the sourceBuffer and destinationBuffer parameters if size
+    /// is less than the distance between sourceOffset and destinationOffset". The bytes plain
+    /// Metal leaves differ by device: it runs the copy, its API validation on, and on an Apple M3
+    /// Max, macOS 27.0.1, arm64 and x86_64 under Rosetta, and on a Radeon Pro 5300M, macOS 26.7.1,
+    /// every overlap equals memmove's, forward and backward, Shared and Private, 64 bytes to 16 MiB
+    /// in five runs each; on that Mac's UHD Graphics 630 a forward overlap, destination above
+    /// source, of 64 KiB and up differs from memmove's in each of five runs, at the same first byte
+    /// and in the same count of bytes, while the smaller and the backward ones equal it).
     BufferCopyOverlap {
         /// The offset in the source.
         source_offset: u64,
@@ -964,7 +1106,13 @@ pub enum Refusal {
     /// slice, or the last of the slices a layered pass renders from it
     /// (`renderTargetArrayLength`); or a 3D texture's depth plane past its level's depth.
     ///
-    /// Basis: ours (no texel of the texture is there to render into).
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `resolve_depth_planes.m` in the
+    /// conformance crate: Metal's validation layer ends the process at the encoder for a resolve
+    /// into slice 3 of a 2D texture, `Slice is 3, but the texture has only 1 slices`, and for a
+    /// resolve at depth plane 3 of one, `depth plane is 3, but the texture has a depth of 1 at mip
+    /// level 0`; with the layer off, plain Metal writes slice and plane 0 instead. A level past the
+    /// texture's was not run: that part is ours, as no texel of the texture is there to render
+    /// into).
     AttachmentPlace {
         /// The level asked for.
         level: u32,
@@ -986,9 +1134,8 @@ pub enum Refusal {
     /// or whose `defaultRasterSampleCount` is 0, Metal's default.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, the API validation layer off,
-    /// m3-max-62174, `probes/no_attachment_passes.m`: a side of 0 makes no encoder, nil, and a
-    /// count of 0 ends the process at the encoder, SIGABRT, where 64 by 64 pixels at 1 sample
-    /// makes one).
+    /// `probes/no_attachment_passes.m`: a side of 0 makes no encoder, nil, and a count of 0 ends
+    /// the process at the encoder, SIGABRT, where 64 by 64 pixels at 1 sample makes one).
     NoAttachmentPass {
         /// `renderTargetWidth`.
         width: u32,
@@ -996,6 +1143,39 @@ pub enum Refusal {
         height: u32,
         /// `defaultRasterSampleCount`.
         samples: u32,
+    },
+    /// A render pass's sample positions (`setSamplePositions:count:`) other than the device's
+    /// own: more positions than the pass's samples; a coordinate outside `[0, 1)`; positions in a
+    /// pass of one sample; or positions on a device whose
+    /// [`programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)
+    /// answers no. A set that comes to the device's own positions is no such set
+    /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions)).
+    ///
+    /// Basis: metal-documented (`MTLRenderPass.h`: the positions are "to be used in MSAA rendering
+    /// (i.e. when sample count > 1)" and the count "must be a valid sample count"; `MTLTypes.h`:
+    /// a position's range is "[0,1) for both x and y"; `MTLDevice.h`'s
+    /// `programmableSamplePositionsSupported`; Metal's validation stops a pass of more positions
+    /// than samples, a coordinate outside the pixel and positions in a pass of one sample, and one
+    /// position past the samples ends plain Metal's process on an Apple M4, the conformance
+    /// suite's `sample_positions` module).
+    SamplePositions {
+        /// Which of them.
+        kind: SamplePositionsKind,
+        /// The positions set.
+        count: u32,
+        /// The pass's samples.
+        samples: u32,
+    },
+    /// The default sample positions (`getDefaultSamplePositions:count:`) of a sample count the
+    /// device does not render ([`supports_texture_sample_count`](crate::Device::supports_texture_sample_count)
+    /// answers no).
+    ///
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: plain Metal asserts "count (n) is not
+    /// supported on this device." for 0, 3, 5, 6, 8, 16, 17, 32 and 33, with or without its
+    /// validation layer, the conformance crate's `probes/default_sample_positions.m`).
+    DefaultSamplePositions {
+        /// The sample count asked for.
+        count: u32,
     },
     /// A draw whose vertex descriptor reads a vertex buffer at an offset at or past the buffer's
     /// length.
@@ -1031,9 +1211,32 @@ pub enum Refusal {
         /// The offset asked for.
         offset: u64,
     },
-    /// An indirect dispatch's arguments, an indexed draw's indices, or a visibility result, at a
-    /// byte of the allocation the buffer's block lies in (its device copy's, for a Managed buffer
-    /// with one) that is not a multiple of 4, of the index size, or of 8.
+    /// A patch draw's patch index buffer (`patchIndexBuffer`) at an offset that is not a multiple
+    /// of 4: each patch index is a `uint`.
+    ///
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: Metal's validation stops a patch draw
+    /// whose `patchIndexBufferOffset` is not a multiple of 4, directly and indirectly).
+    PatchIndexBufferOffset {
+        /// The offset asked for.
+        offset: u64,
+    },
+    /// An indexed patch draw's control-point index buffer (`controlPointIndexBuffer`) at an
+    /// offset that is not a multiple of the index size the state's control-point index type
+    /// names.
+    ///
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: Metal's validation stops
+    /// `drawIndexedPatches` whose `controlPointIndexBufferOffset` is not a multiple of the index
+    /// size, directly and indirectly).
+    ControlPointIndexBufferOffset {
+        /// The offset asked for.
+        offset: u64,
+        /// The index size in bytes: 2 for `UInt16`, 4 for `UInt32`.
+        index_size: u64,
+    },
+    /// An indirect dispatch's arguments, an indexed draw's indices, a patch draw's patch or
+    /// control-point indices, or a visibility result, at a byte of the allocation the buffer's
+    /// block lies in (its device copy's, for a Managed buffer with one) that is not a multiple of
+    /// 4, of the index size, or of 8.
     ///
     /// Metal's offset rules keep each at such a multiple of the buffer's start, so only a buffer
     /// that starts off it meets this: a no-copy buffer
@@ -1045,7 +1248,8 @@ pub enum Refusal {
     ///
     /// Basis: ours (`vkCmdDispatchIndirect` reads its arguments at a multiple of 4 in the
     /// `VkBuffer`, `vkCmdBindIndexBuffer` takes indices at a multiple of their size in the
-    /// memory, and `vkCmdCopyQueryPoolResults` writes 64-bit results at a multiple of 8,
+    /// memory, a patch draw's control stage loads its indices through their address at that
+    /// alignment, and `vkCmdCopyQueryPoolResults` writes 64-bit results at a multiple of 8,
     /// `VUID-vkCmdCopyQueryPoolResults-flags-00823`; a Metal buffer starts at an aligned address,
     /// so Metal's offset rules alone keep each aligned there).
     ArgumentPlace {
@@ -1133,15 +1337,10 @@ pub enum Gap {
         kind: KernelInputKind,
     },
     /// A form of a kernel's `[[stage_in]]` that is not built, `kind` naming which: a stage-in
-    /// region the GPU reads, a layout of `MTLBufferLayoutStrideDynamic` a read attribute steps
-    /// through, or an indexed step at a step rate other than 1. Metal's counterpart is
-    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`, the
-    /// `setBuffer:offset:attributeStride:atIndex:` family, and the compute pipeline state's make of
-    /// such a `stageInputDescriptor`.
+    /// region the GPU reads. Metal's counterpart is
+    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`.
     ///
-    /// Basis: ours (no replay stream makes a compute state with a stage-input descriptor or sets a
-    /// stage-in region indirectly; what Metal reads at an indexed step's rate past 1 is not
-    /// measured).
+    /// Basis: ours (no replay stream sets a stage-in region indirectly).
     StageIn {
         /// The form, named where the runtime found it.
         kind: StageInKind,
@@ -1179,8 +1378,7 @@ pub enum Gap {
     /// runs only whole ones: Metal runs the last threadgroup of such an axis with the threads
     /// left. The translator refuses the variant of a kernel whose SIMD groups it emulates
     /// (SIMD-group operations where the device's compute subgroups are neither 32 lanes nor 64 or
-    /// 128 split into 32-lane clusters, or a lockstep pair in divergent flow on a device without
-    /// `VK_KHR_shader_maximal_reconvergence`), and of one whose barriers in a loop need a vote
+    /// 128 split into 32-lane clusters), and of one whose barriers in a loop need a vote
     /// word its workgroup memory cannot hold. Refused at the dispatch; the state's whole grids
     /// run. Any other failure of the variant's lowering is reported as itself
     /// ([`Error::Translation`], or [`Gap::KernelInput`] for an input the encoder does not supply).
@@ -1212,7 +1410,9 @@ pub enum Gap {
     IndirectPrivateArena,
     /// A texture of `Memoryless` storage, which only render passes use.
     ///
-    /// Basis: ours (render passes are not built).
+    /// Basis: ours (render passes are built, but a memoryless attachment keeps its contents for
+    /// the whole render encoder, across the renderings the runtime ends and restarts inside it,
+    /// and the image that would hold them is not built).
     MemorylessTexture,
     /// A texture buffer (`MTLTextureTypeTextureBuffer`) with a swizzle other than each channel's
     /// own ([`Buffer::new_texture`](crate::Buffer::new_texture)), which Metal applies to its reads.
@@ -1246,32 +1446,33 @@ pub enum Gap {
         /// The texture's pixel format.
         pixel_format: PixelFormat,
     },
-    /// A sampler state whose minification or magnification filter is cubic
-    /// ([`Device::new_sampler_state`](crate::Device::new_sampler_state)).
+    /// A sampler state whose minification or magnification filter is cubic. Not raised:
+    /// [`Device::new_sampler_state`](crate::Device::new_sampler_state) makes a `Cubic` filter
+    /// (`MTLSamplerMinMagFilterCubic`, Metal's undeclared raw value 2) and filters it as nearest.
+    /// The variant stays because a consumer names it.
     ///
-    /// Basis: ours (the translator's identity domains do not filter bicubically, and Vulkan's
-    /// cubic filter is not Metal's).
+    /// Basis: ours (the runtime's choice of nearest for a value Metal does not document).
     CubicSampler,
     /// [`Texture::replace_region`](crate::Texture::replace_region),
-    /// [`Texture::get_bytes`](crate::Texture::get_bytes) or a blit copy between a buffer and a
-    /// texture
-    /// ([`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer)) of a
-    /// texture whose image is no plain copy of Metal's bytes in one aspect: a format of depth and
-    /// stencil both but in a copy of a plane option
-    /// ([`BlitOption`](crate::BlitOption)), or a multisample texture. Also a plane option of a
-    /// format without the aspect it names, and a blit copy between a buffer and a texture buffer,
-    /// whose texels are its own buffer's bytes.
+    /// [`Texture::get_bytes`](crate::Texture::get_bytes), a Managed texture's places or a blit
+    /// copy between a buffer and a texture
+    /// ([`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer)) of
+    /// bytes the runtime does not move, `cause` naming why: a format of depth and stencil both but
+    /// in a copy of a plane option ([`BlitOption`](crate::BlitOption)), a plane option of a format
+    /// without the aspect it names, a 24-bit depth, and the multisample textures
+    /// [`TextureBytesCause`] lists.
     ///
-    /// Basis: ours (no copy between such an image and bytes is built, nor a texture buffer's
-    /// copy as a buffer copy; no recorded stream copies a texture buffer).
+    /// Basis: ours (no copy between such an image and bytes is built).
     TextureBytes {
         /// The texture's pixel format.
         pixel_format: PixelFormat,
+        /// Why its bytes are not moved.
+        cause: TextureBytesCause,
     },
     /// [`BlitCommandEncoder::copy_from_texture`](crate::BlitCommandEncoder::copy_from_texture)
     /// that the floor's `vkCmdCopyImage` does not make: a multisample texture; one pixel format
     /// held in two Vulkan formats, which the two textures' usages chose; a 1D texture with one of
-    /// another type; a texture buffer, whose texels are its buffer's bytes and no image; or a
+    /// another type; or a
     /// compressed region of whole blocks that ends inside one level's last block past its edge
     /// and not inside the other's (the one 4 x 4 block of a level of 4 x 2 texels into a level of
     /// 8 x 4), which plain Metal copies whole and one command's one extent cannot stop at one
@@ -1291,17 +1492,25 @@ pub enum Gap {
     /// [`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer) and
     /// [`BlitCommandEncoder::copy_from_texture_to_buffer`](crate::BlitCommandEncoder::copy_from_texture_to_buffer)
     /// and their options forms): rows of a texture in place over a buffer
-    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)) that meet the other side's rows
-    /// shifted both ways, or not shifted, along each axis, so that no cut into slabs along one
-    /// axis keeps the order (a destination row across the end of its own source row and the
-    /// start of the next; rows of two pitches that meet at their starts); or a texture placed in
-    /// a heap ([`Device::new_heap_texture`](crate::Device::new_heap_texture)), whose texels the
-    /// device lays out as it chooses, whose memory meets the other side's. Counted in
+    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)), or of an exported surface's plane
+    /// in place and its buffer, that meet the other side's rows so that neither a cut into slabs along one axis
+    /// nor the rows one at a time keep the order: rows of two pitches where one destination row
+    /// lies on a source row before its own and another on a source row after its own; or a
+    /// whole level into a whole level between two textures placed in a heap
+    /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture)), whose texels the device
+    /// lays out as it chooses, whose memory meets. Metal's validation takes that copy as one of
+    /// entire texture surfaces (`copyFromTexture:toTexture:`, which the consumer copies as whole
+    /// levels), and an Apple M3 Max gives the source's bytes from before the copy with the two
+    /// 0, 128 and 8320 bytes apart (probe `overlapping_alias_copies.m` in the conformance crate);
+    /// any other copy between a heap texture and memory it aliases is [`Refusal::AliasingCopy`].
+    /// Counted in
     /// [`Metrics::overlapping_copies_refused`](crate::Metrics::overlapping_copies_refused).
     ///
     /// Basis: ours (no copy command reads bytes it writes, `VUID-vkCmdCopyImage-pRegions-00124`
-    /// and its twins; the first shapes are built, cut on two levels, when a replay stream or a
-    /// walk counts one).
+    /// and its twins, and the device's layout of two heap textures leaves no cut; rows of two
+    /// pitches that cross are built, in an order of rows from where they cross, when a replay
+    /// stream or a walk counts one; the whole level between two heap textures is built through
+    /// an image of the runtime's, counted, when a guest's run counts one).
     OverlappingCopy {
         /// The textures' pixel format.
         pixel_format: PixelFormat,
@@ -1322,29 +1531,30 @@ pub enum Gap {
     /// A heap texture the runtime does not place
     /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture),
     /// [`Device::new_heap_texture_for_views`](crate::Device::new_heap_texture_for_views) and
-    /// [`Device::heap_texture_size_and_align`](crate::Device::heap_texture_size_and_align)): in a
-    /// Shared block, or an exported one, whose memory is dedicated to its buffer
-    /// (`VUID-vkBindImageMemory-memory-10926`), or one whose image the device requires an
-    /// allocation of its own for, or that does not take the Private memory type. No recorded
-    /// stream makes a Shared heap, and every optimal image measured on the lab's devices takes
-    /// the Private type.
+    /// [`Device::heap_texture_size_and_align`](crate::Device::heap_texture_size_and_align)): in an
+    /// exported block, whose memory is dedicated to its buffer
+    /// (`VUID-vkBindImageMemory-memory-10926`), or, on a device with unified memory, in an imported
+    /// one ([`Device::import_host_memory`](crate::Device::import_host_memory), and on Unix the
+    /// dma-buf imports), a Shared block whose texture on a device without it is an image of its
+    /// own; or one whose image the device requires an allocation of its own for, or that does not
+    /// take the memory type of its heap's class (`VkMemoryRequirements::memoryTypeBits`): the
+    /// block's where it is placed, the Private type at the size query and at a Shared heap's
+    /// placement on a device without unified memory, whose texture is an image of its own
+    /// ([`Device::has_unified_memory`](crate::Device::has_unified_memory)).
     ///
-    /// Basis: ours (heap textures are built for Private heaps of placeable images).
+    /// Basis: ours (heap textures are built for Private and Shared heaps of placeable images).
     HeapTexture {
         /// The texture's pixel format.
         pixel_format: PixelFormat,
     },
-    /// A surface plane in place ([`Device::new_exported_surface`](crate::Device::new_exported_surface))
-    /// whose texture's uses ask an image usage its linear tiling lacks (storage, for one): the
-    /// device's linear image does not hold that usage, as the image format query of the tiling
-    /// does not offer it or the tiling's format features lack what the optimal image has for it.
-    /// A plane whose tiling lacks sampling, rendering or either copy takes the copy form instead.
     /// A plane of a Direct3D 11 texture's import (`Device::import_d3d11_surface`, on Windows)
     /// whose texture's uses ask an image usage the texture's bind flags do not give, or that the
     /// import does not offer: storage, for one, of a texture made without
-    /// `D3D11_BIND_UNORDERED_ACCESS`.
+    /// `D3D11_BIND_UNORDERED_ACCESS`. An exported surface's plane whose image in place lacks a
+    /// usage its texture asks takes the copy form instead
+    /// ([`SurfaceCopy::Usage`](crate::SurfaceCopy::Usage)).
     ///
-    /// Basis: device (the image format query and the format features of the plane's tiling).
+    /// Basis: device (the import's image format query and the texture's bind flags).
     SurfaceUsage {
         /// The plane's pixel format.
         pixel_format: PixelFormat,
@@ -1380,7 +1590,7 @@ pub enum Gap {
     /// [`BlitCommandEncoder::fill_buffer`](crate::BlitCommandEncoder::fill_buffer) of a range
     /// that does not start and end on whole 4-byte words of the bytes shaders reach, which Metal
     /// fills byte by byte (probe `blit_fill_rules.m` in the conformance crate, an Apple M3 Max,
-    /// macOS 27.0.1, job m3-max-43571).
+    /// macOS 27.0.1).
     ///
     /// Basis: ours (`vkCmdFillBuffer` writes whole words; a byte fill is built when a replay
     /// stream makes one).
@@ -1413,6 +1623,21 @@ pub enum Gap {
     /// Basis: ours (built when a replay stream counts one).
     SwizzledReadWrite {
         /// The function's texture slot.
+        slot: u32,
+    },
+    /// A dispatch of a kernel of OpenCL mode
+    /// ([`ComputePipelineDescriptor::open_cl_mode_enabled`](crate::ComputePipelineDescriptor::open_cl_mode_enabled))
+    /// whose texture slot `slot` is bound to a 1D or 1D array texture. Apple's OpenCL binds an
+    /// `image1d_t` as a 2D texture of height 1 and an `image1d_array_t` as a 2D array texture of
+    /// that height, and binds a 1D texture for no image, so the kernel reads each 1D image as that
+    /// 2D texture at row 0. What it reads from a 1D texture bound there is outside documented
+    /// Metal, and Macs answer it differently: a Radeon Pro 5300M (macOS 26.7.1) reads the 1D
+    /// texture's texels, an Intel UHD Graphics 630 layer 0 of an array, an M3 Max texel 0 at every
+    /// coordinate. Found when the pipeline state or a binding changes.
+    ///
+    /// Basis: ours (no reading of it is documented Metal).
+    OpenClLineTexture {
+        /// The kernel's texture slot.
         slot: u32,
     },
     /// A draw or dispatch whose function writes a texture slot, or reads one through its storage
@@ -1515,25 +1740,6 @@ pub enum Gap {
         /// What the draw asks for.
         kind: DrawKind,
     },
-    /// A render pass over a surface plane that renders as a linear colour attachment alone, in a
-    /// shape the device does not render
-    /// ([`CommandBuffer::render_command_encoder`](crate::CommandBuffer::render_command_encoder)):
-    /// what `kind` names. Such a plane is an opaque handle's plane in place
-    /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)) whose format's
-    /// `LINEAR` tiling renders only through `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV`,
-    /// on a device that enabled `linearColorAttachment` (`VK_NV_linear_color_attachment`). A pass
-    /// whose colour attachments are all such planes, with no depth or stencil attachment and no
-    /// resolve into one, renders. Metal's counterpart is a render pass over a texture of an
-    /// IOSurface's plane.
-    ///
-    /// Basis: device (VK_NV_linear_color_attachment renders such a format as a colour attachment
-    /// only "as long as all the color attachments in the render pass instance have
-    /// VK_IMAGE_TILING_LINEAR tiling"; the RTX 3090's driver lost the device rendering a linear
-    /// colour attachment beside a depth or stencil attachment).
-    LinearPlanePass {
-        /// What the pass sets beside the plane, or into it.
-        kind: LinearPlanePassKind,
-    },
     /// A pipeline the device does not make for its heaviest stage's weight, for what `cause`
     /// names: a kernel whose module weighs more than the compiled stage bound
     /// (`metal2vulkan::pipeline::COMPILED_STAGE_WEIGHT`, 39,014), which this process never
@@ -1543,9 +1749,9 @@ pub enum Gap {
     /// Metal's counterpart is the pipeline state's make, which Metal's compiler service compiles.
     ///
     /// Basis: device (on the Iris Xe of RPL-P, ANV, Mesa 26.2.6, the consumer's helper compiles of
-    /// entry weights 186,065 to 424,132 passed its 3 GiB cap, job m3-max-65807; a driver whose
-    /// helper's compile met its cap or time, or that keeps no pipeline cache data, gives no data to
-    /// make the pipeline from).
+    /// entry weights 186,065 to 424,132 passed its 3 GiB cap; a driver whose helper's compile met
+    /// its cap or time, or that keeps no pipeline cache data, gives no data to make the pipeline
+    /// from).
     StageSize {
         /// The heaviest stage's entry weight (`ModuleStats::entry_weight`).
         weight: u64,
@@ -1564,7 +1770,9 @@ pub enum StageGap {
     /// driver's version changes; a memory breach, until a device is given a higher
     /// [`DeviceOptions::stage_memory_ceiling`](crate::DeviceOptions::stage_memory_ceiling); a
     /// helper's own end before its reply ([`StageBreach::Ended`](crate::StageBreach::Ended)),
-    /// until the runtime's helper code changes.
+    /// until the runtime's helper code changes; a time breach
+    /// ([`StageBreach::Time`](crate::StageBreach::Time)) kept in one device life alone, in that
+    /// life alone, as a later device asks the helper once more.
     Breach(crate::StageBreach),
     /// The device has no cache directory
     /// ([`DeviceOptions::pipeline_cache_dir`](crate::DeviceOptions::pipeline_cache_dir)) to keep a
@@ -1578,26 +1786,53 @@ pub enum StageGap {
     RenderStage,
 }
 
-/// What a render pass sets beside a surface plane that renders as a linear colour attachment
-/// alone, or into it, that the device does not render ([`Gap::LinearPlanePass`]). Metal's
-/// counterpart is the render pass descriptor's other attachments beside a texture of an
-/// IOSurface's plane.
+/// Why the runtime does not move a texture's bytes ([`Gap::TextureBytes`]).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LinearPlanePassKind {
-    /// A colour attachment that is not such a plane: an image of the runtime's own, or a plane
-    /// whose tiling renders through the colour attachment feature itself. Vulkan's rule: such a
-    /// format renders as a colour attachment only where every colour attachment of the pass is a
-    /// `LINEAR` image of a format with that feature.
-    OtherColor,
-    /// A depth or stencil attachment. Not Vulkan's rule but the driver's fault: on an RTX 3090
-    /// the driver lost the device rendering a linear colour attachment beside one, and the
-    /// runtime recovers from no device loss, so the shape is not used.
-    DepthStencil,
-    /// A multisample colour attachment's resolve into such a plane: a resolve attachment of the
-    /// pass is held to the rule as its colour attachments are, and the multisample attachment is
-    /// never `LINEAR`.
-    Resolve,
+pub enum TextureBytesCause {
+    /// A format of depth and stencil both, in a copy of both: by
+    /// [`Texture::replace_region`](crate::Texture::replace_region) or
+    /// [`Texture::get_bytes`](crate::Texture::get_bytes), as a Managed texture's places, or by a
+    /// blit copy of [`BlitOption::None`](crate::BlitOption::None). A copy of one plane option
+    /// moves each aspect.
+    BothAspects,
+    /// A plane option ([`BlitOption`](crate::BlitOption)) of a format without the aspect it names.
+    NoSuchAspect,
+    /// The depth of `Depth24Unorm_Stencil8` where the device holds it in a 24-bit depth, whose
+    /// bytes no copy is built for.
+    PackedDepth,
+    /// A multisample texture by [`Texture::replace_region`](crate::Texture::replace_region),
+    /// [`Texture::get_bytes`](crate::Texture::get_bytes) or as a Managed texture's places, or by a
+    /// blit copy of a colour format: Vulkan's copies between bytes and an image are single-sample,
+    /// and the runtime's own copies move a multisample texture's stencil and 16-bit depth alone.
+    Multisample,
+    /// A blit copy of the depth of a multisample texture of a 32-bit float depth
+    /// (`Depth32Float`, `Depth32Float_Stencil8`): the runtime's own draw writes a depth through
+    /// `FragDepth`, which takes no value outside `[0, 1]` and may not keep a `-0.0`, a NaN or a
+    /// denormal, which Metal's copy into such a texture has not been read to keep or not.
+    MultisampleFloatDepth,
+    /// A blit copy into a multisample texture whose image takes no depth and stencil attachment
+    /// usage, one made without `RenderTarget` usage: the runtime's own draw writes the samples
+    /// through that attachment.
+    MultisampleUnrendered,
+    /// A blit copy out of a multisample texture with no element of set 1's sampled-image array,
+    /// one made without `ShaderRead` usage: the runtime's own kernel reads the samples through
+    /// that element.
+    MultisampleUnread,
+    /// A blit copy out of the stencil of a multisample texture of depth and stencil both, whose
+    /// element of set 1's sampled-image array reads its depth.
+    MultisampleStencilBesideDepth,
+}
+
+impl TextureBytesCause {
+    /// Why a texture of `d` has no copy unit: it is multisample, or its format is of depth and
+    /// stencil both (`crate::texture::copy_unit`).
+    pub(crate) fn of_unit(d: &crate::TextureDescriptor) -> TextureBytesCause {
+        match d.sample_count > 1 {
+            true => TextureBytesCause::Multisample,
+            false => TextureBytesCause::BothAspects,
+        }
+    }
 }
 
 /// What of an indirect command buffer the runtime does not build ([`Gap::IndirectCommandBuffers`]).
@@ -1608,9 +1843,21 @@ pub enum IndirectCommandsKind {
     /// `VK_KHR_maintenance5` with their features (`floor::INDIRECT_COMMANDS`): an Intel Iris Xe,
     /// the UHD 630 on Windows, and Mesa's Mac Vulkan driver among the venues.
     Extension,
-    /// Command types other than indexed draws alone (`MTLIndirectCommandTypeDrawIndexed`): plain,
-    /// patch or mesh draws, or dispatches, which take other command layouts.
+    /// Command types other than plain draws alone (`MTLIndirectCommandTypeDraw`), indexed draws
+    /// alone (`MTLIndirectCommandTypeDrawIndexed`), patch draws alone
+    /// (`MTLIndirectCommandTypeDrawPatches`) or indexed patch draws alone
+    /// (`MTLIndirectCommandTypeDrawIndexedPatches`): mesh draws, or dispatches, which take other
+    /// command layouts; or two draw kinds in one buffer, as a command layout takes
+    /// one draw token (`VUID-VkIndirectCommandsLayoutCreateInfoEXT-pTokens-11100`) and no form
+    /// found draws both kinds in command order at a bounded cost: two executions over the same
+    /// records reorder the commands, an execution of each command costs two a command, and indices
+    /// counting up from 0 hold only as many vertices as a bound buffer of them.
     CommandTypes,
+    /// Patch draws (`MTLIndirectCommandTypeDrawPatches`) or indexed patch draws
+    /// (`MTLIndirectCommandTypeDrawIndexedPatches`) on a device whose
+    /// `supportedIndirectCommandsShaderStages` lacks the tessellation control or evaluation stage,
+    /// which their execution runs (`VUID-vkCmdExecuteGeneratedCommandsEXT-supportedIndirectCommandsShaderStages-11060`).
+    TessellationStages,
     /// Commands that set their own pipeline state (`inheritPipelineState` false), which Vulkan
     /// draws through an indirect execution set: a set of graphics pipelines is offered on none of
     /// the AMD cards, and its pipelines must share every state.
@@ -1657,8 +1904,7 @@ pub enum RenderPipelineKind {
     /// A post-tessellation vertex function's tessellation state that the runtime does not build:
     /// a per-instance factor step function (`MTLTessellationFactorStepFunctionPerInstance` or
     /// `PerPatchAndPerInstance`) or an enabled factor scale (`tessellationFactorScaleEnabled`),
-    /// which no replay stream's states use. The translator refuses a control-point index type
-    /// (`tessellationControlPointIndexType`) itself. A descriptor's tessellation state with a vertex
+    /// which no replay stream's states use. A descriptor's tessellation state with a vertex
     /// function that is not post-tessellation is ignored, as Metal ignores it.
     Tessellation,
     /// Stages the translator synthesizes beside the functions' but a tessellation's: lines drawn as
@@ -1671,14 +1917,74 @@ pub enum RenderPipelineKind {
     /// A Vulkan feature or extension the translator's pipeline needs (its `Requirements`) that
     /// device creation does not enable.
     DeviceFeature,
-    /// A function that reads what a draw does not supply yet: a function table, a table the
-    /// binder builds, a parameter block longer than a parameter ring chunk (64 KiB), a push field
-    /// or bind-time fact the render encoder does not fill, or an unnormalized constexpr sampler.
-    /// Among the push fields: the stride of a vertex buffer layout of
-    /// `MTLBufferLayoutStrideDynamic` that the vertex function fetches in the shader, as a state
-    /// made for indirect command buffers (`supportIndirectCommandBuffers`) fetches every
-    /// `[[stage_in]]` attribute.
-    DrawInput,
+    /// A function that reads what a draw does not supply yet, `cause` naming what: a function
+    /// table, a table the binder builds, a parameter block longer than a parameter ring chunk
+    /// (64 KiB), a push field or bind-time fact the render encoder does not fill, or an
+    /// unnormalized constexpr sampler, among the rest [`DrawInputCause`] lists.
+    DrawInput {
+        /// What the function reads, named where the runtime found it.
+        cause: DrawInputCause,
+    },
+}
+
+/// What a render pipeline state's functions read that a draw does not supply yet
+/// ([`RenderPipelineKind::DrawInput`]), named where the runtime finds it in the translator's
+/// render pipeline. Metal supplies each: every variant names its Metal counterpart.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DrawInputCause {
+    /// A descriptor set of the pipeline's layout that is not the device's: a binding of set 1
+    /// that is not one of the device's texture and sampler arrays, or a binding of another set.
+    /// Metal has no counterpart: it binds every argument by its index.
+    DescriptorSet,
+    /// A slot, fact, sampler or pushed parameter of a stage other than the vertex and fragment
+    /// stages, the only stages a draw binds (a post-tessellation function's control stage states
+    /// its parameters as the vertex stage's). Metal has no counterpart: a render pipeline state's
+    /// functions are its vertex and fragment functions.
+    Stage,
+    /// A fact of the module the encoder does not supply: a `RuntimeFact` the runtime does not
+    /// name, an address alignment of a slot that is not a buffer or that is not a power of two, or
+    /// a layer index the translator's variant drops (`RuntimeFact::RenderTargetArrayLength` with
+    /// `layer_dropped`). Metal's counterpart is the draw's state the fact stands for.
+    RuntimeFact {
+        /// The fact's name (`RuntimeFact::name`), such as `"ResourcePresence"`.
+        fact: &'static str,
+    },
+    /// An argument slot the encoder does not bind: a visible or intersection function table at a
+    /// buffer index, or a slot whose class and argument differ. Metal's counterpart is
+    /// `setVertexVisibleFunctionTable:atBufferIndex:`, `setFragmentVisibleFunctionTable:atBufferIndex:`
+    /// and their intersection function table siblings.
+    Slot,
+    /// A pushed parameter the encoder does not fill: a `PushField` or a placement the runtime does
+    /// not name, one of a stage that does not take it, or one that a draw writes only into its
+    /// push constants (the parameter block's address, the stencil bit) placed in the parameter
+    /// block. Metal's counterpart is the draw's state the parameter stands for.
+    PushField,
+    /// The stride of a vertex buffer layout of `MTLBufferLayoutStrideDynamic` that the vertex
+    /// function fetches in the shader, a push field the encoder does not fill: a state made for
+    /// indirect command buffers (`supportIndirectCommandBuffers`) fetches every `[[stage_in]]`
+    /// attribute so. Metal's counterpart is `setVertexBuffer:offset:attributeStride:atIndex:`.
+    DynamicStride,
+    /// A `constexpr sampler` the state does not hold: one Metal's numbering of the stage's
+    /// samplers does not list, a constexpr sampler field that names a sampler of another kind, or
+    /// one whose use the translator states no device sampler for. Metal's counterpart is the
+    /// sampler the function's source declares.
+    ConstexprSampler,
+    /// A `constexpr sampler` of unnormalized coordinates (`coord::pixel`). Metal's counterpart is
+    /// the sampler the function's source declares.
+    UnnormalizedSampler,
+    /// A function's parameter block longer than one chunk of the runtime's parameter ring
+    /// (64 KiB). Metal's counterpart is the function's arguments, which Metal binds however many
+    /// there are.
+    ArgumentBlock,
+    /// A function's parameter block with no address among its pushed parameters, an address with
+    /// no block, or a second block of one stage. Metal's counterpart is the function's arguments,
+    /// which Metal binds however many there are.
+    ArgumentBlockAddress,
+    /// Pushed parameters past the device's push window (`DeviceProfile::push_window`, its
+    /// `maxPushConstantsSize` up to 256 bytes). Metal's counterpart is the function's arguments,
+    /// which Metal binds however many there are.
+    PushBytes,
 }
 
 /// What a kernel reads that the compute encoder does not supply yet ([`Gap::KernelInput`]),
@@ -1687,16 +1993,6 @@ pub enum RenderPipelineKind {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KernelInputKind {
-    /// A buffer the kernel reaches through the translator's root table of addresses
-    /// (`PipelineInterface::needs_pointer_translation`), which the runtime does not build: it
-    /// pushes each buffer's own device address. Metal's counterpart is a device pointer the
-    /// kernel reads, which Metal reaches at its `gpuAddress`.
-    PointerTranslation,
-    /// A texture or sampler the kernel resolves through the translator's handle table
-    /// (`PipelineInterface::needs_handle_translation`), which the runtime does not build: it
-    /// pushes each one's resource ID. Metal's counterpart is a texture or sampler the kernel
-    /// reads, which Metal resolves by its `gpuResourceID`.
-    HandleTranslation,
     /// A descriptor set of the pipeline's layout that is not the device's: a binding of set 1
     /// that is not one of the device's texture and sampler arrays, or a binding of another set.
     /// Metal has no counterpart: it binds every argument by its index.
@@ -1762,16 +2058,21 @@ pub enum StageInKind {
     /// ([`ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer`](crate::ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer)).
     /// Metal's counterpart is `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`.
     IndirectRegion,
-    /// An attribute the kernel reads through a layout of `MTLBufferLayoutStrideDynamic` that
-    /// steps by thread position, whose stride the encoder would bind with the buffer. Metal's
-    /// counterpart is the `setBuffer:offset:attributeStride:atIndex:` family, which the compute
-    /// encoder does not have.
-    DynamicStride,
-    /// An attribute the kernel reads through a layout of an indexed step
-    /// (`MTLStepFunctionThreadPositionInGridXIndexed` or `...YIndexed`) at a step rate past 1, whose
-    /// Metal answer is not measured. Metal's counterpart is the compute pipeline state's make of
-    /// that `stageInputDescriptor`.
-    IndexedStepRate,
+}
+
+/// Which sample positions a render pass refuses ([`Refusal::SamplePositions`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SamplePositionsKind {
+    /// The device answers no
+    /// [`programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported).
+    Unsupported,
+    /// More positions than the pass's samples.
+    Count,
+    /// A coordinate outside `[0, 1)`, or NaN.
+    Coordinate,
+    /// Positions other than the device's own in a pass of one sample.
+    OneSample,
 }
 
 /// What a draw asks that the runtime does not build ([`Gap::Draw`]).
@@ -1779,8 +2080,7 @@ pub enum StageInKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DrawKind {
     /// The triangle fill mode `Lines` (`setTriangleFillMode:`) on a device without
-    /// `fillModeNonSolid`, which a pipeline's `polygonMode` `LINE` needs, and the mode of raw value
-    /// 2, which no SDK header declares and no replay stream sets.
+    /// `fillModeNonSolid`, which a pipeline's `polygonMode` `LINE` needs.
     FillMode,
     /// A draw of lines or a line strip while the encoder's line width (Apple's `setLineWidth:`
     /// SPI, [`RenderCommandEncoder::set_line_width`](crate::RenderCommandEncoder::set_line_width))
@@ -1791,35 +2091,45 @@ pub enum DrawKind {
     /// No viewport or scissor rectangle, or more than Metal's 16 (`setViewports:count:`,
     /// `setScissorRects:count:`), which Metal's validation stops.
     Viewports,
-    /// A viewport Vulkan's is not: a negative width (Metal mirrors the draw), a depth range past
-    /// `[0, 1]`, or bounds past the device's viewport limits.
+    /// A viewport Vulkan's is not that covers a pixel of the render area: a negative width (Metal
+    /// mirrors the draw), or bounds past the device's viewport limits (`maxViewportDimensions`,
+    /// `viewportBoundsRange`), refused where it is set; or, at a draw, a depth range past
+    /// `[0, 1]` where the draw's pass has a depth attachment or its fragment function may read
+    /// `[[position]]`'s z or w. No Vulkan viewport maps clip space as it does. One that covers no
+    /// pixel draws nothing, as Metal's.
     Viewport,
     /// A pipeline state whose colour, depth or stencil formats are not its pass's attachments',
     /// or whose `rasterSampleCount` is not their sample count: Metal's validation stops such
     /// draws. A colour the state names between two its pass attaches, the pass leaving it unset,
     /// is among them: plain Metal writes the next colour's value into the attachment after it
-    /// (`pass-pipeline-color-unattached-between`, an Apple M3 Max under macOS 27.0.1, job
-    /// m3-max-75934). Vulkan draws no other sample count
-    /// (VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285). A state whose colours past the
-    /// pass's last colour attachment are the only difference is drawn, as plain Metal draws it
+    /// (`pass-pipeline-color-unattached-between`, an Apple M3 Max under macOS 27.0.1). Vulkan draws
+    /// no other sample count (VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285). A state
+    /// whose colours past the pass's last colour attachment are the only difference is drawn, as
+    /// plain Metal draws it
     /// ([`RenderCommandEncoder::set_render_pipeline_state`](crate::RenderCommandEncoder::set_render_pipeline_state)).
     AttachmentFormats,
     /// A draw that binds a texture whose image the pass renders, where neither the attachment
     /// feedback loop nor a copy into the image's shadow reads it: on a device without the
     /// attachment reads (`floor::Capabilities::attachment_reads`), from the vertex function at the
-    /// rendered level and layer, written, of a depth or stencil attachment, of an image over a
-    /// buffer in place or whose format the device takes neither the feedback usage nor a shadow
-    /// for, or of an image two attachments of the pass render; and through a shadow, which holds
-    /// one layer, an attachment of a layered pass or a 3D texture's depth plane.
+    /// rendered level and layer, written, of a depth or stencil attachment, of an image the device
+    /// takes neither the feedback usage nor a shadow for (its format's image, or in place over a
+    /// buffer its linear image), or of an image two attachments of the pass render; through a shadow, which holds
+    /// one layer, an attachment of a layered pass or a 3D texture's depth plane; and on any
+    /// device, a surface plane the pass renders in its stand-in, an optimal image of the
+    /// runtime's that holds what the pass renders until its end copies it into the plane (a plane
+    /// whose format the device's `LINEAR` tiling renders only beside other such planes, in a pass
+    /// that sets another attachment beside it or resolves into it).
     /// Metal reads a render target through a texture.
     AttachmentRead,
     /// A draw through a pipeline state whose fragment function reads a colour attachment
     /// (`[[color(n)]]`, framebuffer fetch) whose texture the draw cannot read it through: one that
-    /// is no 2D texture (a 2D multisample texture in a multisampled pass) whose first level and
-    /// slice the pass renders, that no shader reaches (made with no index), whose image another
-    /// attachment of the pass shares (two planes of one surface), or that the device reads no
-    /// attachment through, as `AttachmentRead` says, a drawable's texture among them. Metal
-    /// reads the attachment at the fragment's pixel.
+    /// is neither a 2D texture (a 2D multisample texture in a multisampled pass) whose first level
+    /// and slice the pass renders, nor a 2D array texture (a multisample one) whose first level
+    /// and slice the pass renders one layer of, that no shader reaches (made with no index), whose
+    /// image another attachment of the pass shares (two planes of one surface), that the pass
+    /// renders in a stand-in, as `AttachmentRead` says, or that the device reads no attachment
+    /// through, as `AttachmentRead` says, a drawable's texture among them. Metal reads the
+    /// attachment at the fragment's pixel.
     FetchedAttachment,
     /// A draw at a base instance other than 0 through a pipeline state that steps a vertex layout
     /// per instance at a rate above 1, on a device that does not report
@@ -1828,10 +2138,6 @@ pub enum DrawKind {
     /// draw from base instance 0 runs; an indirect draw through such a state, whose base instance
     /// the GPU reads, is refused alike.
     DividedBaseInstance,
-    /// A draw of patches through a patch index buffer (`drawPatches:`'s `patchIndexBuffer`), which
-    /// no replay stream's patch draws name: the control stage takes each patch's index from its
-    /// position.
-    PatchIndexBuffer,
     /// A command that ends the pass's rendering to record between, while a `Boolean` or
     /// `Counting` visibility result's query counts the draws (from the first draw after its
     /// `setVisibilityResultMode:offset:` to the next mode set): a memory barrier after draws that
@@ -1841,14 +2147,12 @@ pub enum DrawKind {
     /// such a texture the segment used has its image ahead of its buffer, or that reaches a Managed
     /// buffer with textures over its device copy, whether or not it owes a copy. Vulkan's query
     /// begins and ends inside one render pass instance, and a query's count carried across one
-    /// into the next is not built. Counted in
+    /// into the next is not built: its answer adds the counts of the queries on either side of
+    /// the end into the word, the same add a sum of `Accumulate`'s results takes, which is not
+    /// built either ([`VisibilityResultType::Accumulate`](crate::VisibilityResultType::Accumulate)).
+    /// Counted in
     /// [`Metrics::visibility_interrupts_refused`](crate::Metrics::visibility_interrupts_refused).
     VisibilityResultInterrupt,
-    /// A `Boolean` or `Counting` visibility result mode in a pass whose `visibilityResultType` is
-    /// `Accumulate`, which takes each result into the word at its offset: adding a result to a
-    /// word is not built. Counted in
-    /// [`Metrics::accumulated_visibility_refused`](crate::Metrics::accumulated_visibility_refused).
-    AccumulatedVisibilityResults,
     /// On a device without `VK_EXT_shader_stencil_export`, a draw through a pipeline state whose
     /// fragment function writes `[[stencil]]`, which the runtime draws once and then once per
     /// stencil bit the depth-stencil state can replace (`Metrics::stencil_bit_draws`), where
@@ -1858,6 +2162,14 @@ pub enum DrawKind {
     /// segment, whose count each draw would add to. Metal tests and writes the stencil against the
     /// output in one draw.
     StencilOutput,
+    /// A draw in a pass of custom sample positions
+    /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions))
+    /// whose fragment function interpolates a varying at a sample (`interpolate_at_sample`, or a
+    /// sample-qualified varying read in the loop over its covered samples): its module uses
+    /// `InterpolateAtSample`, which Vulkan forbids in a pipeline drawn at custom sample locations
+    /// (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`). Metal interpolates such a
+    /// varying at the sample's own position.
+    SamplePositions,
 }
 
 /// What a render pass asks that the runtime does not build ([`Gap::RenderPass`]).
@@ -1902,33 +2214,31 @@ pub enum RenderPassKind {
     /// pitch, the bytes past each row's texels untouched (`Metrics::resolve_copies`, a copy Metal
     /// does not make).
     /// Metal resolves into a texture of any usage: probe `resolve_texture_usage.m` in the
-    /// conformance crate (an Apple M3 Max, macOS 27.0.1, job m3-max-59768) resolved a 4-sample
-    /// `BGRA8Unorm_sRGB` attachment into a texture of `ShaderRead` usage and of `ShaderRead |
-    /// ShaderWrite` usage, plain and under Metal's validation layer, each reading the texels of a
-    /// `RenderTarget` one; and (job m3-max-66994) a 600 x 600 pass that loads its colour, depth
-    /// and stencil into a `ShaderRead` texture over a Shared buffer, its rows 2,400 and 2,560
-    /// bytes apart, whose buffer then read the resolved texels and kept every byte past them.
-    /// Vulkan resolves only into a view with the attachment usage
-    /// (VUID-VkRenderingInfo-colorAttachmentCount-09476), so every one-sample colour texture of an
-    /// optimal image, 2D, a 2D array, a cube or a cube array, takes that usage on every device
-    /// where its format renders, whatever Metal's usage. It grows memory on RADV: of optimal
-    /// `RGBA8Unorm`, `BGRA8Unorm_sRGB`, `RGBA16Float`, `R32Float` and `RG11B10Float` images of 256
-    /// x 256 and 1920 x 1080, one level and a full chain, with `ShaderRead` and `ShaderRead |
-    /// ShaderWrite` usage, adding the attachment usage grows the size of 18 of 36 on the Radeon
-    /// 780M (every 1920 x 1080 one; `RGBA8Unorm` of one level from 8,847,360 to 8,896,512 bytes,
-    /// 1.0056 times) and 14 of 36 on the RX 550 (8,847,360 to 8,882,200), alignments equal, and
-    /// none on the Iris Xe, the RTX 3090, llvmpipe or KosmicKrisp (jobs m3-max-59774, m3-max-59775
-    /// and m3-max-59776). A texture's linear image in place over a buffer of the runtime's own
-    /// memory takes it too, where the device's linear tiling renders its format and its query
-    /// makes the image with it: of each colour format a texture over a buffer is made of, at 600 x
-    /// 600 and 1920 x 1080, of `ShaderRead` and `ShaderRead | ShaderWrite` usage, adding the
-    /// attachment usage changed no linear image's row pitch, offset, size, alignment or memory
-    /// types on the Radeon 780M, the RX 550, the RX 7900 XTX, the Iris Xe, the RTX 3090 (where
-    /// its query makes the image) and llvmpipe, so no texture leaves its place for it; the linear
-    /// tiling features of the RTX 3090 and of KosmicKrisp hold the attachment for none of them, so
-    /// there no such texture takes it (jobs m3-max-67028, m3-max-67035, m3-max-67029,
-    /// m3-max-67030, m3-max-67031, m3-max-67021 and m3-max-67032). No depth format was measured,
-    /// so a depth or stencil texture takes no attachment usage for a resolve alone.
+    /// conformance crate (an Apple M3 Max, macOS 27.0.1) resolved a 4-sample `BGRA8Unorm_sRGB`
+    /// attachment into a texture of `ShaderRead` usage and of `ShaderRead | ShaderWrite` usage,
+    /// plain and under Metal's validation layer, each reading the texels of a `RenderTarget` one;
+    /// and a 600 x 600 pass that loads its colour, depth and stencil into a `ShaderRead` texture
+    /// over a Shared buffer, its rows 2,400 and 2,560 bytes apart, whose buffer then read the
+    /// resolved texels and kept every byte past them. Vulkan resolves only into a view with the
+    /// attachment usage (VUID-VkRenderingInfo-colorAttachmentCount-09476), so every one-sample
+    /// colour texture of an optimal image, 2D, a 2D array, a cube or a cube array, takes that usage
+    /// on every device where its format renders, whatever Metal's usage. It grows memory on RADV:
+    /// of optimal `RGBA8Unorm`, `BGRA8Unorm_sRGB`, `RGBA16Float`, `R32Float` and `RG11B10Float`
+    /// images of 256 x 256 and 1920 x 1080, one level and a full chain, with `ShaderRead` and
+    /// `ShaderRead | ShaderWrite` usage, adding the attachment usage grows the size of 18 of 36 on
+    /// the Radeon 780M (every 1920 x 1080 one; `RGBA8Unorm` of one level from 8,847,360 to
+    /// 8,896,512 bytes, 1.0056 times) and 14 of 36 on the RX 550 (8,847,360 to 8,882,200),
+    /// alignments equal, and none on the Iris Xe, the RTX 3090, llvmpipe or KosmicKrisp. A
+    /// texture's linear image in place over a buffer of the runtime's own memory takes it too,
+    /// where the device's linear tiling renders its format and its query makes the image with it:
+    /// of each colour format a texture over a buffer is made of, at 600 x 600 and 1920 x 1080, of
+    /// `ShaderRead` and `ShaderRead | ShaderWrite` usage, adding the attachment usage changed no
+    /// linear image's row pitch, offset, size, alignment or memory types on the Radeon 780M, the RX
+    /// 550, the RX 7900 XTX, the Iris Xe, the RTX 3090 (where its query makes the image) and
+    /// llvmpipe, so no texture leaves its place for it; the linear tiling features of the RTX 3090
+    /// and of KosmicKrisp hold the attachment for none of them, so there no such texture takes it.
+    /// No depth format was measured, so a depth or stencil texture takes no attachment usage for a
+    /// resolve alone.
     ResolveUsage,
     /// A depth or stencil resolve the device's resolve modes do not offer
     /// (`VkPhysicalDeviceDepthStencilResolveProperties`): a depth attachment's `Min` or `Max`
@@ -1944,6 +2254,16 @@ pub enum RenderPassKind {
     /// `Unknown` with a resolve texture: the rendering began resolving into the texture, as Vulkan
     /// fixes the resolve as the rendering begins.
     LateStore,
+    /// Custom sample positions
+    /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions))
+    /// at a sample count the device's `sampleLocationSampleCounts` lacks (a count past those
+    /// [`Device::supports_texture_sample_count`](crate::Device::supports_texture_sample_count)
+    /// answers), or in a pass with a multisample depth attachment: Vulkan draws such a pass only
+    /// into a depth image made sample-locations-compatible
+    /// (`VUID-vkCmdDraw-sampleLocationsEnable-02689`), whose depth reads with other locations than
+    /// its last writes', and whose layout transitions without those locations, leave it undefined,
+    /// which Metal's depth after a pass at custom positions is not.
+    SamplePositions,
     /// An attachment that is neither a level of a 2D texture, a 2D array, a cube, a cube array or a
     /// 2D multisample texture or array, nor a depth plane of a 3D texture's level that a color
     /// attachment renders in a pass of one layer: a 1D texture's; a 3D texture's in a layered pass
@@ -1960,7 +2280,7 @@ pub enum RenderPassKind {
     /// A pass with no attachment wider or taller than the device's `maxFramebufferWidth` or
     /// `maxFramebufferHeight`: Vulkan's rendering covers at most that
     /// (VUID-VkRenderingInfo-pNext-07815 and -07816). Every venue dumped reports 16384 or more,
-    /// Metal's largest side (jobs m3-max-48727 to 48731, 48736, 48737 and 61508).
+    /// Metal's largest side.
     NoAttachment,
     /// A `renderTargetArrayLength` past the device's `maxFramebufferLayers`: Vulkan's rendering
     /// renders at most that many layers (VUID-VkRenderingInfo-layerCount-07817), and requires 256
@@ -2015,11 +2335,18 @@ pub enum PartialThreadgroupsSite {
         /// held against.
         max: u32,
     },
-    /// The translator refused the variant for another of the kernel's structures: SIMD groups it
-    /// emulates, compute derivatives, an imageblock slice write every invocation shares, or
-    /// another refusal of the variant's lowering or compile.
+    /// The translator refused the variant for a structure of the kernel's that it names: compute
+    /// derivatives or a tile function.
+    Structure {
+        /// The structure.
+        cause: PartialThreadgroupsCause,
+    },
+    /// The translator refused the variant with a refusal that names no structure of the
+    /// kernel's: another refusal of the variant's lowering or compile.
     Translator,
-    /// The threadgroup is not whole SIMD groups of the variant, whose tier runs only whole ones.
+    /// The threadgroup is not whole SIMD groups of the variant, whose tier runs only whole ones,
+    /// and the translator refused the variant on emulated SIMD groups that runs such a
+    /// threadgroup (`KernelVariant::EmulatedPartialThreadgroups`).
     SimdGroups {
         /// The threads every threadgroup must be a multiple of.
         width: u32,
@@ -2056,11 +2383,13 @@ pub enum StorageElementCase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureBacking {
     /// Memory of its own or a heap's ([`Device::new_texture`](crate::Device::new_texture),
-    /// [`Device::new_heap_texture`](crate::Device::new_heap_texture)), or a view of such a
-    /// texture.
+    /// [`Device::new_heap_texture`](crate::Device::new_heap_texture)), a Managed texture's among
+    /// them ([`Device::new_managed_texture`](crate::Device::new_managed_texture): the bytes the
+    /// consumer names are a copy beside its image, and Metal answers its `buffer` with nil), or a
+    /// view of such a texture.
     Texture,
     /// A buffer's bytes ([`Buffer::new_texture`](crate::Buffer::new_texture)): a texture buffer,
-    /// or a texture over the buffer.
+    /// or a texture over the buffer, in place or through an image the runtime copies them into.
     Buffer,
     /// A plane of an exported surface
     /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)).
@@ -2072,7 +2401,8 @@ pub enum TextureBacking {
     Drawable,
 }
 
-/// A limit a call ran into, with what it was asked.
+/// No Metal counterpart: a limit of the device or of the runtime a call ran into, with what it was
+/// asked.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
@@ -2223,6 +2553,26 @@ pub enum Limit {
         /// The length of the block the take asked for.
         len: u64,
     },
+    /// A take that no free range fits made an allocation whose device address the device placed
+    /// off a multiple of 16 ([`Device::take_block`](crate::Device::take_block), and the runtime's
+    /// own takes of the pool): the runtime freed it, and hands out none of its blocks. Vulkan
+    /// places a buffer's address only at a multiple of the largest of its memory requirements'
+    /// alignment and its usages' minimum offset alignments (`vkGetBufferDeviceAddress`), none of
+    /// which has a lower bound of 16. A block's buffers take its allocation's address as their
+    /// base, and its images are bound at memory offsets beside them, so no offset in the
+    /// allocation puts both on their alignment. Metal's counterpart is the memory behind
+    /// `newBufferWithLength:options:` and `newHeapWithDescriptor:`, which Metal places itself; its
+    /// offset rule for a device buffer (the offset aligned to the data type's size, at most 16)
+    /// asks a base at a multiple of 16, which the translator's accesses take. Where Metal answers
+    /// a buffer or a heap, a device that places the memory off 16 gets this refusal.
+    ///
+    /// Basis: device (the address `vkGetBufferDeviceAddress` gives the allocation's buffer).
+    AllocationAddress {
+        /// The class of the allocation.
+        class: MemoryClass,
+        /// The device address the device gave the allocation's first byte.
+        address: u64,
+    },
     /// An import of a handle the device does not take
     /// (`Device::import_dma_buf` and `Device::import_dma_bufs` on Unix,
     /// [`Device::import_host_memory`](crate::Device::import_host_memory), a dma-buf surface's
@@ -2248,9 +2598,11 @@ pub enum Limit {
         handle: ImportHandle,
     },
     /// An import whose handle's memory type query offers no type the import takes, so nothing is
-    /// imported: for a dma-buf, the first type the fd's query offers is not host-visible and
-    /// host-coherent, or the buffer's memory requirements do not list it; for several, that holds
-    /// of one fd, or one fd's type is not the first fd's, which `listed` then names alone; for
+    /// imported: for a dma-buf, the first type the fd's query offers is neither host-visible and
+    /// host-coherent with the buffer's memory requirements listing it, nor device-local with a
+    /// device-local, host-visible and host-coherent type of its heap offered and listed (the
+    /// dma-buf rule, `Device::import_dma_buf`); for several, that holds of one fd, or one fd's
+    /// type is not the first fd's, which `listed` then names alone; for
     /// host memory, the pointer's query offers no type that is both and that the requirements
     /// list; for a Direct3D 11 texture, the handle's properties
     /// (`vkGetMemoryWin32HandlePropertiesKHR`) and the plane image's requirements share no type.
@@ -2581,6 +2933,14 @@ impl fmt::Display for Refusal {
             Refusal::NoTessellationFactorBuffer => {
                 f.write_str("a draw of patches needs a tessellation factor buffer")
             }
+            Refusal::IndexedPatchDrawWithoutIndexType => f.write_str(
+                "an indexed patch draw needs a pipeline state with a control-point index type",
+            ),
+            Refusal::PatchDrawWithIndexType { index_type } => write!(
+                f,
+                "a patch draw of a pipeline state with the control-point index type \
+                 {index_type:?} needs control-point indices: draw indexed patches"
+            ),
             Refusal::PointSizeTopology { class } => write!(
                 f,
                 "the vertex function writes a point size, which the {class:?} input primitive \
@@ -2649,6 +3009,16 @@ impl fmt::Display for Refusal {
                 f,
                 "the texture bound at texture index {index} is reached through its views alone, \
                  with no index of its own; bind a view of it"
+            ),
+            Refusal::TextureUsageAtSlot {
+                stage,
+                index,
+                usage,
+            } => write!(
+                f,
+                "the {stage:?} function uses texture slot {index}, whose texture's usage \
+                 {usage:?} lacks what its access there asks (ShaderRead to sample, read or query, \
+                 ShaderWrite to write)"
             ),
             Refusal::TextureZeroExtent => f.write_str("a texture has a width, height or depth of 0"),
             Refusal::TextureExtentForType => {
@@ -2731,6 +3101,10 @@ impl fmt::Display for Refusal {
                 f,
                 "a copy from {source:?} to {destination:?} is between two formats or two sample counts, which Metal refuses"
             ),
+            Refusal::AliasingCopy { pixel_format } => write!(
+                f,
+                "a copy between a heap texture of {pixel_format:?} and a resource over its memory is not a whole level into a whole level of two heap textures, which Metal refuses"
+            ),
             Refusal::ManagedTextureBytes { level, slice } => write!(
                 f,
                 "a Managed texture's bytes of level {level}, slice {slice} are not where a copy reads them in place"
@@ -2750,6 +3124,15 @@ impl fmt::Display for Refusal {
             } => write!(
                 f,
                 "a texture buffer of {pixel_format:?} at offset {offset} is off the device's texture-buffer alignment of {alignment} bytes"
+            ),
+            Refusal::TextureNotInPlace { cause } => write!(
+                f,
+                "a texture over a buffer asked in place would be a counted copy here, for {cause:?}"
+            ),
+            Refusal::RestoreFenceRefused { reason } => write!(
+                f,
+                "the caller's restore fence refused the make of a texture in place over host \
+                 memory: {reason}"
             ),
             Refusal::TextureBufferNotOverBuffer => f.write_str(
                 "a texture buffer is made over a buffer the consumer places (Buffer::new_texture)",
@@ -2820,6 +3203,28 @@ impl fmt::Display for Refusal {
                 f,
                 "a pass with no attachment of {width} by {height} pixels at {samples} samples"
             ),
+            Refusal::SamplePositions {
+                kind,
+                count,
+                samples,
+            } => {
+                let why = match kind {
+                    SamplePositionsKind::Unsupported => {
+                        "the device has no programmable sample positions"
+                    }
+                    SamplePositionsKind::Count => "more positions than samples",
+                    SamplePositionsKind::Coordinate => "a coordinate outside [0, 1)",
+                    SamplePositionsKind::OneSample => "positions in a pass of one sample",
+                };
+                write!(
+                    f,
+                    "{count} sample positions for a pass of {samples} samples: {why}"
+                )
+            }
+            Refusal::DefaultSamplePositions { count } => write!(
+                f,
+                "default sample positions of {count} samples, a count the device does not render"
+            ),
             Refusal::ResolveTexture => {
                 write!(f, "a store action resolves an attachment with no resolve texture")
             }
@@ -2842,6 +3247,15 @@ impl fmt::Display for Refusal {
             Refusal::TessellationFactorOffset { offset } => write!(
                 f,
                 "tessellation factors at offset {offset} start at an odd byte"
+            ),
+            Refusal::PatchIndexBufferOffset { offset } => write!(
+                f,
+                "patch indices at offset {offset} are not at a multiple of 4"
+            ),
+            Refusal::ControlPointIndexBufferOffset { offset, index_size } => write!(
+                f,
+                "control-point indices at offset {offset} are not at a multiple of their \
+                 {index_size}-byte size"
             ),
             Refusal::ArgumentPlace { place, alignment } => write!(
                 f,
@@ -2904,7 +3318,9 @@ impl fmt::Display for Gap {
                 "a grid of {threads_per_grid:?} threads in threadgroups of {threads_per_threadgroup:?} ends in partial threadgroups, which this kernel's variant does not run"
             ),
             Gap::MemorylessTexture => f.write_str("Memoryless textures are not built"),
-            Gap::CubicSampler => f.write_str("cubic sampler filters are not built"),
+            Gap::CubicSampler => {
+                f.write_str("a cubic sampler filter, which the runtime makes as nearest")
+            }
             Gap::TextureBufferSwizzle { pixel_format } => write!(
                 f,
                 "a swizzled texture buffer of {pixel_format:?} is not built"
@@ -2917,9 +3333,12 @@ impl fmt::Display for Gap {
                 f,
                 "mipmaps of a {pixel_format:?} texture, whose image this device's blits do not filter"
             ),
-            Gap::TextureBytes { pixel_format } => write!(
+            Gap::TextureBytes {
+                pixel_format,
+                cause,
+            } => write!(
                 f,
-                "bytes are not copied to or from this texture of {pixel_format:?}"
+                "bytes are not copied to or from this texture of {pixel_format:?}, for {cause:?}"
             ),
             Gap::TextureCopy {
                 source,
@@ -2970,6 +3389,11 @@ impl fmt::Display for Gap {
                 f,
                 "a read_write texture slot {slot} bound to a swizzled texture is not built"
             ),
+            Gap::OpenClLineTexture { slot } => write!(
+                f,
+                "an OpenCL-mode kernel's texture slot {slot} bound to a 1D texture, which Apple's \
+                 OpenCL never binds, is not built"
+            ),
             Gap::StorageElement {
                 slot: Some(slot),
                 pixel_format,
@@ -3006,26 +3430,6 @@ impl fmt::Display for Gap {
             Gap::TextureView { kind } => write!(f, "a texture view that changes {kind:?} is not built"),
             Gap::RenderPass { kind } => write!(f, "a render pass with {kind:?} is not built"),
             Gap::Draw { kind } => write!(f, "a draw with {kind:?} is not built"),
-            Gap::LinearPlanePass { kind } => {
-                f.write_str(
-                    "a render pass over a surface plane that renders as a linear colour \
-                     attachment alone is not rendered on this device ",
-                )?;
-                f.write_str(match kind {
-                    LinearPlanePassKind::OtherColor => {
-                        "beside a colour attachment that is not such a plane: Vulkan renders one \
-                         only where every colour attachment of the pass is linear"
-                    }
-                    LinearPlanePassKind::DepthStencil => {
-                        "beside a depth or stencil attachment: the driver lost the device on \
-                         that shape"
-                    }
-                    LinearPlanePassKind::Resolve => {
-                        "as a multisample attachment's resolve target: Vulkan renders one only \
-                         where every attachment of the pass is linear"
-                    }
-                })
-            }
             Gap::StageSize { weight, cause } => {
                 write!(f, "a stage of entry weight {weight} past the stage bound is not made: ")?;
                 match cause {
@@ -3095,6 +3499,11 @@ impl fmt::Display for Limit {
             Limit::AllocationNotMapped { class, len } => write!(
                 f,
                 "the consumer did not map the {class:?} allocation made for a block of {len} bytes"
+            ),
+            Limit::AllocationAddress { class, address } => write!(
+                f,
+                "the device placed the {class:?} allocation made for a block at {address:#x}, \
+                 off a multiple of 16"
             ),
             Limit::NoImport { handle } => write!(f, "the device imports no {handle:?}"),
             Limit::ImportType {

@@ -50,7 +50,7 @@ use crate::library::{
 };
 use crate::lower::dispatch::LocalSizeForm;
 use crate::lower::select::{LowerInputs, Plan};
-use crate::lower::simd::lockstep::{self, OrderKey};
+use crate::lower::simd::lockstep;
 use crate::pipeline::artifact::{PrecisionNote, Reconvergence, StrategyCensus, StrategyUse};
 use crate::pipeline::compile::key::{DynamicKey, LinkedKey};
 use crate::pipeline::descriptor::{
@@ -87,9 +87,10 @@ pub enum InputsFrom<'a> {
     /// this vertex descriptor over the attributes the specialized entry reads
     /// (`link::vertex::vertex_fetch_projection_for`), the key's vertex-stage inputs (`VariantKey::lowering_inputs`), the pipeline's
     /// `maxVertexCallStackDepth` (the `u32`), whether the pipeline's fragment function reads
-    /// `[[primitive_id]]` where the device carries it through a varying
+    /// `[[primitive_id]]` where the pipeline carries it through a varying
     /// ([`reads_primitive_id_varying`]). A vertex function writes the primitive ID's varying where
-    /// the device cannot declare a fragment `PrimitiveId` (`LoweringInputs::primitive_id_varying`),
+    /// the device cannot declare a fragment `PrimitiveId`, and a post-tessellation one on every
+    /// device (`LoweringInputs::primitive_id_varying`),
     /// and whether the pipeline state is made for indirect command buffers
     /// (`supportIndirectCommandBuffers`): a vertex function then pulls every attribute it reads
     /// and tests its command against the execution range (`LoweringInputs::indirect_range`).
@@ -372,15 +373,13 @@ pub(crate) fn linked_keys(linked: &LinkedFunctions) -> Vec<LinkedKey<'_>> {
 }
 
 /// The sources of `linked`, in field order.
-fn linked_sources(linked: &LinkedFunctions) -> Result<Vec<LinkedSource<'_>>, Error> {
+fn linked_sources(linked: &LinkedFunctions) -> Vec<LinkedSource<'_>> {
     linked
         .listed()
         .zip(linked_keys(linked))
-        .map(|((_, f), key)| {
-            Ok(LinkedSource {
-                key,
-                bitcode: f.function.bitcode()?,
-            })
+        .map(|((_, f), key)| LinkedSource {
+            key,
+            bitcode: f.function.bitcode(),
         })
         .collect()
 }
@@ -422,9 +421,9 @@ pub(crate) fn dynamic_order<'a>(
     libraries: &'a DynamicLibraries,
 ) -> DynamicOrder<'a> {
     let mut order: Vec<&DynamicLibrary> = libraries.preloaded.iter().collect();
-    let mut queue: VecDeque<&str> = f.library().dependencies().collect();
+    let mut queue: VecDeque<&str> = f.library_dependencies().collect();
     for (_, l) in linked.listed() {
-        queue.extend(l.function.library().dependencies());
+        queue.extend(l.function.library_dependencies());
     }
     for p in &libraries.preloaded {
         queue.extend(p.library().dependencies());
@@ -942,7 +941,7 @@ pub(crate) const KEPT_ENTRY_BYTES: u64 = 64 << 20;
 /// The most module decodes one [`StageEntries`] keeps, whatever their sizes: a render creation's
 /// three stages and one more, which is the window a sweep of states, or a library's entries
 /// compiled in turn, asks over.
-const KEPT_DECODES: usize = 4;
+pub(crate) const KEPT_DECODES: usize = 4;
 
 /// The most bytes of module decodes one [`StageEntries`] keeps: 32 MiB, each decode counted as
 /// the ledger bytes decoding it held. Half the entries' room, and a sixteenth of one
@@ -1012,23 +1011,17 @@ struct StageEntry {
     /// counts the bytes it holds.
     spent: Spent,
     specialized: Arc<Specialized>,
-    /// The entry ordered for each key asked of it, least recently used first, at most
-    /// [`KEPT_ORDERS`]; the byte bound counts the bytes each holds.
-    ordered: Vec<KeptOrder>,
+    /// The entry ordered ([`order_specialized`]) once asked; the byte bound counts the bytes it
+    /// holds.
+    ordered: Option<KeptOrder>,
 }
 
-/// One ordered entry of a [`StageEntry`]: the specialized entry ordered for `key`
-/// ([`lockstep::order`]), with what ordering it charged, which every ask that finds it is charged
-/// beside what specializing it charged.
+/// The ordered entry of a [`StageEntry`] ([`order_specialized`]), with what ordering it charged,
+/// which every ask that finds it is charged beside what specializing it charged.
 struct KeptOrder {
-    key: OrderKey,
     spent: Spent,
     ordered: Arc<Specialized>,
 }
-
-/// The most ordered entries one [`StageEntry`] keeps. A device's profile fixes the whole key, so a
-/// creation asks for one.
-const KEPT_ORDERS: usize = 1;
 
 impl std::fmt::Debug for StageEntries {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1064,6 +1057,13 @@ impl StageEntries {
                 k.bytes + k.decode_bytes,
             )
         })
+    }
+
+    /// The plain answers it holds now, which fall as the least recently used go.
+    #[cfg(test)]
+    pub(crate) fn answers_held(&self) -> u64 {
+        let kept = self.kept.lock();
+        kept.as_ref().map_or(0, |k| k.answers.len() as u64)
     }
 
     /// How many module decodes it has read of bitcode, and how many asks copied a decode an
@@ -1205,31 +1205,30 @@ impl StageEntries {
             open_cl_lines: inputs.open_cl_lines,
             spent,
             specialized: Arc::clone(&specialized),
-            ordered: Vec::new(),
+            ordered: None,
         });
         kept.evict();
         Ok(specialized)
     }
 
-    /// The entry of stage `fd` as [`StageEntries::specialized`] gives it, ordered for `key`
-    /// ([`lockstep::order`], under [`weights::LOCKSTEP`]): the one ordered before, charged to `m`
-    /// what specializing and ordering it charged, else ordered now under `m` and kept beside the
-    /// specialized entry. A creation's check of the partition its kernel observes
-    /// ([`kernel_observes_partition`]) and its compile ask for the same key, so the compile orders
-    /// nothing again. A refusal is not kept: the next ask orders it again.
+    /// The entry of stage `fd` as [`StageEntries::specialized`] gives it, ordered
+    /// ([`order_specialized`]): the one ordered before, charged to `m` what specializing and
+    /// ordering it charged, else ordered now under `m` and kept beside the specialized entry. A
+    /// creation's check of the partition its kernel observes ([`kernel_observes_partition`]) and
+    /// its compile ask for it alike, so the compile orders nothing again. A refusal is not kept:
+    /// the next ask orders it again.
     fn ordered(
         &self,
         fd: &FunctionDescriptor,
         depth: u32,
         open_cl: (bool, &BTreeSet<SlotRef>),
-        key: OrderKey,
         m: &mut Meter,
     ) -> Result<Arc<Specialized>, Error> {
         let depth = depth.max(1);
         // The library's table states it without decoding (`Function::info`).
         let air_hash = fd.function.info().air_hash;
         let lock = || self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let found = lock().take_ordered(&air_hash, fd, depth, open_cl, key);
+        let found = lock().take_ordered(&air_hash, fd, depth, open_cl);
         if let Some((ordered, specializing, ordering)) = found {
             m.spend(specializing)?;
             m.spend(ordering)?;
@@ -1237,21 +1236,15 @@ impl StageEntries {
         }
         let specialized = self.specialized(fd, depth, open_cl, m)?;
         let (ordered, spent) =
-            m.measured(|m| order_specialized(Specialized::clone(&specialized), key, m))?;
+            m.measured(|m| order_specialized(Specialized::clone(&specialized), m))?;
         let ordered = Arc::new(ordered);
         let mut kept = lock();
         // Another caller may have ordered the same entry meanwhile: its order is this one, so the
         // two share one.
-        if let Some((theirs, ..)) = kept.take_ordered(&air_hash, fd, depth, open_cl, key) {
+        if let Some((theirs, ..)) = kept.take_ordered(&air_hash, fd, depth, open_cl) {
             return Ok(theirs);
         }
-        kept.keep_ordered(
-            &air_hash,
-            fd,
-            depth,
-            open_cl,
-            (key, spent, Arc::clone(&ordered)),
-        );
+        kept.keep_ordered(&air_hash, fd, depth, open_cl, (spent, Arc::clone(&ordered)));
         kept.evict();
         Ok(ordered)
     }
@@ -1305,52 +1298,41 @@ impl Kept {
         self.entries.last_mut()
     }
 
-    /// The entry of `fd` at `depth` ordered for `key`, both made the most recently used, with
-    /// what specializing it and what ordering it charged, counted found as an entry and as an
-    /// order: `None` where either is not held.
+    /// The entry of `fd` at `depth`, ordered, made the most recently used, with what specializing
+    /// it and what ordering it charged, counted found as an entry and as an order: `None` where
+    /// either is not held.
     fn take_ordered(
         &mut self,
         air_hash: &Hash256,
         fd: &FunctionDescriptor,
         depth: u32,
         open_cl: (bool, &BTreeSet<SlotRef>),
-        key: OrderKey,
     ) -> Option<(Arc<Specialized>, Spent, Spent)> {
         let entry = self.used(air_hash, fd, depth, open_cl)?;
-        let at = entry.ordered.iter().position(|o| o.key == key)?;
-        let order = entry.ordered.remove(at);
+        let order = entry.ordered.as_ref()?;
         let found = (Arc::clone(&order.ordered), entry.spent, order.spent);
-        entry.ordered.push(order);
         // The ask found the specialized entry too, as `take` counts it.
         self.found += 1;
         self.orders_found += 1;
         Some(found)
     }
 
-    /// Keeps `ordered`, the entry of `fd` at `depth` ordered for its key with what ordering it
-    /// charged, beside that entry, dropping the entry's least recently used order past
-    /// [`KEPT_ORDERS`]. Nothing where the entry itself is no longer held.
+    /// Keeps `ordered`, the entry of `fd` at `depth` ordered with what ordering it charged, beside
+    /// that entry, in place of an order it held. Nothing where the entry itself is no longer held.
     fn keep_ordered(
         &mut self,
         air_hash: &Hash256,
         fd: &FunctionDescriptor,
         depth: u32,
         open_cl: (bool, &BTreeSet<SlotRef>),
-        (key, spent, ordered): (OrderKey, Spent, Arc<Specialized>),
+        (spent, ordered): (Spent, Arc<Specialized>),
     ) {
         let Some(entry) = self.used(air_hash, fd, depth, open_cl) else {
             return;
         };
         let mut bytes = spent.held();
-        entry.ordered.push(KeptOrder {
-            key,
-            spent,
-            ordered,
-        });
-        let mut freed = 0;
-        while entry.ordered.len() > KEPT_ORDERS {
-            freed += entry.ordered.remove(0).spent.held();
-        }
+        let freed =
+            (entry.ordered.replace(KeptOrder { spent, ordered })).map_or(0, |old| old.spent.held());
         bytes = bytes.saturating_sub(freed);
         self.orders_made += 1;
         self.bytes = self.bytes.saturating_add(bytes);
@@ -1648,8 +1630,8 @@ pub(crate) fn primitive_id_varying_on(p: &DeviceProfile) -> bool {
 /// specialized entry (the one `entries` holds, else one made there now under `m`) declares the
 /// parameter, or a `Compiled` stage whose interface reads the varying or Vulkan's `PrimitiveId`
 /// (link refuses the second behind a vertex function that writes the varying). Called only on a
-/// device without a fragment `PrimitiveId` ([`primitive_id_varying_on`]), so no other decodes
-/// anything.
+/// device without a fragment `PrimitiveId` ([`primitive_id_varying_on`]) and behind a
+/// post-tessellation vertex function, so no other pipeline decodes anything for it.
 pub(crate) fn reads_primitive_id_varying(
     fragment: Option<&crate::pipeline::descriptor::StageSource>,
     depth: u32,
@@ -1707,7 +1689,7 @@ fn with_request_shared<'k, T>(
     let source = f.source()?;
     let air_hash = f.info().air_hash;
     let dynamic = dynamic_order(f, linked, libraries);
-    let linked = linked_sources(linked)?;
+    let linked = linked_sources(linked);
     let r = match &source {
         FunctionSource::Metallib(lf) => Request {
             bitcode: lf.bitcode,
@@ -1733,8 +1715,7 @@ fn with_request_shared<'k, T>(
         },
         FunctionSource::Visible => {
             let entries = f
-                .library()
-                .functions()
+                .library_functions()
                 .filter(|i| {
                     !matches!(
                         i.stage,
@@ -1807,73 +1788,6 @@ pub(crate) fn compile_bitcode_kept(
         let r = Request::bitcode(bitcode, entry, &consts, &[], inputs);
         compile_kept(&r, p, m, word_cap, TypedModule::clone)
             .map(|(artifact, plan, module)| (CompiledFunction::new(artifact), plan, module))
-    })
-}
-
-/// [`compile_bitcode_kept`] under the stage bounds `bounds` in place of
-/// [`StageBounds::MEASURED`], so a test reaches each bound with a small module.
-#[cfg(test)]
-pub(crate) fn compile_bitcode_bounded(
-    bitcode: &[u8],
-    entry: EntryRef<'_>,
-    p: &DeviceProfile,
-    m: &mut Meter,
-    bounds: StageBounds,
-) -> Result<(CompiledFunction, Plan, TypedModule), Error> {
-    guarded(|| {
-        let consts = FunctionConstantValues::defaults();
-        let inputs = LowerInputs::new();
-        let r = Request::bitcode(bitcode, entry, &consts, &[], &inputs);
-        compile_bounded(&r, p, m, (SPIRV_WORDS, bounds), TypedModule::clone)
-            .map(|(artifact, plan, module)| (CompiledFunction::new(artifact), plan, module))
-    })
-}
-
-/// One plan of `bitcode`'s entry with default lowering inputs, keeping the widest mode's pin or
-/// weighing it as `widest` says, and its module emitted and weighed as the stage bound makes each
-/// plan it compares (`stage_bound`), with that weight.
-#[cfg(test)]
-pub(crate) fn emit_bitcode_as(
-    bitcode: &[u8],
-    entry: EntryRef<'_>,
-    p: &DeviceProfile,
-    widest: crate::lower::simd::WidestPin,
-    m: &mut Meter,
-) -> Result<(Plan, TypedModule, u64), Error> {
-    guarded(|| {
-        let consts = FunctionConstantValues::defaults();
-        let inputs = LowerInputs::new();
-        let r = Request::bitcode(bitcode, entry, &consts, &[], &inputs);
-        stage_bound::emit_as(&r, p, widest, m)
-    })
-}
-
-/// Stage `fd` compiled with default lowering inputs as [`compile_stage`] compiles it, or as
-/// [`compile_stage_from`] compiles it reading `entries` where given, under the stage bounds
-/// `bounds` in place of [`StageBounds::MEASURED`]: so a test reaches each bound with a small
-/// module through either path.
-#[cfg(test)]
-pub(crate) fn compile_stage_bounded(
-    fd: &FunctionDescriptor,
-    p: &DeviceProfile,
-    entries: Option<&StageEntries>,
-    m: &mut Meter,
-    bounds: StageBounds,
-) -> Result<CompiledFunction, Error> {
-    let inputs = LowerInputs::new();
-    let shared = entries.map_or(Shared::Nothing, |e| Shared::Entry(e, fd));
-    guarded(|| {
-        with_request_shared(
-            &fd.function,
-            &fd.constants,
-            (&fd.linked, &fd.libraries),
-            InputsFrom::Given(&inputs),
-            shared,
-            |r| {
-                compile_bounded(r, p, m, (SPIRV_WORDS, bounds), |_| ())
-                    .map(|(artifact, _, ())| CompiledFunction::new(artifact))
-            },
-        )
     })
 }
 
@@ -2369,13 +2283,10 @@ pub(crate) fn kernel_inputs_read(
 /// Whether the kernel of stage `fd` observes its threadgroup partition under `inputs`, as its
 /// compile decides it (`KernelFacts::partition_oblivious`, which
 /// `CompiledFunction::observes_threadgroup_partition` answers): of the entry the compile selects
-/// from, specialized (the entry `entries` holds, or one made there now) and ordered for the
-/// device of `p` where its profile takes the order (`lower::simd::lockstep::order`, whose barriers
-/// observe it), lowering nothing.
-/// Any other stage observes it.
+/// from, specialized (the entry `entries` holds, or one made there now) and ordered
+/// ([`order_specialized`]), lowering nothing. Any other stage observes it.
 pub(crate) fn kernel_observes_partition(
     fd: &FunctionDescriptor,
-    p: &DeviceProfile,
     inputs: InputsFrom<'_>,
     entries: &StageEntries,
     m: &mut Meter,
@@ -2388,7 +2299,7 @@ pub(crate) fn kernel_observes_partition(
             inputs,
             Shared::Entry(entries, fd),
             |r| {
-                let ordered = ordered_entry(r, p, m)?;
+                let ordered = ordered_entry(r, m)?;
                 Ok(partition::partition(&ordered.spec) != Partition::Oblivious)
             },
         )
@@ -2428,17 +2339,15 @@ pub(crate) fn signed_colors_written(
 }
 
 /// The colors the specialized fragment entry `spec` reads (`[[color(n)]]`) that a render pipeline
-/// whose color attachments are `colors` gives a signed-integer pixel format, under the identity
-/// domains, where an integer read fetches the attachment's own view through an `int` image
-/// (`lower::fragment::color`'s `texture_class`); none elsewhere, where it reads the attachment's
-/// bits through a `uint` input attachment.
+/// whose color attachments are `colors` gives a signed-integer pixel format, where an integer read
+/// fetches the attachment's own view through an `int` image (`lower::fragment::color`'s
+/// `texture_class`).
 fn signed_colors_fetched(
     spec: &air::Entry,
     colors: &[Option<ColorAttachmentDescriptor>],
-    p: &DeviceProfile,
 ) -> BTreeSet<u32> {
     use crate::pipeline::sym::SampledType;
-    if !crate::lower::access::identity(p) || !matches!(spec.ep.stage, AbiStage::Fragment { .. }) {
+    if !matches!(spec.ep.stage, AbiStage::Fragment { .. }) {
         return BTreeSet::new();
     }
     spec.ep
@@ -2618,7 +2527,7 @@ fn lower_inputs(
     match inputs {
         InputsFrom::Given(i) => Ok(given_inputs(spec, i)),
         // A post-tessellation vertex function pulls every attribute it reads.
-        InputsFrom::Vertex(desc, variant, depth, primitive_id, _)
+        InputsFrom::Vertex(desc, variant, depth, primitive_id, indirect)
             if matches!(spec.ep.stage, AbiStage::Vertex { patch: Some(_) }) =>
         {
             let attributes = crate::lower::tessellation::attributes_read(spec);
@@ -2627,9 +2536,11 @@ fn lower_inputs(
             let mut out = variant.lowering_inputs(crate::pipeline::sym::Stage::Vertex);
             out.vertex_fetch = Some(projection);
             out.max_call_stack_depth = call_stack_input(depth);
-            // A fragment function that reads `[[primitive_id]]` behind it is refused under the
-            // field (`lower::stage_io`).
+            // On every device: Vulkan's `PrimitiveId` behind it is not Metal's (`lower::stage_io`).
             out.primitive_id_varying = primitive_id;
+            // A state made for indirect command buffers tests each evaluation's command against
+            // the execution range, as a plain vertex function tests its vertex's.
+            out.indirect_range = indirect;
             Ok(key::canonical_inputs(&out))
         }
         InputsFrom::Vertex(desc, variant, depth, primitive_id, indirect) => {
@@ -2658,11 +2569,7 @@ fn lower_inputs(
         InputsFrom::Fragment(d, variant, written, primitive, varyings, uniform) => {
             let mut out = fragment_inputs(d, variant, p);
             out.signed_color_attachments = signed_colors_written(spec, d.color_attachments);
-            out.signed_color_attachments.extend(signed_colors_fetched(
-                spec,
-                d.color_attachments,
-                p,
-            ));
+            (out.signed_color_attachments).extend(signed_colors_fetched(spec, d.color_attachments));
             out.unattached_colors =
                 unattached_colors_written(spec, d.color_attachments, d.alpha_to_coverage);
             let read = raw_indices_read(spec);
@@ -2795,41 +2702,39 @@ fn decoded_module(r: &Request<'_>, m: &mut Meter) -> Result<air::Decoded, Error>
     }
 }
 
-/// [`specialize_one`], then the order Apple's simdgroup lockstep gives threadgroup accesses made
-/// explicit for `p` where its profile takes one ([`OrderKey::of`]; under the identity domains the
-/// specialized entry with its pairs found and none ordered): the entry selection reads, whose instruction indices a refusal's
-/// location names. [`plan_one`] and `DeviceProfile::specialized_entry` both build it
+/// [`specialize_one`], then ordered ([`order_specialized`]): the entry selection reads, whose
+/// instruction indices a refusal's location names. [`plan_one`] and `DeviceProfile::specialized_entry` both build it
 /// here, so a tool that resolves a refusal's location reads the compile's own entry.
 ///
 /// A request that shares the creation's entries orders the entry there once for the creation
 /// ([`StageEntries::ordered`]): the check of the partition its kernel observes and its compile
 /// read one ordered entry.
-fn ordered_entry(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Specialized, Error> {
-    let key = OrderKey::of(p);
+fn ordered_entry(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, Error> {
     if let Shared::Entry(entries, fd) = r.shared {
         let open_cl = (r.inputs.open_cl_mode(), r.inputs.open_cl_lines());
         let depth = r.inputs.call_stack_depth();
-        let kept = entries.ordered(fd, depth, open_cl, key, m)?;
+        let kept = entries.ordered(fd, depth, open_cl, m)?;
         return Ok(Specialized::clone(&kept));
     }
     let specialized = specialize_one(r, m)?;
-    order_specialized(specialized, key, m)
+    order_specialized(specialized, m)
 }
 
-/// The specialized entry `specialized` ordered for `key` ([`lockstep::order`]), its work weighing
-/// [`weights::LOCKSTEP`].
-fn order_specialized(
-    specialized: Specialized,
-    key: OrderKey,
-    m: &mut Meter,
-) -> Result<Specialized, Error> {
+/// The specialized entry `specialized` with its lockstep pairs found ([`lockstep::find`]), its
+/// work weighing [`weights::LOCKSTEP`], and then a block's last store that begins a run of four
+/// word stores in the successor its branch takes moved to both successors
+/// (`lower::access::quad::sink`), its work weighing [`weights::REST`] whoever asks: a partition
+/// check's order and a compile's charge it alike, so a compile that finds the check's order kept
+/// is charged what its own would cost.
+fn order_specialized(specialized: Specialized, m: &mut Meter) -> Result<Specialized, Error> {
     let Specialized {
         air_hash,
         entry,
         spec,
         before,
     } = specialized;
-    let spec = m.weighted(weights::LOCKSTEP, |m| lockstep::order(spec, key, m))?;
+    let spec = m.weighted(weights::LOCKSTEP, |m| lockstep::find(spec, m))?;
+    let spec = m.weighted(weights::REST, |m| crate::lower::access::quad::sink(spec, m))?;
     Ok(Specialized {
         air_hash,
         entry,
@@ -2847,12 +2752,11 @@ pub(crate) fn specialized_bitcode_entry(
     bitcode: &[u8],
     entry: EntryRef<'_>,
     (consts, linked, inputs): (&FunctionConstantValues, &[LinkedSource<'_>], &LowerInputs),
-    p: &DeviceProfile,
     m: &mut Meter,
 ) -> Result<air::Entry, Error> {
     guarded(|| {
         let r = Request::bitcode(bitcode, entry, consts, linked, inputs);
-        ordered_entry(&r, p, m).map(|specialized| specialized.spec)
+        ordered_entry(&r, m).map(|specialized| specialized.spec)
     })
 }
 
@@ -2940,19 +2844,17 @@ fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Anal
         entry,
         spec,
         before,
-    } = ordered_entry(r, p, m)?;
+    } = ordered_entry(r, m)?;
     color_inputs_attached(&spec, r.inputs)?;
     let inputs = lower_inputs(&spec, r.inputs, p, m)?;
-    // A partial threadgroups variant runs a direct `dispatchThreads` on subgroups, whose
-    // invocations past the grid it walks: none of the other forms, and no emulated simdgroups. It
-    // is refused first, so the variant asked with another form is refused as itself.
+    // A partial threadgroups variant runs a direct `dispatchThreads`, whose invocations past the
+    // grid it walks: none of the other forms. It is refused first, so the variant asked with
+    // another form is refused as itself.
     if inputs.partial_threadgroups
-        && (inputs.flat_grid
-            || inputs.folded_groups
-            || inputs.replay_bindings
-            || inputs.emulated_simdgroups)
+        && (inputs.flat_grid || inputs.folded_groups || inputs.replay_bindings)
     {
-        return Err(Unsupported::not_implemented(Feature::PartialThreadgroups).into());
+        let other_form = crate::error::PartialThreadgroupsCause::OtherForm;
+        return Err(Unsupported::partial_threadgroups(other_form).into());
     }
     // A flat variant runs its grid in threadgroups of its own: only a kernel that does not observe
     // its partition computes the same there; one of the call's threadgroups, also a kernel that
@@ -3078,8 +2980,7 @@ fn lower_bounded<K>(
     } = kept_reflection(&spec, &before)?;
     // Decoded AIR is not needed past emission.
     drop(spec);
-    // The function's own side effects; the `ExecutionStatus` buffer's words (the resident-miss
-    // count's) are the product's.
+    // The function's own side effects.
     let writes_memory = crate::spirv::requirements::writes_memory(&module)?;
     // A stencil output drawn by bits runs the function once more for each bit, so its memory
     // writes would be made again.
@@ -3087,13 +2988,11 @@ fn lower_bounded<K>(
         return Err(crate::lower::stage_io::stencil_export_refused());
     }
     // A fragment function's texture slots read only at the fragment's own pixel.
-    let own_pixel_textures = crate::spirv::requirements::own_pixel_textures(&module, m)?;
-    // The levels of its bound view each texture slot's reads reach.
-    let level_reads = crate::spirv::requirements::level_reads(&module, m)?;
+    let own_pixel_textures =
+        crate::spirv::requirements::own_pixel_textures(&module, &plan.push.fields, m)?;
     // A `half` rounded through `OpQuantizeToF16` (`QuantizeForm::Device`): the module records the
     // native note on every profile, a result below the smallest normal half the device's.
     let mut precision = plan.precision.clone();
-    let specialized = plan.specialized.clone();
     let quantize = plan.families.arith.quantize;
     // Whether the module computes `half` under the 16-bit float controls
     // (`lower::arith::narrow::half_controls`), whatever its rounding form.
@@ -3124,28 +3023,41 @@ fn lower_bounded<K>(
     // 16-bit arithmetic, which they make Metal's too, or read from its bits by the device's
     // widening, which they make exact but for a NaN's bits: the entry declares them, and so
     // requires the device's float-controls properties for them, and no fact. A driver may fold
-    // the round trip whatever the entry declares (NVIDIA's does): the pair's rounding is then the
-    // device's, the static note recorded below, and the rest is Metal's under them.
+    // the round trip whatever the entry declares (NVIDIA's does), or compute the 16-bit arithmetic
+    // in `float` unrounded (Intel's Windows driver on a UHD Graphics 630 does): the rounding is
+    // then the device's, the static note recorded below, and the rest is Metal's under them.
     let declares_controls =
         controls && (widens || crate::lower::arith::narrow::computes_in_16_bits(&module) || fused);
     if declares_controls {
         let modes = crate::lower::arith::narrow::controlled_modes(p).unwrap_or_default();
         module.declare_modes(&modes)?;
     }
+    // Those controls without `DenormPreserve` for 16 bits, which the device does not offer: each
+    // `half` they cover is Metal's but a denormal, which the device may flush. Recorded by every
+    // module that declares them so, and by no other.
+    let half_denormals =
+        declares_controls && crate::lower::arith::narrow::flushes_half_denormals(p);
     // An entry whose tangled instructions all stand where their invocations reach them together
     // takes its reconvergence mode only where the module holds one in a loop a back edge re-enters
     // from inside a selection.
     let reconvergence = crate::lower::simd::reentry::settle(&plan.families.simd, &mut module)?;
+    // A `half` `+`, `-`, `*`, `/` or fused multiply-add on the device's 16-bit instructions:
+    // Metal's by the Vulkan spec under the controls the entry declares, but a driver's compiler may
+    // compute it in `float` between its operands' narrowing and its result's widening and leave it
+    // unrounded (Intel's Windows driver on a UHD Graphics 630 does). The module records the native
+    // note on every device, a static note of the rounding.
+    let half_arithmetic = crate::lower::arith::narrow::computes_half_arithmetic(&module);
     // Native half rounding and widening: a module that rounds through the device's quantize or
-    // conversion, or widens a `half` by the device where that is not controlled to be Metal's,
-    // records each kind, and requires no fact.
+    // conversion, computes `half` on the device's 16-bit instructions, or widens a `half` by the
+    // device where that is not controlled to be Metal's, records each kind, and requires no fact.
     let native_half = [
         (widens, PrecisionNote::NativeNanEncoding),
         (device_quantize, PrecisionNote::NativeHalfQuantize),
         (
-            converts || native_widening || fused,
+            converts || native_widening || fused || half_arithmetic,
             PrecisionNote::NativeHalfConversion,
         ),
+        (half_denormals, PrecisionNote::DeviceHalfDenormals),
     ];
     for (recorded, note) in native_half {
         if recorded && !precision.contains(&note) {
@@ -3171,7 +3083,7 @@ fn lower_bounded<K>(
     let mut symbols =
         crate::pipeline::link::contract::stage_symbols(&module, &plan.families.stage_io.interface)?;
     // The bits of each specialization constant the module never reads.
-    crate::spirv::spec_bits::mark_unread(&module, &mut symbols.spec, &specialized, m)?;
+    crate::spirv::spec_bits::mark_unread(&module, &mut symbols.spec, m)?;
     // The serializer's id tables live while it writes.
     let ids = crate::spirv::serialize::id_table_bytes(&module);
     m.charge(ids)?;
@@ -3192,7 +3104,7 @@ fn lower_bounded<K>(
         &function_tables,
         (reaches_command_buffers, command_writes),
         (writes_textures, numbered_samplers),
-        (own_pixel_textures, level_reads),
+        own_pixel_textures,
         unbound,
     );
     let mut requirements = module.requirements.clone();
@@ -3268,18 +3180,12 @@ fn lower_bounded<K>(
         precision,
         strategies: census(&plan),
         stats,
-        // The module's own blob (the identity domains) is in its words: the artifact carries a
-        // bound blob's bytes alone.
-        blob: (plan.families.access.blob.as_ref())
-            .filter(|b| b.home == crate::memory::blob::BlobHome::Bound)
-            .map(|b| b.bytes.clone()),
         requirements,
         variant_bits: 0,
         profile: p.fingerprint(),
         kernel,
         reflection,
         slot_writes,
-        specialized,
     });
     Ok((artifact, plan, kept))
 }
@@ -3367,11 +3273,10 @@ fn stage_interface(
     function_tables: &std::collections::BTreeSet<u32>,
     (reaches_command_buffers, command_writes): (bool, crate::pipeline::interface::CommandWrites),
     (writes_textures, numbered_samplers): (bool, Vec<crate::pipeline::interface::NumberedSampler>),
-    (own_pixel_textures, level_reads): (Vec<u32>, Vec<crate::pipeline::interface::LevelReads>),
+    own_pixel_textures: Vec<u32>,
     unbound: unbound::Unbound,
 ) -> StageInterface {
     use crate::pipeline::interface::{BufferKind, BufferSlot};
-    use crate::pipeline::sym::PushField;
     let mut slots = std::collections::BTreeMap::new();
     for c in plan.slots.iter().flatten() {
         let mut access = c.access;
@@ -3413,14 +3318,6 @@ fn stage_interface(
         push: plan.push.clone(),
         descriptors: symbols.descriptors,
         spec: symbols.spec,
-        // Every reader of the root table reads its address from this push field.
-        needs_pointer_translation: plan
-            .push
-            .fields
-            .iter()
-            .any(|f| f.field == PushField::RootTableAddress),
-        // A texture handle loaded from an argument buffer reads the handle table.
-        needs_handle_translation: plan.families.access.handle_table.is_some(),
         io: plan.families.stage_io.interface.clone(),
         tessellation: crate::lower::tessellation::interface(plan),
         writes_memory,
@@ -3433,8 +3330,6 @@ fn stage_interface(
         unbound_storage_textures: unbound.storage_textures,
         numbered_samplers,
         own_pixel_textures,
-        level_reads,
         private_bytes: plan.private_bytes,
-        sampler_arrays: crate::lower::sampler::sampler_arrays(plan),
     }
 }

@@ -26,35 +26,45 @@
 //! ab.b`): the load is the member's heap lookup ([`HandleStrategy::Lookup`]), as a pointer load of
 //! the member is, and each `inttoptr` a copy.
 //!
+//! **Handle words merged at a join** (`memory::provenance::WordWebs`). An older frontend spells
+//! `cond ? samplers[i] : constexpr_sampler` by copying each branch's handle as an integer (an
+//! element's as a plain integer load, a handle parameter's or a constexpr sampler's as the
+//! `ptrtoint` of its pointer) and merging the integers in a `phi`, `select`, or `freeze`, whose
+//! every use is another such merge or an `inttoptr` back to a handle. Provenance makes each
+//! `inttoptr` one of the handles the web's sources hold; where every one of them is a handle of
+//! one class, and each constant one with exactly one candidate, the web's loads are their
+//! elements' handle indices, its merges and `ptrtoint`s the handle index of the branch taken
+//! ([`HandleWord::Joined`]), its constants their handles' indices, and each `inttoptr` a copy
+//! ([`plan_words`]). A web with any other use of its integers is no web, and stays refused. A
+//! handle phi itself takes a constant in only where the constant has exactly one candidate of
+//! the phi's class (the null handle, a constexpr sampler), as a handle `select` does.
+//!
 //! **Heap handles** (`memory::handles`). A texture handle loaded from an argument buffer is its
-//! set-1 heap element: the load reads the member's 8-byte guest resource id as two words through
-//! the argument buffer's slot (an ordinary contained leaf access) and searches the stage's handle
-//! table for it ([`HandleStrategy::Lookup`], `access.handle.lookup`) by calling the module's one
-//! search function ([`HandleTable::lookup`]); a miss is the neutral element 0, the null handle.
-//! Merges of heap handles are the integer operations above; a texture operation on one indexes its
-//! group's heap array ([`heap_target`], the texture family). The function then reads the handle
-//! table, one more storage descriptor of the stage. Where a shader-checked heap read observes its
-//! alpha, the search also carries the entry's out-of-bounds-alpha flag in the handle's bit 31,
-//! where a heap access reads its texel class the class's index in bits 16 to 28, and where a heap
-//! storage access converts by its red-blue order that flag in bit 30
-//! (`memory::handles::Lookup::Flagged`); where a heap read through a sampler may hand back its
-//! border texels, the search carries the entry's index in bits 16 to 31 instead, and every use
-//! reads the entry's flags it needs from the table (`memory::handles::Lookup::Indexed`).
+//! set-1 array element: the load reads the member's 8-byte resource ID (`docs/RESOURCE-ID.md`) as
+//! two words through the argument buffer's slot, an ordinary leaf access
+//! ([`HandleStrategy::Lookup`], `access.handle.lookup`), and the handle is the ID's index masked
+//! below the arrays' length (`pipeline::link::IDENTITY_TEXTURES`), no table searched
+//! (`emit_identity_handle`). Where a shader-checked heap read observes its alpha, the handle also
+//! carries the texture word's out-of-bounds-alpha flag in `HANDLE_ALPHA_ONE` (bit 31,
+//! `memory::handles::Lookup::Flagged`), and where the function reaches an argument buffer's
+//! texture buffer held as words, the word's low bits above the index while the stage's
+//! `SpecKey::TexelBufferWords` holds (`lower::texture`'s `HANDLE_WORD`). Merges of heap handles
+//! are the integer operations above; a texture operation on one indexes its group's array
+//! ([`heap_target`], the texture family).
 //!
-//! **Heap samplers** (the sampler half). A sampler handle loaded from an argument buffer is
-//! searched the same way in the stage's sampler table ([`HandleStrategy::SamplerLookup`],
-//! `access.handle.sampler_lookup`), the handle table's layout over the argument buffers' samplers,
-//! by the module's one search of it, in its entry form: the handle is the index of the sampler's
-//! table entry, 0 (the null entry) for a miss (`memory::handles::Lookup::Entry`). The sampler
-//! family reads the entry's element, which indexes the sampler array of each sampling's use, and
-//! its state word (`metal::sampler::SamplerWord`) where the sampling reads the sampler's state.
+//! **Heap samplers** (the sampler half). A sampler handle loaded from an argument buffer is its
+//! resource ID itself, a `uvec2` read the same way ([`HandleStrategy::SamplerLookup`],
+//! `access.handle.sampler_lookup`): its index replaced by 0, the default sampler, where it is not
+//! below the set-1 sampler arrays' length (`pipeline::link::IDENTITY_SAMPLERS`), and its word, the
+//! sampler's state (`metal::sampler::SamplerWord`), as the program wrote it
+//! (`emit_identity_sampler`).
 //!
-//! Every other use of a handle value here (a store, a compare, `ptrtoint`, a load through a
-//! handle) is refused. A static handle parked in a forwarding private cell is its index there
-//! (`access::cell`); one loaded from any other thread or threadgroup memory stays
-//! `Lowering(Access)`, and a heap handle merged with static candidates, or one loaded from a
-//! buffer whose member is not known, is `ArgumentBufferTextures` (`memory::handles::domain`,
-//! `member_access`).
+//! Every other use of a handle value here (a store, a compare, `ptrtoint`, a load through a handle)
+//! is refused. A static handle parked in a forwarding private cell is its index there, and a heap
+//! handle parked in a slot no load reads writes nothing (`access::cell`); one loaded from any other
+//! thread or threadgroup memory stays `Lowering(Access)`, and a heap handle merged with static
+//! candidates, or one loaded from a buffer whose member is not known, is `ArgumentBufferTextures`
+//! (`memory::handles::domain`, `member_access`).
 //!
 //! The read sampler (`get_read_sampler`) is no handle value: it has no handle index, so a merge or
 //! copy of it is refused here (`Lowering(Sampler)`). Its strategy yields no value, so it is never
@@ -65,17 +75,16 @@ use std::collections::BTreeMap;
 
 use crate::air::ir::{AddrSpace, CastOp, Inst, InstId, InstKind, Type, Value, ValueId};
 use crate::budget::{tree_bytes, Meter};
-use crate::error::{Error, Feature, LowerFamily, Unsupported};
-use crate::lower::arith::{legal, Form, Held};
+use crate::error::{AccessCause, Error, Feature, LowerFamily, Unsupported};
+use crate::lower::arith::{Form, Held};
 use crate::lower::emit::EmitCx;
-use crate::lower::select::{DescriptorCounts, Plan, SelectCx};
+use crate::lower::select::SelectCx;
 use crate::memory::handles::{self, Candidate, Domain, DomainKind, NULL_HANDLE};
 use crate::memory::leaf::{k32, Leaf, Path};
 use crate::memory::provenance::{HandleClass, OffsetRange, Repr};
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, SyntheticBinding};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
-use crate::spirv::ids::{DemoteTy, FuncId, Value as SValue};
+use crate::spirv::ids::{DemoteTy, Value as SValue};
 use crate::spirv::ir::BinOp;
 
 use super::dynamic::WideAccess;
@@ -143,24 +152,24 @@ fn id_type(mb: &mut ModuleBuilder) -> BResult<crate::spirv::ids::TypeId> {
     mb.ty(SType::Vector { elem: u, len: 2 })
 }
 
-/// The representation of an argument buffer's sampler handle under the identity domains: its
-/// resource ID, a `uvec2` ([`emit_identity_sampler`]).
+/// The representation of an argument buffer's sampler handle: its resource ID, a `uvec2`
+/// ([`emit_identity_sampler`]).
 const IDENTITY_SAMPLER_ID: DemoteTy = DemoteTy::Vector {
     elem: crate::spirv::ids::ScalarTy::Int { bits: 32 },
     len: 2,
 };
 
-/// Whether handle value `v` is an argument buffer's sampler under the identity domains, held as
-/// its resource ID ([`IDENTITY_SAMPLER_ID`]).
+/// Whether handle value `v` is an argument buffer's sampler, held as its resource ID
+/// ([`IDENTITY_SAMPLER_ID`]).
 fn identity_sampler(cx: &SelectCx<'_>, v: Value) -> bool {
-    super::identity(cx.profile) && handles::heap_handle(cx.memory, v) == Some(HandleClass::Sampler)
+    handles::heap_handle(cx.memory, v) == Some(HandleClass::Sampler)
 }
 
 /// The representation of handle word `v` ([`is_word`]): an argument buffer's sampler's resource
-/// ID under the identity domains ([`IDENTITY_SAMPLER_ID`]), every other word's handle index.
+/// ID ([`IDENTITY_SAMPLER_ID`]), every other word's handle index.
 pub fn word_repr(cx: &SelectCx<'_>, v: Value) -> DemoteTy {
     match member_word(&cx.families.access, v) {
-        Some(HandleClass::Sampler) if super::identity(cx.profile) => IDENTITY_SAMPLER_ID,
+        Some(HandleClass::Sampler) => IDENTITY_SAMPLER_ID,
         _ => DemoteTy::HandleIndex,
     }
 }
@@ -290,8 +299,7 @@ impl HandleStrategy {
             HandleStrategy::Select { .. } => 6,
             HandleStrategy::Load(Element::Handle(_)) => 4,
             HandleStrategy::Load(Element::Dynamic { .. }) => 40,
-            // The id's load, its two words, and the call; the search is the module's routine,
-            // counted once ([`routine_words`]).
+            // The id's load, its two words, and their handle's arithmetic.
             HandleStrategy::Lookup(a) | HandleStrategy::SamplerLookup(a) => {
                 LOOKUP_CALL_WORDS.saturating_add(a.words())
             }
@@ -335,7 +343,7 @@ fn null_constant(cx: &SelectCx<'_>, v: Value) -> bool {
 /// static candidates are one, or a heap handle ([`domain_kind`]).
 fn handle_domain(cx: &SelectCx<'_>, v: Value, class: HandleClass) -> Result<DomainKind, Error> {
     if !lowered_class(class) {
-        return Err(refuse());
+        return Err(refuse(AccessCause::HandleClass));
     }
     domain_kind(cx, v, class)
 }
@@ -361,7 +369,7 @@ pub(crate) fn domain_kind(
             .handle(cx.entry, cx.memory, v, class, cands)
             .cloned()
             .unwrap_or_else(|| Err(cx.invariant("a handle's root set was not read"))),
-        _ => Err(Unsupported::not_implemented(Feature::Lowering(LowerFamily::Access)).into()),
+        _ => Err(Unsupported::access(AccessCause::PointerForm).into()),
     }
 }
 
@@ -374,7 +382,7 @@ fn static_candidates(
     m: &mut Meter,
 ) -> Result<Vec<Candidate>, Error> {
     if !lowered_class(class) {
-        return Err(refuse());
+        return Err(refuse(AccessCause::HandleClass));
     }
     handles::candidates(cx.entry, cx.memory, v, class, m)
 }
@@ -387,17 +395,17 @@ fn handle_operand(cx: &SelectCx<'_>, v: Value, class: HandleClass) -> Result<Han
     if matches!(v, Value::Const(_)) {
         // A constexpr sampler's address.
         if !lowered_class(class) {
-            return Err(refuse());
+            return Err(refuse(AccessCause::HandleClass));
         }
         let cands = handles::value_candidates(cx.entry, &cx.memory.abi, v, class)
             .unwrap_or_else(|| Err(cx.invariant("a constant handle without a candidate")))?;
         return match cands.as_slice() {
             [c] => Ok(HandleOperand::Const(c.handle())),
-            _ => Err(refuse()),
+            _ => Err(refuse(AccessCause::ConstantOperand)),
         };
     }
     if cx.param(v).is_none() && handle_class(cx, v) != Some(class) {
-        return Err(refuse());
+        return Err(refuse(AccessCause::HandleUse));
     }
     handle_domain(cx, v, class)?;
     Ok(HandleOperand::Value(operand(cx, v)?))
@@ -413,10 +421,11 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, 
         return Ok(None);
     };
     handle_domain(cx, v, class)?;
-    // A phi's incoming constant would need a pointer constant's materialization, which the
-    // emitter's operands do not provide.
-    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
-        return Err(refuse());
+    // A phi's incoming constant is a handle only with exactly one candidate of the phi's class
+    // ([`plan_phi_constants`]).
+    let planned = matches!(v, Value::Inst(p) if cx.families.access.constant_phis.contains(&p));
+    if !planned && super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
+        return Err(refuse(AccessCause::ConstantOperand));
     }
     if identity_sampler(cx, v) {
         return Ok(Some(IDENTITY_SAMPLER_ID));
@@ -443,8 +452,8 @@ fn element(
         }
         return Ok(Element::Handle(handles::ABSENT_HANDLE));
     }
-    let (pc, first, count) =
-        handles::param_slots(cx.entry, &cx.memory.abi, *p).ok_or_else(refuse)?;
+    let (pc, first, count) = handles::param_slots(cx.entry, &cx.memory.abi, *p)
+        .ok_or_else(|| refuse(AccessCause::HandleUse))?;
     if pc != class {
         return Err(Unsupported::not_implemented(Feature::HandleAsPointer).into());
     }
@@ -454,17 +463,19 @@ fn element(
         .store_size(ty)
         .and_then(|s| u32::try_from(s).ok())
         .filter(|s| *s > 0)
-        .ok_or_else(refuse)?;
+        .ok_or_else(|| refuse(AccessCause::HandleUse))?;
     let range = cx.memory.offset(ptr).unwrap_or(OffsetRange::Top);
     let Some((lo, hi)) = handles::array_elements(range, u64::from(size), count) else {
         return Ok(Element::Handle(NULL_HANDLE));
     };
     let handle = |k: u32| -> Result<u32, Error> {
-        let n = first.checked_add(k).ok_or_else(refuse)?;
+        let n = first
+            .checked_add(k)
+            .ok_or_else(|| refuse(AccessCause::OffsetWidth))?;
         let c = match class {
             HandleClass::Texture => Candidate::Texture(n),
             HandleClass::Sampler => Candidate::Sampler(n),
-            _ => return Err(refuse()),
+            _ => return Err(refuse(AccessCause::HandleClass)),
         };
         Ok(c.handle())
     };
@@ -473,7 +484,7 @@ fn element(
     }
     // The division by the handle size is exact only for an aligned load.
     if align.map_or(1, |a| a.bytes()) < u64::from(size) {
-        return Err(refuse());
+        return Err(refuse(AccessCause::UnderAligned));
     }
     Ok(Element::Dynamic {
         ptr: operand(cx, ptr)?,
@@ -491,6 +502,9 @@ pub enum HandleWord {
     Element(HandleClass),
     /// An argument-buffer member's resource id, a heap handle of this class.
     Member(HandleClass),
+    /// A merge of a word web's handle words, or the bits of one of its handles, of this class
+    /// (`memory::provenance::WordWebs`).
+    Joined(HandleClass),
 }
 
 /// Plan the function's handle words before any instruction is selected: each plain load of an
@@ -597,12 +611,271 @@ pub fn plan_words(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     let planned = plan();
     m.release(charged);
     cx.families.access.handle_words = planned?;
+    plan_webs(cx, m)?;
+    plan_phi_constants(cx, m)
+}
+
+/// Plan the word webs (`memory::provenance::WordWebs`, handles copied as integers and merged as
+/// integers) whose every handle is one class's: provenance made each sink one of the handles its
+/// web's sources hold, and here every sink is a handle of that class, every load reads an element
+/// of a handle array of it, every `ptrtoint` converts a handle of it, and every constant
+/// `ptrtoint` a constant handle of it with exactly one candidate. The integers are never
+/// observed, so each load is its element's handle index ([`HandleWord::Element`]), each merge
+/// and `ptrtoint` the handle index of the branch taken ([`HandleWord::Joined`]), each constant
+/// its handle's index (`AccessPlan::handle_constants`), and each sink a copy. Any other web stays
+/// refused where its instructions are selected. One pass reads the sinks, one the other members,
+/// and one the constants.
+fn plan_webs(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
+    use crate::memory::provenance::{Root, WordMember, WordSource};
+    let memory = cx.memory;
+    let webs = &memory.words;
+    let n = webs.count() as usize;
+    if n == 0 {
+        return Ok(());
+    }
+    // By web: the class every member read so far agrees on, `Err` once one does not.
+    let mut class: Vec<Result<Option<HandleClass>, ()>> = Vec::new();
+    m.reserve(&mut class, n)?;
+    class.resize(n, Ok(None));
+    let bytes = class.capacity() * std::mem::size_of::<Result<Option<HandleClass>, ()>>();
+    let mut constants: Vec<(u32, crate::air::ir::ConstId, u32)> = Vec::new();
+    let mut constant_bytes = 0usize;
+    let planned = (|| {
+        let agree = |slot: &mut Result<Option<HandleClass>, ()>, c: Option<HandleClass>| {
+            *slot = match (*slot, c) {
+                (Ok(None), Some(c)) => Ok(Some(c)),
+                (Ok(Some(k)), Some(c)) if k == c => Ok(Some(k)),
+                _ => Err(()),
+            };
+        };
+        // The sinks name the class: each a handle whose roots provenance read from its sources.
+        for &(id, w, kind) in webs.members() {
+            m.tick(1)?;
+            if kind != WordMember::Sink {
+                continue;
+            }
+            let here = Value::Inst(id);
+            let held = cx
+                .memory
+                .roots_of(here)
+                .is_some_and(|r| !r.contains(&Root::Dynamic));
+            if let Some(slot) = class.get_mut(w as usize) {
+                agree(slot, handle_class(cx, here).filter(|_| held));
+            }
+        }
+        for &(id, w, kind) in webs.members() {
+            m.tick(1)?;
+            let Some(Ok(Some(c))) = class.get(w as usize).copied() else {
+                continue;
+            };
+            let Some(inst) = cx.body.insts.get(id) else {
+                return Err(cx.invariant("a word web member out of range"));
+            };
+            let holds = match (kind, &inst.kind) {
+                (WordMember::Load, InstKind::Load { ptr, .. }) => array_class(cx, *ptr) == Some(c),
+                (WordMember::Bits, InstKind::Cast { v, .. }) => handle_operand(cx, *v, c).is_ok(),
+                (WordMember::Merge | WordMember::Sink, _) => true,
+                _ => false,
+            };
+            if !holds {
+                if let Some(slot) = class.get_mut(w as usize) {
+                    *slot = Err(());
+                }
+            }
+        }
+        for w in 0..webs.count() {
+            for &(_, s) in webs.sources(w) {
+                m.tick(1)?;
+                let WordSource::Bits {
+                    ptr,
+                    expr: Some(expr),
+                } = s
+                else {
+                    continue;
+                };
+                let Some(Ok(Some(c))) = class.get(w as usize).copied() else {
+                    continue;
+                };
+                match handle_operand(cx, ptr, c) {
+                    Ok(HandleOperand::Const(h)) => {
+                        crate::memory::provenance::grow_working(
+                            &mut constants,
+                            1,
+                            &mut constant_bytes,
+                            m,
+                        )?;
+                        constants.push((w, expr, h));
+                    }
+                    _ => {
+                        if let Some(slot) = class.get_mut(w as usize) {
+                            *slot = Err(());
+                        }
+                    }
+                }
+            }
+        }
+        let entry = tree_bytes(1, std::mem::size_of::<(InstId, HandleWord)>());
+        for &(id, w, kind) in webs.members() {
+            m.tick(1)?;
+            let Some(Ok(Some(c))) = class.get(w as usize).copied() else {
+                continue;
+            };
+            let word = match kind {
+                WordMember::Load => HandleWord::Element(c),
+                WordMember::Merge | WordMember::Bits => HandleWord::Joined(c),
+                WordMember::Sink => continue,
+            };
+            if !cx.families.access.handle_words.contains_key(&id) {
+                m.charge(entry)?;
+            }
+            cx.families.access.handle_words.insert(id, word);
+        }
+        let entry = tree_bytes(1, std::mem::size_of::<(crate::air::ir::ConstId, u32)>());
+        for &(w, expr, h) in &constants {
+            m.tick(1)?;
+            if !matches!(class.get(w as usize), Some(Ok(Some(_)))) {
+                continue;
+            }
+            if !cx.families.access.handle_constants.contains_key(&expr) {
+                m.charge(entry)?;
+            }
+            cx.families.access.handle_constants.insert(expr, h);
+        }
+        Ok(())
+    })();
+    m.release(bytes.saturating_add(constant_bytes));
+    planned
+}
+
+/// Plan the constant incoming values of the function's handle phis: a handle phi takes a constant
+/// in only when the constant has exactly one candidate of the phi's class (`memory::handles`'
+/// `value_candidates`), the null handle or a constexpr sampler's; under the identity domains an
+/// argument buffer's sampler, held as its resource ID, takes only the null one, the nil ID. A
+/// phi whose every constant is one is in `AccessPlan::constant_phis`, each non-null constant's
+/// handle index in `AccessPlan::handle_constants`, and the phi's incoming edge materializes it
+/// ([`phi_constant`]); any other phi with a constant incoming value is refused
+/// ([`lowered_pointer`]). One pass over the phis.
+fn plan_phi_constants(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
+    let body = cx.body;
+    let entry = tree_bytes(1, std::mem::size_of::<InstId>());
+    let constant = tree_bytes(1, std::mem::size_of::<(crate::air::ir::ConstId, u32)>());
+    for (id, inst) in body.insts.iter() {
+        m.tick(1)?;
+        let InstKind::Phi { incoming, .. } = &inst.kind else {
+            continue;
+        };
+        let here = Value::Inst(id);
+        if !incoming.iter().any(|(v, _)| matches!(v, Value::Const(_))) {
+            continue;
+        }
+        let Some(class) = handle_class(cx, here) else {
+            continue;
+        };
+        let identity = identity_sampler(cx, here);
+        let mut all = true;
+        for (v, _) in incoming.iter() {
+            m.tick(1)?;
+            let Value::Const(c) = v else { continue };
+            if null_constant(cx, *v) {
+                continue;
+            }
+            let one = match handles::value_candidates(cx.entry, &cx.memory.abi, *v, class) {
+                Some(Ok(cands)) if !identity => match cands.as_slice() {
+                    [k] => Some(k.handle()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match one {
+                Some(h) => {
+                    if !cx.families.access.handle_constants.contains_key(c) {
+                        m.charge(constant)?;
+                    }
+                    cx.families.access.handle_constants.insert(*c, h);
+                }
+                None => all = false,
+            }
+        }
+        if all {
+            m.charge(entry)?;
+            cx.families.access.constant_phis.insert(id);
+        }
+    }
     Ok(())
+}
+
+/// The value phi `phi` (a handle phi, or a handle word's) takes on its incoming edge from constant
+/// `src`, as [`plan_phi_constants`] and [`plan_webs`] planned it: the null handle (the nil
+/// resource ID for an argument buffer's sampler under the identity domains), or a constant
+/// handle's index. `None` for any other phi or incoming value.
+pub fn phi_constant(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    phi: ValueId,
+    src: ValueId,
+) -> BResult<Option<SValue>> {
+    use crate::air::ir::Const;
+    let Some(Value::Const(c)) = cx.plan.values.value(src) else {
+        return Ok(None);
+    };
+    let ty = cx
+        .plan
+        .phis
+        .binary_search_by_key(&phi, |(v, _)| *v)
+        .ok()
+        .and_then(|i| cx.plan.phis.get(i))
+        .map(|(_, t)| t.clone());
+    let null = matches!(
+        cx.entry.module.consts().get(c).map(|k| &k.value),
+        Some(Const::Null | Const::Undef | Const::Poison)
+    );
+    let handle = match cx.plan.families.access.handle_constants.get(&c) {
+        _ if null => NULL_HANDLE,
+        Some(h) => *h,
+        None => return Ok(None),
+    };
+    match ty {
+        Some(DemoteTy::HandleIndex) => Ok(Some(k32(fb, handle)?)),
+        Some(t) if t == IDENTITY_SAMPLER_ID && null => {
+            Ok(Some(HandleOperand::NullId.emit(cx, fb)?))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Whether `v` is a planned handle word ([`plan_words`]): held as its handle index.
 pub fn is_word(plan: &super::AccessPlan, v: Value) -> bool {
     matches!(v, Value::Inst(l) if plan.handle_words.contains_key(&l))
+}
+
+/// The class of the word web planned word `v` merges, or whose handle's bits it is
+/// ([`HandleWord::Joined`]).
+fn joined_word(plan: &super::AccessPlan, v: Value) -> Option<HandleClass> {
+    match v {
+        Value::Inst(l) => match plan.handle_words.get(&l) {
+            Some(HandleWord::Joined(class)) => Some(*class),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Operand `v` of a merge of a planned word web: a handle word's handle index, or a constant
+/// handle's (`AccessPlan::handle_constants`).
+fn word_operand(cx: &SelectCx<'_>, v: Value) -> Result<HandleOperand, Error> {
+    if is_word(&cx.families.access, v) {
+        return Ok(HandleOperand::Value(operand(cx, v)?));
+    }
+    match v {
+        Value::Const(c) => cx
+            .families
+            .access
+            .handle_constants
+            .get(&c)
+            .map(|h| HandleOperand::Const(*h))
+            .ok_or_else(|| refuse(AccessCause::ConstantOperand)),
+        _ => Err(refuse(AccessCause::HandleUse)),
+    }
 }
 
 /// The class of the heap handle planned word `v` is the resource id of ([`HandleWord::Member`]).
@@ -626,7 +899,33 @@ pub fn select(
     let here = Value::Inst(at);
     let result = handle_class(cx, here);
     let array = array_class(cx, here);
+    let joined = joined_word(&cx.families.access, here);
     Ok(Some(match &inst.kind {
+        // A merge of a word web's handle words, or the bits of one of its handles: the handle
+        // index of the branch taken ([`plan_words`]).
+        InstKind::Select { c, t, f, .. } if joined.is_some() => {
+            let c = match c {
+                Value::Const(_) => return Err(refuse(AccessCause::ConstantCondition)),
+                c => operand(cx, *c)?,
+            };
+            HandleStrategy::Select {
+                c,
+                t: word_operand(cx, *t)?,
+                f: word_operand(cx, *f)?,
+            }
+        }
+        InstKind::Freeze(v) if joined.is_some() => HandleStrategy::Copy {
+            of: word_operand(cx, *v)?,
+        },
+        InstKind::Cast {
+            op: CastOp::PtrToInt,
+            v,
+        } if joined.is_some() => {
+            let class = joined.ok_or_else(|| refuse(AccessCause::HandleUse))?;
+            HandleStrategy::Copy {
+                of: handle_operand(cx, *v, class)?,
+            }
+        }
         InstKind::Gep {
             src_ty,
             base,
@@ -634,7 +933,7 @@ pub fn select(
             ..
         } if array.is_some() => {
             if array_class(cx, *base) != array {
-                return Err(refuse());
+                return Err(refuse(AccessCause::HandleUse));
             }
             let base = operand(cx, *base)?;
             let (konst, terms) = super::gep_offset(cx, *src_ty, indices)?;
@@ -652,13 +951,13 @@ pub fn select(
                 (None, class) if array_class(cx, *v) == class => {
                     HandleOperand::Value(operand(cx, *v)?)
                 }
-                _ => return Err(refuse()),
+                _ => return Err(refuse(AccessCause::HandleUse)),
             };
             HandleStrategy::Copy { of }
         }
         InstKind::Select { c, t, f, .. } if result.is_some() || array.is_some() => {
             let c = match c {
-                Value::Const(_) => return Err(refuse()),
+                Value::Const(_) => return Err(refuse(AccessCause::ConstantCondition)),
                 c => operand(cx, *c)?,
             };
             let (t, f) = match (result, array) {
@@ -667,7 +966,7 @@ pub fn select(
                 (Some(class), _) if identity_sampler(cx, here) => {
                     let id = |v: Value| match handle_operand(cx, v, class)? {
                         HandleOperand::Const(NULL_HANDLE) => Ok(HandleOperand::NullId),
-                        HandleOperand::Const(_) => Err(refuse()),
+                        HandleOperand::Const(_) => Err(refuse(AccessCause::ConstantOperand)),
                         op => Ok(op),
                     };
                     (id(*t)?, id(*f)?)
@@ -680,7 +979,7 @@ pub fn select(
                     HandleOperand::Value(operand(cx, *t)?),
                     HandleOperand::Value(operand(cx, *f)?),
                 ),
-                _ => return Err(refuse()),
+                _ => return Err(refuse(AccessCause::HandleUse)),
             };
             HandleStrategy::Select { c, t, f }
         }
@@ -691,10 +990,10 @@ pub fn select(
             atomic: None,
             ..
         } if array_class(cx, *ptr).is_some() => {
-            let class = array_class(cx, *ptr).ok_or_else(refuse)?;
+            let class = array_class(cx, *ptr).ok_or_else(|| refuse(AccessCause::HandleUse))?;
             // A handle, or a handle word's integer.
             if result != Some(class) && !is_word(&cx.families.access, here) {
-                return Err(refuse());
+                return Err(refuse(AccessCause::HandleUse));
             }
             HandleStrategy::Load(element(cx, *ptr, inst.ty, class, *align)?)
         }
@@ -718,7 +1017,7 @@ pub fn select(
                     Table::Samplers,
                     m,
                 )?)),
-                _ => return Err(refuse()),
+                _ => return Err(refuse(AccessCause::HandleUse)),
             }
         }
         // The `inttoptr` of a handle word is its handle.
@@ -766,7 +1065,7 @@ pub fn select(
                 Some(AddrSpace::Device | AddrSpace::Constant) => {
                     Unsupported::not_implemented(Feature::ArgumentBufferTextures).into()
                 }
-                _ => refuse(),
+                _ => refuse(AccessCause::HandleUse),
             });
         }
         _ => {
@@ -776,7 +1075,7 @@ pub fn select(
                 touches |= handle_class(cx, v).is_some() || array_class(cx, v).is_some()
             });
             if touches {
-                return Err(refuse());
+                return Err(refuse(AccessCause::HandleUse));
             }
             return Ok(None);
         }
@@ -793,8 +1092,10 @@ enum Table {
 }
 
 /// The resource-id load of a heap texture or sampler handle through buffer pointer `ptr` (the
-/// argument buffer's member): two words, contained like any leaf access of the slot. The function
-/// then reads the handle table or the sampler table (`table`), one more storage descriptor.
+/// argument buffer's member, a texture's or a sampler's by `table`): two words, contained like any
+/// leaf access of the slot. A texture's or a sampler's resource ID is its handle: its index is the
+/// element of the set-1 arrays (`emit_identity_handle`, `emit_identity_sampler`), and no table is
+/// searched.
 fn lookup(
     cx: &mut SelectCx<'_>,
     ptr: Value,
@@ -836,116 +1137,19 @@ fn lookup(
         _ => {
             let (targets, null, in_blob) = super::buffer_roots(cx, ptr, m)?;
             if in_blob {
-                return Err(refuse());
+                return Err(refuse(AccessCause::ConstantAddress));
             }
             IdLoad::Static(super::access_with_leaf(
                 cx, ptr, None, leaf, targets, null, false,
             )?)
         }
     };
-    // Under the identity domains a texture's or a sampler's resource ID is its handle: its index
-    // is the element of the set-1 arrays (`emit_identity_handle`, `emit_identity_sampler`), and no
-    // table is searched.
-    if super::identity(cx.profile) {
-        return Ok(access);
-    }
-    let ids = if legal::holds_wide(cx.profile) {
-        HandleIds::Words
-    } else {
-        HandleIds::U64
-    };
-    let planned = match table {
-        Table::Handles => &mut cx.families.access.handle_table,
-        Table::Samplers => &mut cx.families.access.sampler_table,
-    };
-    if planned.is_none() {
-        *planned = Some(ids);
-        cx.descriptors = cx.descriptors.plus(&DescriptorCounts {
-            storage_buffers: 1,
-            ..DescriptorCounts::default()
-        });
-    }
     Ok(access)
 }
 
-/// The words of a heap handle load besides its id's access: the id's two words and the search's
-/// call (`OpCompositeExtract` of 5 words each, `OpFunctionCall` of 6).
+/// The words of a heap handle load besides its id's access: the id's two words and their
+/// handle's arithmetic (`OpCompositeExtract` of 5 words each, and the rest's).
 const LOOKUP_CALL_WORDS: u32 = 24;
-
-/// The words of the handle-table and sampler-table searches a function's heap handle loads call,
-/// with the census name of the strategy that calls each: counted once per module, not per load.
-pub fn routine_words(plan: &AccessPlan) -> impl Iterator<Item = (&'static str, u64)> {
-    let form = plan.lookup();
-    let handles = plan.handle_table.map(move |ids| {
-        let words = handles::lookup_routine_words(ids == HandleIds::U64, form);
-        ("access.handle.lookup", u64::from(words))
-    });
-    let samplers = plan.sampler_table.map(|ids| {
-        let words = handles::lookup_routine_words(ids == HandleIds::U64, handles::Lookup::Entry);
-        ("access.handle.sampler_lookup", u64::from(words))
-    });
-    handles.into_iter().chain(samplers)
-}
-
-/// How the handle-table search reads an entry's resource id: as one `u64` on a profile with
-/// `shaderInt64` (the table declared as an entry array), else as two words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HandleIds {
-    U64,
-    Words,
-}
-
-/// The stage's handle table and the module's search of it.
-#[derive(Clone, Copy, Debug)]
-pub struct HandleTable {
-    /// `fn(lo: u32, hi: u32) -> u32`, the heap handle of a resource id
-    /// ([`handles::define_lookup`]): its element, with the entry's flags the plan's search carries;
-    /// for the sampler table, the index of its entry.
-    pub lookup: FuncId,
-    /// The table, whose entries a sampler handle's uses read ([`handles::entry_field`]).
-    pub table: handles::Table,
-}
-
-/// The binding symbol of the handle table of `stage`.
-pub fn table_symbol(stage: crate::pipeline::sym::Stage) -> ResourceSlot {
-    ResourceSlot {
-        stage,
-        kind: ResourceKind::Synthetic(SyntheticBinding::HandleTable),
-        index: 0,
-    }
-}
-
-/// The binding symbol of the sampler table of `stage`.
-pub fn sampler_table_symbol(stage: crate::pipeline::sym::Stage) -> ResourceSlot {
-    ResourceSlot {
-        stage,
-        kind: ResourceKind::Synthetic(SyntheticBinding::SamplerTable),
-        index: 0,
-    }
-}
-
-/// Declare the stage's handle table (an entry array, or a word view on a profile without
-/// `shaderInt64`) and the module's search of it, when the plan reads it.
-pub fn declare_table(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Option<HandleTable>> {
-    let Some(ids) = plan.families.access.handle_table else {
-        return Ok(None);
-    };
-    let table = handles::declare_table(mb, table_symbol(plan.stage), ids == HandleIds::U64)?;
-    let lookup = handles::define_lookup(mb, table, plan.families.access.lookup())?;
-    Ok(Some(HandleTable { lookup, table }))
-}
-
-/// Declare the stage's sampler table and the module's search of it in its entry form, when the
-/// plan reads it.
-pub fn declare_sampler_table(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Option<HandleTable>> {
-    let Some(ids) = plan.families.access.sampler_table else {
-        return Ok(None);
-    };
-    let sym = sampler_table_symbol(plan.stage);
-    let table = handles::declare_table(mb, sym, ids == HandleIds::U64)?;
-    let lookup = handles::define_lookup(mb, table, handles::Lookup::Entry)?;
-    Ok(Some(HandleTable { lookup, table }))
-}
 
 /// Emit handle strategy `s`, defining value `vid`.
 pub fn emit(
@@ -1001,7 +1205,6 @@ pub fn emit(
             fb.binary(BinOp::IAdd, base, delta)?
         }
         HandleStrategy::Lookup(a) | HandleStrategy::SamplerLookup(a) => {
-            let identity = cx.plan.families.access.identity;
             let id = match a.as_ref() {
                 IdLoad::Static(a) => {
                     let p = cx.operand(fb, a.ptr)?;
@@ -1013,38 +1216,26 @@ pub fn emit(
             let Some(id) = id else {
                 return Err(cx.fail("a resource-id load without a value"));
             };
-            match s {
-                HandleStrategy::SamplerLookup(_) if identity => {
-                    return emit_identity_sampler(cx, fb, vid, id);
-                }
-                _ if identity => return emit_identity_handle(cx, fb, vid, id),
-                _ => {}
-            }
-            let table = match s {
-                HandleStrategy::SamplerLookup(_) => cx.decl.families.access.sampler_table,
-                _ => cx.decl.families.access.handle_table,
+            return match s {
+                HandleStrategy::SamplerLookup(_) => emit_identity_sampler(cx, fb, vid, id),
+                _ => emit_identity_handle(cx, fb, vid, id),
             };
-            let Some(table) = table else {
-                return Err(cx.fail("a handle lookup without its table"));
-            };
-            let lo = fb.composite_extract(id, &[0])?;
-            let hi = fb.composite_extract(id, &[1])?;
-            match fb.call(table.lookup, &[lo, hi])? {
-                Some(element) => element,
-                None => return Err(cx.fail("a handle lookup without a result")),
-            }
         }
     };
     cx.define(vid, r);
     Ok(())
 }
 
-/// Under the identity domains, the handle of a texture whose resource ID `id` (`uvec2`, low word
+/// The handle of a texture whose resource ID `id` (`uvec2`, low word
 /// first) an argument buffer holds (`docs/RESOURCE-ID.md`), defining `vid`: the id's index masked
 /// below the set-1 image arrays' length (`pipeline::link::IDENTITY_TEXTURES`, a power of two), the
 /// element of those arrays (0, nil, the null descriptor), with the word's missing-alpha bit
 /// (`TextureWord::OUT_OF_BOUNDS_ALPHA_ONE`) moved to `HANDLE_ALPHA_ONE` where the function's
-/// handles carry it (`memory::handles::Lookup::Flagged`'s `alpha`). The program writes the ID, so
+/// handles carry it (`memory::handles::Lookup::Flagged`'s `alpha`), and the word's low bits
+/// above the index where the function reads an argument buffer's texture through a sampler, whose
+/// border texels they hold (`AccessPlan::heap_border`), or reaches an argument buffer's texture
+/// buffer held as words and its stage's `SpecKey::TexelBufferWords` holds
+/// (`lower::texture::HANDLE_WORD`). The program writes the ID, so
 /// the mask keeps any value it holds inside the arrays: a bad ID reads the element at its masked
 /// index. The admission allows no other form (`select::identity_admits`).
 fn emit_identity_handle(
@@ -1073,11 +1264,36 @@ fn emit_identity_handle(
             return Err(cx.fail(format!("an identity handle of the {other:?} form")));
         }
     };
+    // Where the function reads an argument buffer's texture through a sampler, or reaches an
+    // argument buffer's texture buffer held as words, the word's low bits, which the heap accesses
+    // mask off.
+    let border = cx.plan.families.access.heap_border;
+    let h = match border || cx.plan.families.texture.words.heap {
+        true => {
+            use crate::lower::texture::{HANDLE_WORD, HANDLE_WORD_SHIFT};
+            let word = fb.composite_extract(id, &[1])?;
+            let bits = k32(fb, HANDLE_WORD)?;
+            let low = fb.binary(BinOp::BitwiseAnd, word, bits)?;
+            let shift = k32(fb, HANDLE_WORD_SHIFT)?;
+            let carried = fb.binary(BinOp::ShiftLeftLogical, low, shift)?;
+            // For the words alone, only where the stage's `SpecKey::TexelBufferWords` holds.
+            let carried = match border {
+                true => carried,
+                false => {
+                    let gate = crate::lower::texture::words_gate(cx, fb)?;
+                    let none = k32(fb, 0)?;
+                    fb.select(gate, carried, none)?
+                }
+            };
+            fb.binary(BinOp::BitwiseOr, h, carried)?
+        }
+        false => h,
+    };
     cx.define(vid, h);
     Ok(())
 }
 
-/// Under the identity domains, the handle of a sampler whose resource ID `id` (`uvec2`, low word
+/// The handle of a sampler whose resource ID `id` (`uvec2`, low word
 /// first) an argument buffer holds (`docs/RESOURCE-ID.md`), defining `vid`: the ID itself, its index
 /// replaced by 0 (the default sampler) where it is not below the set-1 sampler arrays' length
 /// (`pipeline::link::IDENTITY_SAMPLERS`), and its word as the program wrote it. The program writes
@@ -1135,7 +1351,7 @@ fn target(
 ) -> Result<HandleTarget, Error> {
     if null_constant(cx, v) {
         if !lowered_class(class) {
-            return Err(refuse());
+            return Err(refuse(AccessCause::HandleClass));
         }
         return Ok(HandleTarget::Null);
     }
@@ -1146,7 +1362,7 @@ fn target(
             if matches!(v, Value::Const(_)) {
                 // A constant that is neither null nor one candidate (a constexpr sampler's
                 // address takes `One` above).
-                return Err(refuse());
+                return Err(refuse(AccessCause::ConstantOperand));
             }
             let handle = operand(cx, v)?;
             let cands: Vec<Candidate> = cands

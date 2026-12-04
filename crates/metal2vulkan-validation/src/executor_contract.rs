@@ -8,7 +8,6 @@ pub mod out_of_bounds;
 pub mod rate_map;
 pub mod render_target_array;
 pub mod sample_rate;
-pub mod seq_cst_fence;
 pub mod sparse;
 pub mod stage_inputs;
 pub mod tessellation;
@@ -694,9 +693,6 @@ pub fn unsupported_reflection_requirements(
 ///
 /// The Metal oracle: a compute kernel that samples with a `min_lod_clamp`, whose pipeline Apple's
 /// compiler cannot build ([`min_lod_clamp::kernel_min_lod_clamp_requirement`]).
-///
-/// The engine's candidate again: a sequentially consistent fence, which the runtime refuses
-/// ([`seq_cst_fence::seq_cst_fence_requirement`]).
 pub fn unsupported_source_requirements(
     source_ll: &str,
     reflection: &ShaderInterface,
@@ -708,9 +704,6 @@ pub fn unsupported_source_requirements(
         source_ll, reflection,
     ));
     requirements.extend(min_lod_clamp::kernel_min_lod_clamp_requirement(
-        source_ll, reflection,
-    ));
-    requirements.extend(seq_cst_fence::seq_cst_fence_requirement(
         source_ll, reflection,
     ));
     let calls = air_call_counts(source_ll);
@@ -745,8 +738,8 @@ pub fn unsupported_source_requirements(
 /// checker does not require one), a linked intersection function (the case's acceleration
 /// structures are opaque triangles, which call none), a vertex case's depth/stencil attachment or
 /// a rasterization-disabled vertex case's render targets, and the families the runtime builds no
-/// call for: a kernel's function table, imageblock, acceleration structure or stage inputs, and a
-/// fragment function's imageblock among them.
+/// call for: a kernel's function table, imageblock, acceleration structure or stage input of a
+/// dynamic stride, and a fragment function's imageblock among them.
 pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<ToolingRequirement> {
     let render = matches!(
         reflection.stage,
@@ -801,8 +794,8 @@ pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<Tool
 /// ([`depth_range::depth_range_requirement`]), and so are an indexed draw past its index buffer
 /// (its out-of-bounds target, [`ToolingRequirement::IndexBufferPastEnd`]) and a depth/stencil
 /// attachment of both aspects ([`ToolingRequirement::SeparateDepthStencil`]). So are the families
-/// the runtime builds no call for, or refuses at creation on every device: a kernel's explicit
-/// imageblock, acceleration structure or stage inputs, a sparse texture, a
+/// the runtime builds no call for, or refuses at creation on every device: a kernel's implicit
+/// imageblock, acceleration structure or stage input of a dynamic stride, a sparse texture, a
 /// fragment function's imageblock, a rasterization-rate map, a vertex buffer's dynamic stride, an indirect command buffer of any form but kernel-encoded indexed
 /// draws that inherit the pipeline state and bind their own buffers (its compute commands, its
 /// other draw types, its other inheritance, or a command the host encodes), and a pipeline state
@@ -895,12 +888,11 @@ pub fn case_requirements(case: &AuthoredCase) -> BTreeSet<ToolingRequirement> {
         ),
         (
             kernel
-                && (!case.kernel_stage_inputs.is_empty()
-                    || case
-                        .dispatch
-                        .as_ref()
-                        .is_some_and(|dispatch| dispatch.stage_in_region.is_some())),
-            ToolingRequirement::KernelStageInput,
+                && case
+                    .kernel_stage_inputs
+                    .iter()
+                    .any(|input| input.dynamic_stride),
+            ToolingRequirement::DynamicStageInStride,
         ),
         (
             case.render_pass_rate_map.is_some()
@@ -3083,7 +3075,7 @@ entry:
         }
         only(&aspects, ToolingRequirement::SeparateDepthStencil);
         // What the runtime builds no call for, or refuses at creation: a sparse texture, a
-        // kernel's stage inputs or stage-in region, a vertex buffer's dynamic stride, a fragment
+        // kernel's stage input of a dynamic stride, a vertex buffer's dynamic stride, a fragment
         // function's imageblock and a rasterization-rate map. A bound texture buffer it makes.
         let texture = |texture_type| TextureResource {
             binding: 0,
@@ -3116,10 +3108,13 @@ entry:
             dynamic_stride,
             bytes_b64: "AAAAAA==".into(),
         };
+        // The engine candidate runs a kernel's stage inputs and its stage-in region through the
+        // runtime; only a layout of a dynamic stride stops it (the runtime's `Gap::StageIn` of
+        // `DynamicStride`).
         let mut staged = kernel.clone();
         staged.kernel_stage_inputs = vec![input(false)];
-        only(&staged, ToolingRequirement::KernelStageInput);
-        let mut region = kernel.clone();
+        assert!(case_requirements(&staged).is_empty());
+        let mut region = staged.clone();
         region.dispatch = Some(Dispatch {
             grid: [1, 1, 1],
             threads_per_threadgroup: [1, 1, 1],
@@ -3128,7 +3123,10 @@ entry:
                 size: [1, 1, 1],
             }),
         });
-        only(&region, ToolingRequirement::KernelStageInput);
+        assert!(case_requirements(&region).is_empty());
+        let mut dynamic = kernel.clone();
+        dynamic.kernel_stage_inputs = vec![input(true)];
+        only(&dynamic, ToolingRequirement::DynamicStageInStride);
         let mut fetched = kernel.clone();
         fetched.stage = Stage::Vertex;
         fetched.vertex_observation = Some(VertexObservation::Position);

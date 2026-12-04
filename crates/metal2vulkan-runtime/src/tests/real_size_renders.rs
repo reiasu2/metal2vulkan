@@ -1312,7 +1312,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
         each_device("real_size_two_target_loops", |name, _, device| {
             let (reads, looped) = {
                 let core = device.core();
-                (core.attachment_reads, core.feedback_loop.is_some())
+                (core.attachment_reads, core.feedback_loop)
             };
             if !reads {
                 println!("real-size: {name}: no attachment reads; the two-target cells not run");
@@ -1802,7 +1802,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
         each_device("real_size_screens", |name, _, device| {
             let (reads, looped) = {
                 let core = device.core();
-                (core.attachment_reads, core.feedback_loop.is_some())
+                (core.attachment_reads, core.feedback_loop)
             };
             if !reads {
                 println!("real-size: {name}: no attachment reads; the screen cells not run");

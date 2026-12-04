@@ -21,7 +21,7 @@
 //! the tests skip visibly.
 
 use crate::air::{self, SpecRequest};
-use crate::device::{DevicePolicy, DeviceProfile};
+use crate::device::DeviceProfile;
 use crate::lower::arith::narrow::quantize_form;
 use crate::lower::emit::emit_module;
 use crate::lower::select::{select, LowerInputs};
@@ -260,6 +260,7 @@ fn interpret_on(m: &TypedModule, push: usize, inputs: &[f32], n: usize) -> Vec<f
         push: vec![0; push],
         spec: Default::default(),
     };
+    let res = super::identity_harness::bind(m, res, &Default::default());
     let out = run(m, &Config::default(), res).unwrap_or_else(|e| panic!("interpreter: {e}"));
     let b = &out.buffers[0];
     (inputs.len()..inputs.len() + n)
@@ -380,19 +381,20 @@ fn shape(m: &TypedModule) -> Shape {
     s
 }
 
-/// On the Iris Xe and RADV (the 16-bit float controls) the kernel holds its `half` values at 16
-/// bits: its minimum, maximum, clamp, dot product and `mix` are 16-bit instructions, its four
-/// inputs' roundings are its only narrowings (none of an exact half), its result's widening is its
-/// only widening, its loop-carried sum and its thread array are 16-bit variables, and it records
-/// `NativeDot` and `NativeMix` and passes L3. On lavapipe (the conversion alone) none of that is held.
-/// Each answers the exact result on the interpreter.
+/// On the Iris Xe, RADV and lavapipe (the 16-bit float controls, lavapipe's without
+/// `DenormPreserve`) the kernel holds its `half` values at 16 bits: its minimum, maximum, clamp, dot
+/// product and `mix` are 16-bit instructions, its four inputs' roundings are its only narrowings
+/// (none of an exact half), its result's widening is its only widening, its loop-carried sum and
+/// its thread array are 16-bit variables, and it records `NativeDot` and `NativeMix` and passes L3.
+/// On lavapipe's description without 16-bit `RoundingModeRTE` (the conversion alone) none of that
+/// is held. Each answers the exact result on the interpreter.
 #[test]
 fn half_values_are_held_at_16_bits_under_the_float_controls() {
     let Some(bc) = bitcode() else {
         return;
     };
-    for stem in ["intel-irisxe-rplp-anv", "amd-780m-radv"] {
-        let p = profile(stem, DevicePolicy::RESIDENT_TABLES).expect("profile");
+    for stem in ["intel-irisxe-rplp-anv", "amd-780m-radv", "lavapipe"] {
+        let p = profile(stem).expect("profile");
         assert_eq!(quantize_form(&p), QuantizeForm::Controlled, "{stem}");
         let (m, push) = emitted(&bc, &p);
         let s = shape(&m);
@@ -413,7 +415,7 @@ fn half_values_are_held_at_16_bits_under_the_float_controls() {
             a.precision
         );
     }
-    let p = profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile");
+    let p = converted_lavapipe();
     assert_eq!(quantize_form(&p), QuantizeForm::Converted);
     let (m, push) = emitted(&bc, &p);
     let s = shape(&m);
@@ -424,20 +426,32 @@ fn half_values_are_held_at_16_bits_under_the_float_controls() {
     assert_eq!(interpret(&m, push), RESULT, "lavapipe");
 }
 
+/// Lavapipe's profile without 16-bit `RoundingModeRTE`: `shaderFloat16` with no 16-bit float
+/// controls, so its `half` rounds through the conversion alone (`QuantizeForm::Converted`).
+fn converted_lavapipe() -> DeviceProfile {
+    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
+    desc.float_controls.f16.rounding_rte = false;
+    crate::device::Device::from_queries(desc)
+        .expect("device")
+        .profile()
+        .clone()
+}
+
 /// On the Iris Xe and RADV (the 16-bit float controls) a `half` division, on two lanes and on
 /// one, and a `half` square root are the device's 16-bit `OpFDiv` and `Sqrt`, none at 32 bits and
 /// no exact half narrowed, and an undefined `float` vector stays one (no widening of its 16-bit
 /// twin), recording `NativeDivision` and `NativeTranscendentals` and passing L3; a
-/// divisor past `2^14` and a denormal one are scaled into Vulkan's range exactly. On lavapipe
-/// (the conversion alone) they are the `float` instructions. Each answers the exact results on
-/// the interpreter.
+/// divisor past `2^14` and a denormal one are scaled into Vulkan's range exactly; so too on
+/// lavapipe, under those controls without `DenormPreserve`. On lavapipe's description without
+/// 16-bit `RoundingModeRTE` (the conversion alone) they are the `float` instructions. Each answers
+/// the exact results on the interpreter.
 #[test]
 fn half_division_and_sqrt_are_16_bit_under_the_float_controls() {
     let Some(bc) = bitcode_of(DIVIDE) else {
         return;
     };
-    for stem in ["intel-irisxe-rplp-anv", "amd-780m-radv"] {
-        let p = profile(stem, DevicePolicy::RESIDENT_TABLES).expect("profile");
+    for stem in ["intel-irisxe-rplp-anv", "amd-780m-radv", "lavapipe"] {
+        let p = profile(stem).expect("profile");
         assert_eq!(quantize_form(&p), QuantizeForm::Controlled, "{stem}");
         let (m, push) = emitted_entry(&bc, "half_divide", &p);
         let s = shape(&m);
@@ -462,7 +476,7 @@ fn half_division_and_sqrt_are_16_bit_under_the_float_controls() {
             a.precision
         );
     }
-    let p = profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile");
+    let p = converted_lavapipe();
     assert_eq!(quantize_form(&p), QuantizeForm::Converted);
     let (m, push) = emitted_entry(&bc, "half_divide", &p);
     let s = shape(&m);

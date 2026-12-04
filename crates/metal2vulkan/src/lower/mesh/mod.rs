@@ -88,7 +88,9 @@ use crate::air::Entry;
 use crate::bind::mesh_arguments::{METAL_MESH_GRID_AXIS, METAL_MESH_GRID_TOTAL};
 use crate::device::requirements::{VkExtension, VkFeature, VkLimit};
 use crate::device::DeviceProfile;
-use crate::error::{Capability, Error, Feature, LowerFamily, Unsupported};
+use crate::error::{
+    Capability, Error, Feature, LowerFamily, PartialThreadgroupsCause, Unsupported,
+};
 use crate::lower::dispatch::KernelBuiltin;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx};
@@ -341,15 +343,12 @@ pub fn mesh_stages(p: &DeviceProfile) -> bool {
 
 /// Whether profile `p` compiles an object function folded (`LoweringInputs::folded_groups`), so
 /// that its draws run any object grid Metal runs in pieces within the task stage's limits
-/// (`bind::mesh_arguments`): it runs mesh functions natively, and has device addresses (the
-/// region record), 64-bit integers (the threadgroup's number), `multiDrawIndirect` (a direct draw's
-/// pieces, and `maxDrawIndirectCount` at least 65,535) and `drawIndirectCount` (an indirect
-/// draw's).
+/// (`bind::mesh_arguments`): it runs mesh functions natively, and has `multiDrawIndirect` (a
+/// direct draw's pieces, and `maxDrawIndirectCount` at least 65,535) and `drawIndirectCount` (an
+/// indirect draw's).
 pub fn folds_object_grids(p: &DeviceProfile) -> bool {
     let features = &p.enabled().features;
     mesh_stages(p)
-        && p.fields().buffer_access == crate::device::profile::BufferAccess::Addressed
-        && features.contains(&VkFeature::ShaderInt64)
         && features.contains(&VkFeature::MultiDrawIndirect)
         && features.contains(&VkFeature::DrawIndirectCount)
 }
@@ -429,20 +428,25 @@ pub fn check_payload(cx: &SelectCx<'_>, size: u64) -> Result<(), Error> {
 /// (`simd::divergent::barriers`, `Predication::partial_groups`), so they walk to each barrier
 /// without running anything else of it. A kernel's `[[stage_in]]` attributes are fetched at entry
 /// after the returns, and a walked invocation's fetch reads a grid thread's element
-/// (`lower::stage_io::stage_in`). A tile function, one with compute derivatives (whose quads a
-/// returned lane would leave partial) and one with a cooperative imageblock slice write
-/// (`texture::cooperative`, whose cells every invocation of the workgroup shares) are refused the
-/// kernel's input, `Unsupported{PartialThreadgroups, NotImplemented}`. Called before the push
-/// fields are placed.
+/// (`lower::stage_io::stage_in`). A cooperative imageblock slice write (`texture::cooperative`) is
+/// one of the walk's synchronizations: Metal's threads write the slice's cells among them, and
+/// every invocation reaches its barrier. A tile function and one with compute derivatives (whose
+/// quads a returned lane would leave partial) are refused the kernel's input,
+/// `Unsupported{PartialThreadgroups, NotImplemented}` naming the structure
+/// (`PartialThreadgroupsCause`). Called before the push fields are placed.
 pub fn plan_partial_groups(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     match cx.stage {
         Stage::Object => {}
         Stage::Kernel if cx.inputs.partial_threadgroups => {
-            if crate::lower::access::tile::is_tile(cx)
-                || cx.families.barrier.compute_derivatives
-                || !cx.families.texture.cooperative.is_empty()
-            {
-                return Err(Unsupported::not_implemented(Feature::PartialThreadgroups).into());
+            let cause = if crate::lower::access::tile::is_tile(cx) {
+                Some(PartialThreadgroupsCause::TileFunction)
+            } else if cx.families.barrier.compute_derivatives {
+                Some(PartialThreadgroupsCause::ComputeDerivatives)
+            } else {
+                None
+            };
+            if let Some(cause) = cause {
+                return Err(Unsupported::partial_threadgroups(cause).into());
             }
         }
         _ => return Ok(()),

@@ -30,11 +30,22 @@
 //!   `Subgroup`, threadgroup → `Workgroup`, device and the legacy all-devices scope → `Device`,
 //!   the widest scope of one logical device) with the order (`seq_cst` is `AcquireRelease`, as in
 //!   Vulkan). A fence that orders nothing another invocation can observe (a relaxed order, no
-//!   memory flag, or thread scope) emits nothing. A `seq_cst` fence, and a program's `seq_cst`
-//!   barrier whose memory scope is the device, is also ordered with the command buffer's other
-//!   such fences ([`seq_cst_order`]): an acquire-release increment of one status word, so two
-//!   threads that each store, fence and load the other's word never both read the old values, as on
-//!   Metal.
+//!   memory flag, or thread scope) emits nothing.
+//! - **Sequentially consistent fences** ([`total_order`]). Vulkan has no sequentially consistent
+//!   order ("SequentiallyConsistent memory semantics is not supported and must not be used", the
+//!   Vulkan specification's memory model), and an acquire-release fence lets two threads that each
+//!   store and then load the other's word both read the old values (store buffering), which Metal's
+//!   `seq_cst` fence forbids: it "establishes a single total modification order of all tagged
+//!   atomic operations" (the Metal Shading Language specification, 6.16.1). So a `seq_cst` fence
+//!   at any scope, and a program's `seq_cst` barrier whose memory scope is the device, keeps its
+//!   acquire-release barrier at its own scope and then adds 1 to the device's fence word
+//!   ([`SEQ_CST_FENCE_WORD`] bytes past `PushField::ZeroAddress`) with an `OpAtomicIAdd` at
+//!   `Device` scope with the barrier's semantics. Adds to one word are totally ordered and each
+//!   reads the one before it, so of two such fences the earlier's add, a release, synchronizes
+//!   with the later's, an acquire: the later thread's loads see the earlier's stores. One word for
+//!   every scope orders more pairs than a simdgroup or threadgroup fence names, as Metal permits,
+//!   and needs no workgroup memory; every such fence pays the word's contention (the runtime's
+//!   known gaps). Its value is never read.
 //! - **Memory model**. Under the Vulkan memory model a barrier or fence that names memory also
 //!   makes it available and visible (`MakeAvailable | MakeVisible`); under `GLSL450` it does not
 //!   (those bits need the Vulkan model). The semantics are computed at emission from the plan's
@@ -57,16 +68,15 @@ use crate::air::intrinsics::{
 use crate::air::ir::{Callee, Inst, InstId, InstKind, Value, ValueId};
 use crate::device::requirements::VkFeature;
 use crate::device::subgroup::{OpBits, SimdClass, Tier};
-use crate::error::{Capability, DiagName, Error, Feature, LowerFamily, Unsupported};
+use crate::error::{Capability, Error, Feature, LowerFamily, Unsupported};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::{FamilyStrategy, Strategy};
 use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::sym::Stage;
-use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+use crate::pipeline::sym::{PushField, Stage, SEQ_CST_FENCE_WORD};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
-use crate::spirv::ir::{DerivOp, ExecMode, MemoryOrder, Scope, Semantics};
+use crate::spirv::ir::{AtomicOp, BinOp, DerivOp, ExecMode, MemoryOrder, Scope, Semantics};
 use std::borrow::Cow;
 
 fn not_lowered() -> Error {
@@ -120,31 +130,9 @@ pub struct Barrier {
     pub flags: MemFlags,
     /// The barrier's order at the Vulkan order.
     pub order: MemoryOrder,
-    /// Whether the program placed the barrier or `lower::simd::lockstep` inserted it: emitted
-    /// alike, named apart in the census.
-    pub origin: Origin,
-    /// An inserted threadgroup barrier that orders only pairs meeting where a simdgroup spans two
-    /// rows of its threadgroup (`air::Lockstep::across_rows`), outside the emulated tier: it runs
-    /// only where the kernel's local size lets a simdgroup span two rows
-    /// (`dispatch::KernelDecl::rows_may_split`), a condition of specialization constants alone,
-    /// so it is uniform and a driver folds it.
-    pub rows: bool,
-    /// The program's `seq_cst` barrier orders memory at `Device` scope, past its threadgroup:
-    /// it is also a sequentially consistent fence there ([`seq_cst_order`]).
-    pub seq_cst: bool,
-}
-
-/// Who placed a barrier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin {
-    /// The program.
-    Program,
-    /// `lower::simd::lockstep`, to order threadgroup or device accesses that only Apple's
-    /// simdgroup lockstep ordered.
-    Lockstep,
-    /// The same, in a kernel whose lockstep order is exact only on emulated simdgroups, so it
-    /// takes the `Emulated` tier on every profile (`air::Lockstep::emulated`).
-    LockstepEmulated,
+    /// A program's `seq_cst` barrier whose memory scope is the device: it adds 1 to the device's
+    /// fence word after the barrier ([`total_order`]).
+    pub total: bool,
 }
 
 /// An `OpMemoryBarrier`.
@@ -153,9 +141,9 @@ pub struct Fence {
     pub scope: Scope,
     pub flags: MemFlags,
     pub order: MemoryOrder,
-    /// The fence is `seq_cst`: it is also ordered with the command buffer's other such fences
-    /// ([`seq_cst_order`]).
-    pub seq_cst: bool,
+    /// A `seq_cst` fence: it adds 1 to the device's fence word after the barrier
+    /// ([`total_order`]).
+    pub total: bool,
 }
 
 /// A derivative of `value`.
@@ -182,18 +170,10 @@ pub enum BarrierStrategy {
 impl FamilyStrategy for BarrierStrategy {
     fn name(&self, _: &FamilyPlans) -> Cow<'static, str> {
         Cow::Borrowed(match self {
-            BarrierStrategy::Barrier(b) => match (b.scope, b.origin) {
-                (Scope::Subgroup, Origin::Program) => "barrier.simdgroup",
-                (_, Origin::Program) => "barrier.threadgroup",
-                (Scope::Subgroup, Origin::Lockstep) => "barrier.lockstep.simdgroup",
-                (_, Origin::Lockstep) if b.rows => "barrier.lockstep.threadgroup.rows",
-                (_, Origin::Lockstep) => "barrier.lockstep.threadgroup",
-                (Scope::Subgroup, Origin::LockstepEmulated) => {
-                    "barrier.lockstep.emulated.simdgroup"
-                }
-                (_, Origin::LockstepEmulated) => "barrier.lockstep.emulated.threadgroup",
+            BarrierStrategy::Barrier(b) => match b.scope {
+                Scope::Subgroup => "barrier.simdgroup",
+                _ => "barrier.threadgroup",
             },
-            BarrierStrategy::Fence(f) if f.seq_cst => "barrier.fence.seq_cst",
             BarrierStrategy::Fence(_) => "barrier.fence",
             BarrierStrategy::NoFence => "barrier.fence.none",
             BarrierStrategy::Derivative(_) => "barrier.derivative",
@@ -203,12 +183,9 @@ impl FamilyStrategy for BarrierStrategy {
     fn words(&self) -> u32 {
         match self {
             // The instruction and its scope and semantics constants; a sequentially consistent
-            // one's status word address and atomic; a guarded one's local-size test and
-            // selection.
-            BarrierStrategy::Barrier(b) => {
-                16 + SEQ_CST_WORDS * u32::from(b.seq_cst) + ROWS_GUARD_WORDS * u32::from(b.rows)
-            }
-            BarrierStrategy::Fence(f) => 12 + SEQ_CST_WORDS * u32::from(f.seq_cst),
+            // one's add to the fence word.
+            BarrierStrategy::Barrier(b) => 16 + TOTAL_ORDER_WORDS * u32::from(b.total),
+            BarrierStrategy::Fence(f) => 12 + TOTAL_ORDER_WORDS * u32::from(f.total),
             BarrierStrategy::NoFence => 0,
             BarrierStrategy::Derivative(_) => 4,
         }
@@ -220,47 +197,14 @@ impl FamilyStrategy for BarrierStrategy {
 pub struct BarrierPlan {
     /// A kernel uses derivatives (`DerivativeGroupLinearKHR`).
     pub compute_derivatives: bool,
-    /// The threadgroup barriers `lower::simd::lockstep` inserted: each stands at a place its
-    /// placement proved the whole threadgroup reaches together
-    /// (`uniform::Uniformity::under_barriers`), so, though tangled, none depends on how subgroups
-    /// reconverge, as the emulated tier's exchanges between workgroup barriers in workgroup-uniform
-    /// control flow do not. A program's barrier is not among them: it is in [`threadgroup`].
-    ///
-    /// [`threadgroup`]: Self::threadgroup
-    pub uniform_placed: std::collections::BTreeSet<ValueId>,
-    /// Every threadgroup barrier, the program's and the lockstep pass's. Metal requires every
+    /// Every threadgroup barrier. Metal requires every
     /// thread of the threadgroup to execute each, the same number of times, so its invocations
     /// reach it together wherever SPIR-V reconverges them: everywhere but a loop a back edge
     /// re-enters from inside a selection (`lower::simd::reentry`).
     pub threadgroup: std::collections::BTreeSet<ValueId>,
-    /// `lower::simd::lockstep` inserted a simdgroup barrier: the simd class takes it at
-    /// [`lockstep_class`], once the program's own operations have set theirs.
-    pub lockstep_simdgroup: bool,
-    /// The inserted simdgroup barriers are the kernel's only simdgroup semantics, and they order
-    /// only pairs that meet where a simdgroup spans two rows of its threadgroup
-    /// (`air::Lockstep::rows`): on a flattened tier the kernel records `RuntimeFact::RowLockstep`.
-    pub rows_only: bool,
-}
-
-/// Whether tangled instruction `v` depends on how subgroups reconverge: every one but a threadgroup
-/// barrier the lockstep pass placed where the threadgroup runs together
-/// ([`BarrierPlan::uniform_placed`]).
-pub fn reconverges(plan: &BarrierPlan, v: ValueId) -> bool {
-    !plan.uniform_placed.contains(&v)
-}
-
-/// Raise the simd class of a function the lockstep pass gave simdgroup barriers, once selection
-/// has set the class of the program's own operations, and record whether those barriers are its
-/// only simdgroup semantics and order only pairs that meet across rows
-/// ([`BarrierPlan::rows_only`]): the program's class is then none and it has no simdgroup
-/// operation, whose class its family raises later.
-pub fn lockstep_class(cx: &mut SelectCx<'_>) {
-    if !cx.families.barrier.lockstep_simdgroup {
-        return;
-    }
-    cx.families.barrier.rows_only =
-        cx.simd == SimdClass::None && !cx.families.simd.groups && cx.entry.lockstep.rows;
-    cx.simd = with_simdgroup_barrier(cx.simd);
+    /// A `seq_cst` fence adds to the device's fence word ([`total_order`]): the function reads
+    /// `PushField::ZeroAddress`.
+    pub fence_word: bool,
 }
 
 /// Complete the barrier family's plan: a kernel with derivatives depends on a local size that is
@@ -344,22 +288,11 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<BarrierS
                 ..
             },
         ) => {
-            let origin = match (cx.entry.lockstep.inserted(at), cx.entry.lockstep.emulated) {
-                (false, _) => Origin::Program,
-                (true, false) => Origin::Lockstep,
-                (true, true) => Origin::LockstepEmulated,
-            };
             let order = s
                 .barrier_order()
                 .ok_or_else(|| cx.invariant("a barrier without its order"))?;
             let flags = stage_flags(cx.stage, *flags);
-            let mut s = select_barrier(cx, (id, origin), (flags, order), (*scope, *memory))?;
-            if let BarrierStrategy::Barrier(b) = &mut s {
-                b.rows = origin == Origin::Lockstep
-                    && b.scope == Scope::Workgroup
-                    && cx.entry.lockstep.orders_across_rows(at);
-            }
-            Ok(s)
+            select_barrier(cx, id, (flags, order), (*scope, *memory))
         }
         AirIntrinsic::Sync(Sync::Fence {
             flags,
@@ -375,18 +308,13 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<BarrierS
 /// at `order`.
 fn select_barrier(
     cx: &mut SelectCx<'_>,
-    (id, origin): (ValueId, Origin),
+    id: ValueId,
     (flags, order): (MemFlags, AirOrder),
     (scope, memory): (ThreadScope, ThreadScope),
 ) -> Result<BarrierStrategy, Error> {
     let scope = match scope {
         ThreadScope::Threadgroup if cx.stage.has_workgroup() => Scope::Workgroup,
         ThreadScope::Threadgroup => return Err(tile_shading()),
-        // An inserted barrier's class is taken after selection ([`lockstep_class`]).
-        ThreadScope::Simdgroup if origin != Origin::Program => {
-            cx.families.barrier.lockstep_simdgroup = true;
-            Scope::Subgroup
-        }
         ThreadScope::Simdgroup => {
             cx.simd = with_simdgroup_barrier(cx.simd);
             Scope::Subgroup
@@ -419,31 +347,25 @@ fn select_barrier(
             }
         }
     };
-    // A program's `seq_cst` barrier ordering memory past its threadgroup is also a sequentially
-    // consistent fence there; within its execution scope the barrier itself orders every
-    // participant.
-    let seq_cst = origin == Origin::Program
-        && air_order == AirOrder::SeqCst
-        && memory == Scope::Device
-        && order != MemoryOrder::Relaxed;
+    // A `seq_cst` barrier ordering memory past its threadgroup is also a sequentially consistent
+    // fence there, which adds to the device's fence word ([`total_order`]); within its execution
+    // scope the barrier itself orders every participant, so one ordering memory no further adds
+    // nothing.
+    let seq_cst =
+        air_order == AirOrder::SeqCst && memory == Scope::Device && order != MemoryOrder::Relaxed;
     if seq_cst {
-        require_seq_cst(cx)?;
+        total_order(cx);
     }
     cx.tangled.insert(id);
     if scope == Scope::Workgroup {
         cx.families.barrier.threadgroup.insert(id);
-        if origin != Origin::Program {
-            cx.families.barrier.uniform_placed.insert(id);
-        }
     }
     Ok(BarrierStrategy::Barrier(Barrier {
         scope,
         memory,
         flags,
         order,
-        origin,
-        rows: false,
-        seq_cst,
+        total: seq_cst,
     }))
 }
 
@@ -473,71 +395,45 @@ fn select_fence(
         crate::lower::sync::memory_model::note_device_scope(cx);
     }
     if seq_cst {
-        require_seq_cst(cx)?;
+        total_order(cx);
     }
     Ok(BarrierStrategy::Fence(Fence {
         scope,
         flags,
         order,
-        seq_cst,
+        total: seq_cst,
     }))
 }
 
-/// The words [`seq_cst_order`] adds: the status word's address and the atomic, with its
-/// constants.
-pub const SEQ_CST_WORDS: u32 = 48;
+/// The words an add to the device's fence word takes ([`add_to_fence_word`]): the zero range's
+/// address, the offset and the sum, the word's place, and the add with its constants.
+pub(crate) const TOTAL_ORDER_WORDS: u32 = 40;
 
-/// The words a guarded barrier ([`Barrier::rows`]) adds: the local-size test
-/// (`dispatch::KernelDecl::rows_may_split`), its constants, and the selection around the barrier.
-pub const ROWS_GUARD_WORDS: u32 = 40;
-
-/// The form a sequentially consistent fence is refused as under the identity domains
-/// ([`require_seq_cst`]).
-pub(crate) const SEQ_CST_FORM: &str = "a sequentially consistent fence";
-
-/// What a sequentially consistent fence needs ([`seq_cst_order`]): the command buffer's
-/// `ExecutionStatus` word (`absent::state_status`), and the stage's atomics; a device without them
-/// refuses the fence as `SeqCstFence`, naming what it needs. The identity domains reach no such
-/// word: under them the fence is refused as `IdentityDomains`, not implemented, naming
-/// [`SEQ_CST_FORM`].
-pub fn require_seq_cst(cx: &mut SelectCx<'_>) -> Result<(), Error> {
-    use crate::lower::access::absent::{state_status, status_short, StatusBinding, StatusShort};
-    if crate::lower::access::identity(cx.profile) {
-        return Err(Unsupported::not_implemented(Feature::IdentityDomains)
-            .naming(DiagName::new(SEQ_CST_FORM))
-            .into());
-    }
-    if let Some(StatusShort::Stores(f)) = status_short(cx) {
-        return Err(Unsupported::needs(Feature::SeqCstFence, Capability::Feature(f)).into());
-    }
-    state_status(cx, StatusBinding::Required);
-    Ok(())
+/// A sequentially consistent fence's total order (the module docs): its add goes to the device's
+/// fence word, which the function reaches past `PushField::ZeroAddress` at `Device` scope.
+pub fn total_order(cx: &mut SelectCx<'_>) {
+    // Under the Vulkan memory model a `Device`-scope atomic needs `vulkanMemoryModelDeviceScope`.
+    crate::lower::sync::memory_model::note_device_scope(cx);
+    cx.push.insert(PushField::ZeroAddress);
+    cx.families.barrier.fence_word = true;
 }
 
-/// Order a sequentially consistent fence of `flags`' memories at `scope` with every other such
-/// fence of the command buffer, after the fence's own barrier: an acquire-release increment of
-/// the command buffer's `StatusWord::SeqCstFences` at `scope`, whose semantics are the fence's.
-/// Vulkan has no sequentially consistent order (its memory model reads `SequentiallyConsistent`
-/// as `AcquireRelease`), and an acquire-release fence lets two threads that each store and then
-/// load the other's word both read the old values (store buffering), which Metal's `seq_cst`
-/// fence forbids (none in 13.1 M pairs on an M3, where a relaxed pair showed 2,684).
-/// The increments of one word are totally ordered, and each reads the one before it, so of two
-/// such fences the later synchronizes with the earlier: what preceded the earlier fence happens
-/// before what follows the later one.
-pub fn seq_cst_order(
+/// Add 1 to the device's fence word, [`SEQ_CST_FENCE_WORD`] bytes past `PushField::ZeroAddress`,
+/// at `Device` scope with semantics `sem`, its fence's (the module docs' total order). The old
+/// value is not read.
+pub fn add_to_fence_word(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    scope: Scope,
-    flags: MemFlags,
+    sem: Semantics,
 ) -> BResult<()> {
-    let word = crate::lower::access::absent::status_word(
-        cx,
-        fb,
-        crate::bind::status::StatusWord::SeqCstFences,
-    )?;
-    let sem = semantics(flags, MemoryOrder::AcquireRelease, memory_model(cx.plan));
-    let one = crate::memory::leaf::k32(fb, 1)?;
-    fb.atomic(crate::spirv::ir::AtomicOp::IAdd, word, scope, sem, one)?;
+    let zero = cx.push_field(fb, PushField::ZeroAddress)?;
+    let offset = crate::lower::access::psb::k64(fb, SEQ_CST_FENCE_WORD)?;
+    let address = fb.binary(BinOp::IAdd, zero, offset)?;
+    let u32_ = fb.uint_ty(32)?;
+    let word = fb.device_place(address, u32_)?;
+    let one = fb.u32_const(1)?;
+    let one = fb.module().const_value(one)?;
+    fb.atomic(AtomicOp::IAdd, word, Scope::Device, sem, one)?;
     Ok(())
 }
 
@@ -635,37 +531,20 @@ pub fn emit(
             let sem = semantics(b.flags, b.order, model);
             let scope = simdgroup_scope(cx.plan, b.scope);
             let memory = simdgroup_scope(cx.plan, b.memory);
-            // A barrier of pairs that meet only across rows runs where a simdgroup may span two;
-            // in a predicated walk, or a thread layout other than the local size's rows, always.
-            let guard = match (
-                b.rows && cx.plan.families.simd.predication.is_none(),
-                cx.decl.families.dispatch.kernel.as_ref(),
-            ) {
-                (true, Some(k)) => k.rows_may_split(fb)?,
-                _ => None,
-            };
-            match guard {
-                Some(split) => {
-                    let then: ArmFn<'_, ()> = Box::new(move |fb, _| {
-                        fb.control_barrier(scope, memory, sem)?;
-                        Ok(ArmEnd::FallThrough(Vec::new()))
-                    });
-                    fb.if_(&mut (), split, then, None)?;
-                }
-                None => fb.control_barrier(scope, memory, sem)?,
+            fb.control_barrier(scope, memory, sem)?;
+            if b.total {
+                add_to_fence_word(cx, fb, sem)?;
             }
-            match b.seq_cst {
-                true => seq_cst_order(cx, fb, memory, b.flags),
-                false => Ok(()),
-            }
+            Ok(())
         }
         BarrierStrategy::Fence(f) => {
             let scope = simdgroup_scope(cx.plan, f.scope);
-            fb.memory_barrier(scope, semantics(f.flags, f.order, model))?;
-            match f.seq_cst {
-                true => seq_cst_order(cx, fb, scope, f.flags),
-                false => Ok(()),
+            let sem = semantics(f.flags, f.order, model);
+            fb.memory_barrier(scope, sem)?;
+            if f.total {
+                add_to_fence_word(cx, fb, sem)?;
             }
+            Ok(())
         }
         BarrierStrategy::NoFence => Ok(()),
         BarrierStrategy::Derivative(d) => {
