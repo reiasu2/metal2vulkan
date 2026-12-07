@@ -20,6 +20,10 @@
 //!   (`sp_into_slot`, generated), through a pointer loaded from memory (`sp_through_loaded`), and
 //!   into a thread cell whose bytes are read at an offset only the run knows, an open cell
 //!   (`sp_open_cell`): each passes L3 and stores Metal's address on the CPU interpreter.
+//! - A null pointer loaded from memory, and its members up to 64 KiB past it, reach no byte near
+//!   address 0: `ab_address` at a `gpuAddress` of 8 reads zeros at the zero range,
+//!   `sp_through_loaded` through a loaded pointer of 0 writes nothing, and `at_through_loaded`'s
+//!   atomic through it runs nothing and answers 0.
 //! - A thread's array of slot pointers read and written at run-time indices
 //!   (`engine/kernel_buffer_pointer_arrays`) is a closed cell, its address carried by value in an
 //!   `array_ref` or the array zero-filled beside those accesses: each element is its slot
@@ -435,6 +439,222 @@ fn a_slot_pointer_stored_through_a_loaded_pointer_or_into_an_open_cell_is_its_me
         }
     }
 }
+
+/// Where the interpreter holds the zero range in [`a_loaded_null_pointer_and_its_members_read_zeros_and_write_nothing`]:
+/// 16 bytes of zeros.
+const ZERO_MAPPED: u64 = 0x6_0000_0000;
+
+/// `push` with its zero range's field (`PushField::ZeroAddress`), where `plan` pushes one, at
+/// [`ZERO_MAPPED`].
+fn with_zero_mapped(plan: &Plan, mut push: Vec<u8>) -> Vec<u8> {
+    for f in &plan.push.fields {
+        if let (PushField::ZeroAddress, PushLoc::Push { offset }) = (f.field, f.loc) {
+            let o = offset as usize;
+            push[o..o + 8].copy_from_slice(&ZERO_MAPPED.to_le_bytes());
+        }
+    }
+    push
+}
+
+/// A null pointer loaded from memory, and its members up to 64 KiB past it
+/// (`lower::access::dynamic::NULL_FLOOR`), reach no byte near address 0: `ab_address` reads the
+/// words at a `gpuAddress` of 8, a member of a null pointer, as zeros, which it reads at the zero
+/// range, `sp_through_loaded` stores through a loaded pointer of 0 and writes nothing, and
+/// `at_through_loaded`'s atomic add through a loaded pointer of 0 runs nothing and answers 0. No
+/// buffer lies below 64 KiB, so a load, a store or an atomic there traps the interpreter.
+#[test]
+fn a_loaded_null_pointer_and_its_members_read_zeros_and_write_nothing() {
+    let Some(bc) = assemble("ab_pointers") else {
+        return;
+    };
+    let stored = match llvm_assemble_text(STORED_SLOT_POINTERS) {
+        Ok(bc) => bc,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(e) => panic!("stored slot pointers: {e:?}"),
+    };
+    let atomic = llvm_assemble_text(ATOMIC_THROUGH_LOADED)
+        .unwrap_or_else(|e| panic!("atomic through a loaded pointer: {e:?}"));
+    let zeros = [0u8; 16];
+    let held = addresses(&[8]);
+    // One spare word past the output's end, which the kernel must not write.
+    let out = vec![0xEE; 4 * THREADS + 4];
+    let mut want = vec![0u8; 4 * THREADS];
+    want.extend_from_slice(&[0xEE; 4]);
+    let holder = addresses(&[0]);
+    let buf = vec![0x5A; 4 * (THREADS + 1)];
+    let profiles = identity_profiles();
+    assert!(
+        !profiles.is_empty(),
+        "no profile the identity domains derive"
+    );
+    for (stem, p) in profiles {
+        let (plan, module) = compiled(&bc, ("ab_address", true), &stem, &p);
+        let slots = [(SLOT0, 0, held.len()), (SLOT1, 0, out.len())];
+        let res = Resources {
+            push: with_zero_mapped(&plan, push(&plan, &stem, &slots)),
+            buffers: buffers(&[(SLOT0, &held), (SLOT1, &out), (ZERO_MAPPED, &zeros)]),
+            spec: spec(),
+        };
+        let got =
+            run(&module, &config(), res).unwrap_or_else(|e| panic!("{stem}: ab_address: {e}"));
+        assert_eq!(got.buffers[1], want, "{stem}: ab_address: out");
+        assert_eq!(got.buffers[2], zeros, "{stem}: ab_address: the zero range");
+        let (plan, module) = compiled(&stored, ("sp_through_loaded", true), &stem, &p);
+        let slots = [(SLOT0, 0, holder.len()), (SLOT1, 0, buf.len())];
+        let res = Resources {
+            push: with_zero_mapped(&plan, push(&plan, &stem, &slots)),
+            buffers: buffers(&[(SLOT0, &holder), (SLOT1, &buf), (ZERO_MAPPED, &zeros)]),
+            spec: spec(),
+        };
+        let got = (run(&module, &config(), res))
+            .unwrap_or_else(|e| panic!("{stem}: sp_through_loaded: {e}"));
+        assert_eq!(
+            (&got.buffers[0], &got.buffers[1], &got.buffers[2][..]),
+            (&holder, &buf, &zeros[..]),
+            "{stem}: sp_through_loaded writes nothing"
+        );
+        let (plan, module) = compiled(&atomic, ("at_through_loaded", true), &stem, &p);
+        let slots = [(SLOT0, 0, holder.len()), (SLOT1, 0, out.len())];
+        let res = Resources {
+            push: with_zero_mapped(&plan, push(&plan, &stem, &slots)),
+            buffers: buffers(&[(SLOT0, &holder), (SLOT1, &out), (ZERO_MAPPED, &zeros)]),
+            spec: spec(),
+        };
+        let got = (run(&module, &config(), res))
+            .unwrap_or_else(|e| panic!("{stem}: at_through_loaded: {e}"));
+        assert_eq!(got.buffers[1], want, "{stem}: at_through_loaded: out");
+        assert_eq!(
+            got.buffers[2], zeros,
+            "{stem}: at_through_loaded: the zero range"
+        );
+    }
+}
+
+/// A kernel that reaches its two buffers through its slots alone and loads no pointer from memory:
+/// thread `i` stores `src[i] + src[i + 1]` at `dst[i]` (`slots_only`).
+const SLOTS_ONLY: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @slots_only(ptr addrspace(1) noundef "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, i32 noundef %i) {
+  %z = zext i32 %i to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %z
+  %v = load i32, ptr addrspace(1) %p, align 4
+  %n = add nuw nsw i64 %z, 1
+  %q = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %n
+  %w = load i32, ptr addrspace(1) %q, align 4
+  %s = add i32 %v, %w
+  %o = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %z
+  store i32 %s, ptr addrspace(1) %o, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!6}
+!air.language_version = !{!7}
+!0 = !{ptr @slots_only, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"src"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"dst"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!6 = !{i32 2, i32 8, i32 0}
+!7 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+/// The null floor's compares in serialized module `words`: each `OpUGreaterThanEqual` against a
+/// 64-bit constant of `lower::access::dynamic::NULL_FLOOR`.
+fn floor_compares(words: &[u32]) -> usize {
+    use super::engine_identity_contain::insts;
+    use crate::lower::access::dynamic::NULL_FLOOR;
+    const CONSTANT: u32 = 43;
+    const UGREATER_THAN_EQUAL: u32 = 174;
+    let floor = [NULL_FLOOR as u32, (NULL_FLOOR >> 32) as u32];
+    let floors: Vec<u32> = insts(words)
+        .filter(|(op, i)| *op == CONSTANT && i.len() == 5 && i[3..] == floor)
+        .map(|(_, i)| i[2])
+        .collect();
+    insts(words)
+        .filter(|(op, i)| *op == UGREATER_THAN_EQUAL && floors.contains(&i[4]))
+        .count()
+}
+
+/// The null floor (`lower::access::dynamic::NULL_FLOOR`) is a cost of a function that dereferences
+/// a pointer loaded from memory alone. On every committed profile the identity domains derive, at
+/// its buffers' device addresses and, where the profile binds a kernel's buffers, through set 0's
+/// views, `slots_only`, which loads no pointer, plans no dereference of one and carries no compare
+/// against the floor; bound, it pushes no zero range's address (`PushField::ZeroAddress`) either.
+/// `ab_address`, which reads through an address it loads, takes the floor's compare.
+#[test]
+fn a_kernel_that_loads_no_pointer_carries_no_null_floor() {
+    let Some(loaded) = assemble("ab_pointers") else {
+        return;
+    };
+    let slots_only =
+        llvm_assemble_text(SLOTS_ONLY).unwrap_or_else(|e| panic!("a kernel of slots alone: {e:?}"));
+    let bound = (bound_identity_profiles().into_iter()).filter(|(_, p)| p.binds_kernel_buffers());
+    let forms = (identity_profiles()
+        .into_iter()
+        .map(|(stem, p)| (stem, p, false)))
+    .chain(bound.map(|(stem, p)| (stem, p, true)));
+    let mut seen = [0; 2];
+    for (stem, p, bound) in forms {
+        let what = format!("{stem} (bound: {bound})");
+        let (a, plan, _) = compile_kept(&slots_only, "slots_only", &p)
+            .unwrap_or_else(|e| panic!("{what}: slots_only: {e}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: slots_only: L3: {e}"));
+        assert!(
+            !plan.families.access.dynamic.derefs,
+            "{what}: slots_only plans a dereference of a loaded pointer"
+        );
+        assert_eq!(floor_compares(&a.module.words), 0, "{what}: slots_only");
+        if bound {
+            assert!(
+                !(plan.push.fields.iter()).any(|f| f.field == PushField::ZeroAddress),
+                "{what}: slots_only pushes the zero range's address"
+            );
+        } else {
+            let (a, plan, _) = compile_kept(&loaded, "ab_address", &p)
+                .unwrap_or_else(|e| panic!("{what}: ab_address: {e}"));
+            assert!(plan.families.access.dynamic.derefs, "{what}: ab_address");
+            assert!(floor_compares(&a.module.words) > 0, "{what}: ab_address");
+        }
+        seen[usize::from(bound)] += 1;
+    }
+    assert!(seen.iter().all(|&n| n > 0), "profiles by form: {seen:?}");
+}
+
+/// A kernel whose thread `i` adds 1 to the `i`th word past the pointer its first slot holds and
+/// stores the word's old value at `out[i]` (`at_through_loaded`).
+const ATOMIC_THROUGH_LOADED: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+declare i32 @air.atomic.global.add.u.i32(ptr addrspace(1), i32, i32, i32, i1)
+
+define void @at_through_loaded(ptr addrspace(1) noundef %holder, ptr addrspace(1) noundef %out, i32 noundef %i) {
+  %words = load ptr addrspace(1), ptr addrspace(1) %holder, align 8
+  %z = zext i32 %i to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %words, i64 %z
+  %old = call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %p, i32 1, i32 0, i32 2, i1 true)
+  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %z
+  store i32 %old, ptr addrspace(1) %o, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!6}
+!air.language_version = !{!7}
+!0 = !{ptr @at_through_loaded, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"uint**", !"air.arg_name", !"holder"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!6 = !{i32 2, i32 8, i32 0}
+!7 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
 
 /// Where the interpreter holds the five slots of a `kernel_buffer_pointer_arrays` kernel.
 const ARRAY_SLOTS: [u64; 5] = [

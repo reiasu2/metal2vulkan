@@ -27,12 +27,13 @@ use crate::cache::VariantKey;
 use crate::device::requirements::{Requirements, VkExtension, VkFeature, VkLimit};
 use crate::device::{mechanism, Device, DeviceProfile};
 use crate::error::{
-    ComputePipelineProblem, DescriptorError, Error, Feature, InternalError, InternalKind,
-    MeshPipelineProblem, MetalAnswer, RuntimeInput, Unsupported,
+    Attachment, ComputePipelineProblem, DescriptorError, Error, Feature, InternalError,
+    InternalKind, MeshPipelineProblem, MetalAnswer, RuntimeInput, Unsupported,
 };
 use crate::library::{CompiledFunction, FunctionArtifact, FunctionCompileKey};
 use crate::lower::select::LowerInputs;
 use crate::lower::simd::workgroup::arena_bytes;
+use crate::metal::PixelFormat;
 use crate::pipeline::artifact::{
     ComputePipeline, ComputePipelineMetalInfo, PrecisionNote, RenderPipeline, RuntimeDependency,
     StageModule,
@@ -41,11 +42,12 @@ use crate::pipeline::compile::key::{function_key, pipeline_key, queried_render_d
 use crate::pipeline::compile::{
     compile_stage, compile_stage_from, dynamic_order, guarded, kernel_observes_partition,
     linked_keys, primitive_id_varying_on, reads_primitive_id_varying, stage_inputs,
-    vertex_push_end, FragmentPass, InputsFrom, RawIndices, StageEntries, NO_PRIMITIVE_VARYINGS,
+    vertex_push_end, widened_varyings, FragmentPass, InputsFrom, RawIndices, StageEntries,
+    NO_PRIMITIVE_VARYINGS, NO_WIDENED_VARYINGS,
 };
 use crate::pipeline::descriptor::{
-    ComputePipelineDescriptor, FunctionDescriptor, MeshPipelineDescriptor,
-    RenderPipelineDescriptor, StageSource, TileRenderPipelineDescriptor,
+    ColorAttachmentDescriptor, ComputePipelineDescriptor, FunctionDescriptor,
+    MeshPipelineDescriptor, RenderPipelineDescriptor, StageSource, TileRenderPipelineDescriptor,
 };
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::graphics::GraphicsState;
@@ -360,6 +362,9 @@ impl Device {
                 )?,
                 false => false,
             };
+            // The varyings the vertex function writes narrower than the fragment function reads
+            // them, which it declares wider (`render_pipeline`).
+            let widened = widened_for(d, entries, &mut Meter::new(b))?;
             let from = || {
                 InputsFrom::Vertex(
                     d.vertex_descriptor.as_ref(),
@@ -367,6 +372,7 @@ impl Device {
                     d.max_vertex_call_stack_depth,
                     primitive_id,
                     d.support_indirect_command_buffers,
+                    &widened,
                 )
             };
             let (vertex, vertex_inputs, written, varyings, uniform, push_end) = match &d.vertex {
@@ -464,7 +470,11 @@ impl Device {
         d: &RenderPipelineDescriptor,
         b: &Budget,
     ) -> Result<RenderPipeline, Error> {
-        guarded(|| self.render_pipeline(d, &VariantKey::new(), &mut Meter::new(b)))
+        guarded(|| self.render_pipeline(d, &VariantKey::new(), &mut Meter::new(b))).map_err(|e| {
+            e.naming_attachment_format(|a| {
+                attachment_format(&d.color_attachments, d.depth_format, d.stencil_format, a)
+            })
+        })
     }
 
     /// Compile the mesh render pipeline `d` under budget `b`: its object function (when it has one)
@@ -474,17 +484,26 @@ impl Device {
     /// its raw render target slice and viewport indices and the pipeline's attachments, as a
     /// render pipeline's. The
     /// result is a [`RenderPipeline`] whose stages are the object stage (`TASK_EXT`), the mesh
-    /// stage (`MESH_EXT`) and the fragment stage: it has no vertex input and no input assembly (its
+    /// stage (`MESH_EXT`) and the fragment stage, a pipeline without an object function's first
+    /// stage the launcher link adds in its place (a task stage of one invocation that emits the
+    /// grid whose counts its draw's `PushField::GroupCountsAddress` points at, within Metal's and
+    /// the device's mesh limits; `link::mesh::Launcher`): it has no vertex input and no input assembly (its
     /// `GraphicsState::topology` is unused), and Metal's draws of it are `drawMeshThreadgroups` and
-    /// `drawMeshThreads`. A device without `VK_EXT_mesh_shader` and `meshShader` (and `taskShader`
-    /// for an object function) refuses it (`Unsupported{MeshShading}`). A `Compiled` stage must
+    /// `drawMeshThreads`. A device without `VK_EXT_mesh_shader`, `taskShader`, `meshShader` and
+    /// `multiDrawIndirect`, all enabled together, refuses it, with or
+    /// without an object function (`Unsupported{MeshShading}` naming the missing ones). A `Compiled`
+    /// stage must
     /// have been compiled under the same inputs and Metal's call stack depth of 1.
     pub fn compile_mesh_pipeline(
         &self,
         d: &MeshPipelineDescriptor,
         b: &Budget,
     ) -> Result<RenderPipeline, Error> {
-        guarded(|| self.mesh_pipeline(d, &VariantKey::new(), &mut Meter::new(b)))
+        guarded(|| self.mesh_pipeline(d, &VariantKey::new(), &mut Meter::new(b))).map_err(|e| {
+            e.naming_attachment_format(|a| {
+                attachment_format(&d.color_attachments, d.depth_format, d.stencil_format, a)
+            })
+        })
     }
 
     /// [`Device::compile_mesh_pipeline`] of `d` under the variant `v` (`VariantKey::new()` there),
@@ -506,10 +525,7 @@ impl Device {
         let payload_length = d.payload_memory_length.filter(|&bytes| bytes > 0);
         let object = match &d.object {
             Some(o) => {
-                // An object function on a device that folds its grids runs any object grid in
-                // pieces within the task stage's limits (`bind::mesh_arguments`).
                 let mut inputs = v.lowering_inputs(Stage::Object);
-                inputs.folded_groups = crate::lower::mesh::folds_object_grids(p);
                 inputs.object_payload = payload_length;
                 Some(self.stage(o, InputsFrom::Given(&inputs), m)?)
             }
@@ -565,7 +581,7 @@ impl Device {
         }
         let artifacts: Vec<&FunctionArtifact> = compiled.iter().map(|c| c.artifact()).collect();
         let linked = link(&artifacts, &LinkInputs::mesh(d), p)?;
-        let mut stages = Vec::with_capacity(compiled.len());
+        let mut stages = Vec::with_capacity(compiled.len() + 1);
         for (i, c) in compiled.iter().enumerate() {
             stages.push(stage_module(c, &linked, i)?);
         }
@@ -579,8 +595,24 @@ impl Device {
         {
             requirements = p.union_requirements(&requirements, &a.requirements);
         }
+        // A pipeline without an object function draws through its launcher, the first stage.
+        if let Some(launcher) = &linked.launcher {
+            let (module, r) = launcher.stage(&linked, p, m)?;
+            requirements = p.union_requirements(&requirements, &r);
+            stages.insert(0, module);
+        }
         let dependencies = dependencies(&artifacts, self);
-        let (graphics, requirements) = graphics_requirements(requirements, &linked, &artifacts, p)?;
+        let (mut graphics, requirements) =
+            graphics_requirements(requirements, &linked, &artifacts, p)?;
+        graphics.max_total_threads_per_object_threadgroup = object.as_ref().map(|o| {
+            let required = d.required_threads_per_object_threadgroup;
+            stated_threads(required, d.max_total_threads_per_object_threadgroup, o)
+        });
+        graphics.max_total_threads_per_mesh_threadgroup = Some(stated_threads(
+            d.required_threads_per_mesh_threadgroup,
+            d.max_total_threads_per_mesh_threadgroup,
+            &mesh,
+        ));
         let profile = self.profile_fingerprint();
         Ok(RenderPipeline {
             key: pipeline_key(
@@ -787,7 +819,7 @@ impl Device {
             )?,
             None => false,
         };
-        let vertex = self.stage(
+        let mut vertex = self.stage(
             &d.vertex,
             InputsFrom::Vertex(
                 d.vertex_descriptor.as_ref(),
@@ -795,9 +827,36 @@ impl Device {
                 d.max_vertex_call_stack_depth,
                 primitive_id,
                 d.support_indirect_command_buffers,
+                &NO_WIDENED_VARYINGS,
             ),
             m,
         )?;
+        // Behind a vertex function whose module states `agx.allow_mismatched_component_counts`
+        // as 1, the varyings it writes narrower than the fragment function reads them, which it
+        // compiles again declaring wider (`LoweringInputs::widened_varyings`), decided from the
+        // two entries alone.
+        if vertex.artifact().interface.io.mismatched_component_counts {
+            let own;
+            let e = match &entries {
+                Some(e) => e,
+                None => {
+                    own = StageEntries::new();
+                    &own
+                }
+            };
+            let widened = widened_for(d, e, m)?;
+            if !widened.is_empty() {
+                let inputs = InputsFrom::Vertex(
+                    d.vertex_descriptor.as_ref(),
+                    v,
+                    d.max_vertex_call_stack_depth,
+                    primitive_id,
+                    d.support_indirect_command_buffers,
+                    &widened,
+                );
+                vertex = self.stage(&d.vertex, inputs, m)?;
+            }
+        }
         check_call_stack(vertex.artifact(), d.max_vertex_call_stack_depth)?;
         // On the floor the fragment function's push fields follow the vertex function's.
         let base = vertex.fragment_push_base();
@@ -1000,6 +1059,24 @@ impl Device {
             support_indirect_command_buffers: icb,
             metal_max_total_threads_per_threadgroup: metal,
         }
+    }
+}
+
+/// The pixel format of attachment `a` of a render or mesh pipeline of `colors`, `depth` and
+/// `stencil`: what a refusal tied to it names ([`Unsupported::naming_attachment_format`]).
+fn attachment_format(
+    colors: &[Option<ColorAttachmentDescriptor>],
+    depth: Option<PixelFormat>,
+    stencil: Option<PixelFormat>,
+    a: Attachment,
+) -> Option<PixelFormat> {
+    match a {
+        Attachment::Color(index) => (colors.get(index as usize))
+            .and_then(Option::as_ref)
+            .map(|c| c.pixel_format),
+        Attachment::Depth => depth,
+        Attachment::Stencil => stencil,
+        _ => None,
     }
 }
 
@@ -1366,6 +1443,23 @@ fn check_function_maxima(
     Ok(())
 }
 
+/// A mesh render pipeline stage's thread maximum by Metal's rule, before any device limit
+/// (`GraphicsState::max_total_threads_per_object_threadgroup`): the threads of the descriptor's
+/// `required` size where it states one, else its `max` where it states one, else function `f`'s
+/// `[[max_total_threads_per_threadgroup(n)]]`, else [`METAL_MAX_THREADS`]. Measured on an M3 Max
+/// under macOS 27.0.1, each a first compile (the conformance probe `mesh_pipeline_limits.m`):
+/// `plain`, which states none, answers 1024 for both stages; a required size answers its threads,
+/// below a function's maximum too (`required-object-32-attribute-64` answers 32); a maximum or an
+/// attribute answers itself. Where a maximum is stated beside another it agrees with it or Metal
+/// refuses the descriptor ([`check_mesh_fields`], [`check_function_maxima`]). A required size is
+/// within [`METAL_MAX_THREADS`] threads, so its product is a `u32`.
+fn stated_threads(required: Option<[u32; 3]>, max: Option<u32>, f: &CompiledFunction) -> u32 {
+    (required_size(required).map(|axes| axes.iter().product()))
+        .or(max.filter(|&max| max > 0))
+        .or(f.artifact().kernel.max_total_threads.filter(|&n| n > 0))
+        .unwrap_or(METAL_MAX_THREADS)
+}
+
 /// The widest and tallest tile threadgroup (`bind::dispatch::TILE_THREADGROUP_SIDE`).
 const TILE_MAX_SIDE: u32 = crate::bind::dispatch::TILE_THREADGROUP_SIDE;
 
@@ -1574,11 +1668,35 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
         strategies: a.strategies.clone(),
         rounded_colors,
         own_pixel_textures: a.interface.own_pixel_textures.clone(),
+        in_place_colors: a.interface.in_place_colors.clone(),
+        in_place_textures: a.interface.in_place_textures.clone(),
         private_bytes: a.interface.private_bytes,
         // Link resolves the module's symbols and adds no instruction, so the function's own
         // counts are the stage's.
         stats: a.stats,
     })
+}
+
+/// The `LoweringInputs::widened_varyings` of render pipeline `d`'s vertex stage: from its
+/// `Function` vertex and fragment stages' specialized entries, which `entries` holds or makes now
+/// ([`widened_varyings`]); none behind a `Compiled` stage on either side, whose entry is not at
+/// hand, so link answers such a pair `Unsupported{UnmatchedVarying, NotImplemented}`.
+fn widened_for(
+    d: &RenderPipelineDescriptor,
+    entries: &StageEntries,
+    m: &mut Meter,
+) -> Result<std::collections::BTreeMap<VaryingKey, u8>, Error> {
+    let (StageSource::Function(vertex), Some(StageSource::Function(fragment))) =
+        (&d.vertex, &d.fragment)
+    else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let vertex = entries.specialized(vertex, d.max_vertex_call_stack_depth, false, m)?;
+    if !vertex.spec.ep.mismatched_component_counts {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let fragment = entries.specialized(fragment, d.max_fragment_call_stack_depth, false, m)?;
+    Ok(widened_varyings(&vertex.spec, &fragment.spec))
 }
 
 /// The user varyings `a` writes when it is a vertex function, or a mesh function's per-vertex
@@ -1646,14 +1764,17 @@ fn primitive_varyings_written(a: &FunctionArtifact) -> std::collections::BTreeSe
 }
 
 /// The mesh descriptor fields the artifact's key holds: its fixed-function state, as a render
-/// pipeline's ([`render_fields`]), and its thread and grid maxima.
+/// pipeline's ([`render_fields`]), its thread and grid maxima, and its required threadgroup
+/// sizes, whose threads its stated maxima are (`stated_threads`).
 fn mesh_fields(d: &MeshPipelineDescriptor) -> String {
     format!(
-        "{:?} {:?} {:?} {:?}",
+        "{:?} {:?} {:?} {:?} {:?} {:?}",
         RenderLinkInputs::from(d),
         d.max_total_threads_per_object_threadgroup,
         d.max_total_threads_per_mesh_threadgroup,
-        d.max_total_threadgroups_per_mesh_grid
+        d.max_total_threadgroups_per_mesh_grid,
+        required_size(d.required_threads_per_object_threadgroup),
+        required_size(d.required_threads_per_mesh_threadgroup),
     )
 }
 

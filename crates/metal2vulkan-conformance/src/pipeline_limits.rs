@@ -38,6 +38,7 @@
 //! for both (docs/API.md, accepted differences): such a state's two object-stage getters are not
 //! read.
 
+use crate::case::{field, Field};
 use crate::pipeline_facts::size;
 use crate::transcript::{Node, NodeName, Observed, Value};
 
@@ -165,8 +166,9 @@ pub struct MeshStateLimits {
     pub required_threads_per_object_threadgroup: [u64; 3],
     /// `requiredThreadsPerMeshThreadgroup`.
     pub required_threads_per_mesh_threadgroup: [u64; 3],
-    /// `maxTotalThreadsPerThreadgroup`, which a drawing state answers 0 for.
-    pub max_total_threads_per_threadgroup: u64,
+    /// `maxTotalThreadsPerThreadgroup`, a tile threadgroup's, which a drawing state answers 0
+    /// for: a [`Field`] a side without tile render states refuses alone.
+    pub max_total_threads_per_threadgroup: Field<u64>,
 }
 
 /// What a made compute pipeline state answers of its limit.
@@ -192,48 +194,58 @@ fn optional(held: Option<u64>) -> Value {
     }
 }
 
+impl MeshStateLimits {
+    /// The made state's answers as sites under `node`, the creation's.
+    fn with_sites(&self, node: Node) -> Node {
+        let value = Observed::value;
+        node.with(Node::leaf(
+            "max_total_threads_per_object_threadgroup",
+            value(optional(self.max_total_threads_per_object_threadgroup)),
+        ))
+        .with(Node::leaf(
+            "max_total_threads_per_mesh_threadgroup",
+            value(Value::Uint(self.max_total_threads_per_mesh_threadgroup)),
+        ))
+        .with(Node::leaf(
+            "object_thread_execution_width",
+            value(optional(self.object_thread_execution_width)),
+        ))
+        .with(Node::leaf(
+            "mesh_thread_execution_width",
+            value(Value::Uint(self.mesh_thread_execution_width)),
+        ))
+        .with(Node::leaf(
+            "max_total_threadgroups_per_mesh_grid",
+            value(Value::Uint(self.max_total_threadgroups_per_mesh_grid)),
+        ))
+        .with(Node::leaf(
+            "required_threads_per_object_threadgroup",
+            value(size(&self.required_threads_per_object_threadgroup)),
+        ))
+        .with(Node::leaf(
+            "required_threads_per_mesh_threadgroup",
+            value(size(&self.required_threads_per_mesh_threadgroup)),
+        ))
+        .with(Node::leaf(
+            "max_total_threads_per_threadgroup",
+            field(&self.max_total_threads_per_threadgroup, |threads| {
+                Value::Uint(*threads)
+            }),
+        ))
+    }
+}
+
 impl Creation<MeshStateLimits> {
     /// The answer as the sites a case emits under one node, so both sides emit one shape.
     pub fn node(&self, name: impl Into<NodeName>) -> Node {
-        let value = Observed::value;
-        let mut node = Node::branch(name, Vec::new())
-            .with(Node::leaf("refused", value(Value::Bool(self.refused))));
-        if let Some(state) = &self.state {
-            node = node
-                .with(Node::leaf(
-                    "max_total_threads_per_object_threadgroup",
-                    value(optional(state.max_total_threads_per_object_threadgroup)),
-                ))
-                .with(Node::leaf(
-                    "max_total_threads_per_mesh_threadgroup",
-                    value(Value::Uint(state.max_total_threads_per_mesh_threadgroup)),
-                ))
-                .with(Node::leaf(
-                    "object_thread_execution_width",
-                    value(optional(state.object_thread_execution_width)),
-                ))
-                .with(Node::leaf(
-                    "mesh_thread_execution_width",
-                    value(Value::Uint(state.mesh_thread_execution_width)),
-                ))
-                .with(Node::leaf(
-                    "max_total_threadgroups_per_mesh_grid",
-                    value(Value::Uint(state.max_total_threadgroups_per_mesh_grid)),
-                ))
-                .with(Node::leaf(
-                    "required_threads_per_object_threadgroup",
-                    value(size(&state.required_threads_per_object_threadgroup)),
-                ))
-                .with(Node::leaf(
-                    "required_threads_per_mesh_threadgroup",
-                    value(size(&state.required_threads_per_mesh_threadgroup)),
-                ))
-                .with(Node::leaf(
-                    "max_total_threads_per_threadgroup",
-                    value(Value::Uint(state.max_total_threads_per_threadgroup)),
-                ));
+        let node = Node::branch(name, Vec::new()).with(Node::leaf(
+            "refused",
+            Observed::value(Value::Bool(self.refused)),
+        ));
+        match &self.state {
+            Some(state) => state.with_sites(node),
+            None => node,
         }
-        node
     }
 }
 

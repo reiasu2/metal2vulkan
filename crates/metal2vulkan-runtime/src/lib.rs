@@ -46,6 +46,7 @@ mod instance;
 mod kept;
 mod kernel_map;
 mod memory;
+mod mesh_draw;
 mod over;
 mod own;
 mod pass;
@@ -59,6 +60,7 @@ mod reaper;
 mod record;
 mod render;
 mod render_encoder;
+mod render_pass;
 mod ring;
 mod sampler;
 mod shadow;
@@ -88,15 +90,19 @@ pub use depth_stencil::DepthStencilState;
 pub use device::{Device, DeviceOptions, RawDevice};
 pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage};
 pub use error::{
-    DrawInputCause, DrawKind, Error, Gap, IndirectCommandsKind, KernelInputKind, Limit,
-    PartialThreadgroupsCause, PartialThreadgroupsSite, Refusal, RefusalBasis, RenderPassKind,
-    RenderPipelineKind, SamplePositionsKind, StageGap, StageInKind, StorageElementCase,
-    TextureBacking, TextureBytesCause, TextureViewKind,
+    ChromaPairsGap, ChromaPairsRule, DrawInputCause, DrawKind, Error, Gap, IndirectCommandsKind,
+    KernelInputKind, Limit, PartialThreadgroupsCause, PartialThreadgroupsSite, Refusal,
+    RefusalBasis, RenderPassKind, RenderPipelineKind, SamplePositionsKind, StageGap, StageInKind,
+    StorageElementCase, TextureBacking, TextureBytesCause, TextureFormatCause, TextureViewKind,
+    TwoPlaneGap, WorkGroupLimit, YCbCrPlanesGap,
 };
 pub use event::{Event, SharedEvent};
 pub use export::{Export, ExportHandle};
 pub use extension::{ConsumerFeature, DeviceExtension};
-pub use fault::{DeviceFault, FaultAddress, FaultPlace, FaultRange, RangeFreed, RangeKind};
+pub use fault::{
+    BoundState, DeviceFault, FaultAddress, FaultPlace, FaultRange, RangeFreed, RangeKind,
+    RecentCommandBuffer,
+};
 pub use fence::Fence;
 pub use function_table::{VisibleFunctionTable, VisibleFunctionTableDescriptor};
 pub use host_bytes::HostBytes;
@@ -110,6 +116,9 @@ pub use memory::{
 /// `MTLSamplerDescriptor`: the translator's.
 pub use metal2vulkan::bind::SamplerDescriptor;
 pub use metal2vulkan::library::Library;
+/// A two-plane YCbCr surface's range and matrix ([`Buffer::new_ycbcr_texture`]): the
+/// translator's. Metal reads them from the IOSurface its texture is made over.
+pub use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
 /// `MTLDepthStencilDescriptor` and its `MTLStencilDescriptor`: the translator's.
 pub use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 /// `MTLBindingAccess`, which a pipeline state's texture slots answer: the translator's.
@@ -133,6 +142,8 @@ pub use metal2vulkan::metal::{
 pub use metal2vulkan::metal::{
     PixelFormat, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
 };
+/// `MTLMeshRenderPipelineDescriptor`: the translator's.
+pub use metal2vulkan::pipeline::MeshPipelineDescriptor;
 /// A function's stage, which a render pipeline state's texture slots are asked by: the
 /// translator's.
 pub use metal2vulkan::pipeline::Stage;
@@ -151,7 +162,8 @@ pub use metal2vulkan::pipeline::{
 pub use metal2vulkan::pipeline::{FunctionHandle, LinkedFunction};
 pub use pass::{
     ClearColor, LoadAction, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter,
-    RenderPassColorAttachmentDescriptor, RenderPassDepthAttachmentDescriptor, RenderPassDescriptor,
+    PassNotes, PassNotesIter, RenderPassColorAttachmentDescriptor,
+    RenderPassDepthAttachmentDescriptor, RenderPassDescriptor,
     RenderPassStencilAttachmentDescriptor, StoreAction, VisibilityResultType,
     MAX_COLOR_ATTACHMENTS,
 };

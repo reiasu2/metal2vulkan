@@ -19,7 +19,6 @@ fn every_fact() -> Vec<RuntimeFact> {
         RuntimeFact::LocalSizeLimits,
         RuntimeFact::DispatchGrid,
         RuntimeFact::IndirectGroupCount,
-        RuntimeFact::ResourcePresence { slot },
         RuntimeFact::SampleCount,
         RuntimeFact::ImageViewShape { slot },
         RuntimeFact::VertexFetch { attr: 1 },
@@ -48,22 +47,16 @@ fn every_fact() -> Vec<RuntimeFact> {
             format: crate::metal::PixelFormat::R32Float,
         },
         RuntimeFact::StorageTextureNumericType { slot },
-        RuntimeFact::OutOfBoundsAlpha { slot },
-        RuntimeFact::BorderTexels { slot },
-        RuntimeFact::StorageTextureLevels { slot },
-        RuntimeFact::StorageTextureLevelViews { slot },
         RuntimeFact::AccelerationStructureInstanceCount { slot },
         RuntimeFact::PredicationVote,
         RuntimeFact::ViewportCount,
         RuntimeFact::AliasedImageblock { data_size: 24 },
         RuntimeFact::CallStackDepth { depth: 8 },
         RuntimeFact::OpenClMode,
-        RuntimeFact::OpenClLineTexture { slot },
         RuntimeFact::AddressAlignment { slot, align: 16 },
         RuntimeFact::FlatGrid,
         RuntimeFact::CallThreadgroups,
         RuntimeFact::TileThreadgroupMemory { index: 1 },
-        RuntimeFact::TextureSwizzle { slot },
         RuntimeFact::TileImageblock {
             data_size: 8,
             alignment: 4,
@@ -88,6 +81,7 @@ fn every_fact() -> Vec<RuntimeFact> {
         },
         RuntimeFact::DroppedColor { color: 1 },
         RuntimeFact::DepthClampRange,
+        RuntimeFact::DepthRangeFold,
         RuntimeFact::FunctionTableRange { addressed: false },
         RuntimeFact::TileThreadgroup { tile_sized: true },
         RuntimeFact::ObjectThreadgroupArena {
@@ -114,7 +108,6 @@ fn variant(f: &RuntimeFact) -> usize {
         RuntimeFact::LocalSizeLimits => 3,
         RuntimeFact::DispatchGrid => 4,
         RuntimeFact::IndirectGroupCount => 5,
-        RuntimeFact::ResourcePresence { .. } => 6,
         RuntimeFact::SampleCount => 7,
         RuntimeFact::ImageViewShape { .. } => 8,
         RuntimeFact::VertexFetch { .. } => 9,
@@ -133,9 +126,6 @@ fn variant(f: &RuntimeFact) -> usize {
         RuntimeFact::TileFunction => 22,
         RuntimeFact::TileAttachmentFormat { .. } => 23,
         RuntimeFact::StorageTextureNumericType { .. } => 24,
-        RuntimeFact::OutOfBoundsAlpha { .. } => 25,
-        RuntimeFact::StorageTextureLevels { .. } => 26,
-        RuntimeFact::StorageTextureLevelViews { .. } => 27,
         RuntimeFact::AccelerationStructureInstanceCount { .. } => 28,
         RuntimeFact::PredicationVote => 29,
         RuntimeFact::ViewportCount => 30,
@@ -143,27 +133,25 @@ fn variant(f: &RuntimeFact) -> usize {
         RuntimeFact::CallStackDepth { .. } => 32,
         RuntimeFact::FlatGrid => 33,
         RuntimeFact::TileThreadgroupMemory { .. } => 34,
-        RuntimeFact::TextureSwizzle { .. } => 35,
         RuntimeFact::TileImageblock { .. } => 36,
         RuntimeFact::AmplificationDraws { .. } => 37,
         RuntimeFact::FoldedGroups => 39,
         RuntimeFact::ZeroedColor { .. } => 41,
         RuntimeFact::DroppedColor { .. } => 42,
         RuntimeFact::DepthClampRange => 43,
+        RuntimeFact::DepthRangeFold => 6,
         RuntimeFact::FunctionTableRange { .. } => 44,
         RuntimeFact::TileThreadgroup { .. } => 46,
         RuntimeFact::ObjectThreadgroupArena { .. } => 54,
-        RuntimeFact::ReplayBindings => 57,
+        RuntimeFact::ReplayBindings => 45,
         RuntimeFact::MergedDraws => 48,
         RuntimeFact::QuadPrimitiveIds => 40,
         RuntimeFact::RotatedWeights => 53,
-        RuntimeFact::PrivateList => 55,
-        RuntimeFact::PartialObjectThreadgroups => 58,
-        RuntimeFact::OpenClMode => 60,
-        RuntimeFact::BorderTexels { .. } => 45,
-        RuntimeFact::CallThreadgroups => 59,
-        RuntimeFact::PartialThreadgroups => 56,
-        RuntimeFact::OpenClLineTexture { .. } => 49,
+        RuntimeFact::PrivateList => 35,
+        RuntimeFact::PartialObjectThreadgroups => 27,
+        RuntimeFact::OpenClMode => 25,
+        RuntimeFact::CallThreadgroups => 26,
+        RuntimeFact::PartialThreadgroups => 49,
         RuntimeFact::AddressAlignment { .. } => 47,
         RuntimeFact::GridTiles => 38,
         RuntimeFact::PrivateArena { .. } => 50,
@@ -176,7 +164,7 @@ fn variant(f: &RuntimeFact) -> usize {
 fn mechanism_is_total_over_every_fact_and_profile() {
     let facts = every_fact();
     let covered: std::collections::BTreeSet<usize> = facts.iter().map(variant).collect();
-    assert_eq!(covered, (0..61).collect(), "every_fact misses a variant");
+    assert_eq!(covered, (0..55).collect(), "every_fact misses a variant");
     for (stem, _) in super::committed_profiles() {
         let dev = device(&stem);
         let p = dev.profile();
@@ -188,15 +176,11 @@ fn mechanism_is_total_over_every_fact_and_profile() {
             let expected = match fact {
                 RuntimeFact::ThreadsPerThreadgroup
                 | RuntimeFact::ThreadgroupMemoryLength { .. }
-                | RuntimeFact::ResourcePresence { .. }
                 | RuntimeFact::SampleCount
                 | RuntimeFact::AmplificationCount
                 | RuntimeFact::ImageblockSize { .. }
                 | RuntimeFact::TileFunction
-                | RuntimeFact::OutOfBoundsAlpha { .. }
-                | RuntimeFact::BorderTexels { .. }
-                | RuntimeFact::TileThreadgroupMemory { .. }
-                | RuntimeFact::TextureSwizzle { .. } => Mechanism::Specialization,
+                | RuntimeFact::TileThreadgroupMemory { .. } => Mechanism::Specialization,
                 RuntimeFact::LocalSizeConstraint { .. }
                 | RuntimeFact::LocalSizeLimits
                 | RuntimeFact::DeviceAddresses { .. }
@@ -222,13 +206,12 @@ fn mechanism_is_total_over_every_fact_and_profile() {
                 | RuntimeFact::QuadPrimitiveIds
                 | RuntimeFact::PrivateList
                 | RuntimeFact::RegionViewports
-                | RuntimeFact::OpenClLineTexture { .. }
                 | RuntimeFact::ZeroedColor { .. }
                 | RuntimeFact::DroppedColor { .. }
                 | RuntimeFact::DepthClampRange
+                | RuntimeFact::DepthRangeFold
                 | RuntimeFact::RotatedWeights => Mechanism::Variant,
-                RuntimeFact::ImageViewShape { .. }
-                | RuntimeFact::StorageTextureLevelViews { .. } => Mechanism::BinderView,
+                RuntimeFact::ImageViewShape { .. } => Mechanism::BinderView,
                 RuntimeFact::VertexFetch { .. } | RuntimeFact::TileAttachmentFormat { .. } => {
                     Mechanism::KeyProjection
                 }
@@ -252,7 +235,6 @@ fn mechanism_is_total_over_every_fact_and_profile() {
                 }
                 RuntimeFact::StageInRegion
                 | RuntimeFact::StageInStride { .. }
-                | RuntimeFact::StorageTextureLevels { .. }
                 | RuntimeFact::AccelerationStructureInstanceCount { .. }
                 | RuntimeFact::ViewportCount
                 | RuntimeFact::PrivateArena { .. }

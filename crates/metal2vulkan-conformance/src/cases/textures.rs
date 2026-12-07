@@ -62,7 +62,7 @@ pub const BEFORE: u8 = 0xee;
 /// were both here — the ordinal in the row and the enumerator in a comment beside it — which is
 /// the second spelling `crate::texture`'s raw `format` field exists to avoid, and a comment is
 /// not something the compiler or `scripts/conformance-coverage/` can hold to the row.
-const FORMATS: [(PixelFormat, u32, &str); 76] = [
+const FORMATS: [(PixelFormat, u32, &str); 77] = [
     (PixelFormat::A8Unorm, 1, "texture-round-trip-1"),
     (PixelFormat::R8Unorm, 1, "texture-round-trip-10"),
     (PixelFormat::R8UnormSRGB, 1, "texture-round-trip-11"),
@@ -106,6 +106,7 @@ const FORMATS: [(PixelFormat, u32, &str); 76] = [
     (PixelFormat::BGR10A2Unorm, 4, "texture-round-trip-94"),
     (PixelFormat::BGR10XR, 4, "texture-round-trip-554"),
     (PixelFormat::BGR10XRSRGB, 4, "texture-round-trip-555"),
+    (PixelFormat::RGB10A82PXR10, 4, "texture-round-trip-550"),
     (PixelFormat::RG32Uint, 8, "texture-round-trip-103"),
     (PixelFormat::RG32Sint, 8, "texture-round-trip-104"),
     (PixelFormat::RG32Float, 8, "texture-round-trip-105"),
@@ -147,13 +148,18 @@ const FORMATS: [(PixelFormat, u32, &str); 76] = [
 /// for copies alone (`metal::format::copies_only`) is
 /// [`format_footprints`](crate::cases::format_footprints)'s, which records the same host round
 /// trip of it beside the footprints and texture types Metal answers for it, so it is none here.
+/// So is a 4:2:2 format (`GBGR422`, `BGRG422`), whose image holds Metal's bytes two to a texel of a
+/// 2-texel block: [`chroma_pairs`](crate::cases::chroma_pairs)' copy cases record its host round
+/// trips, of regions on and off the pairs.
 ///
 /// It is the table's guard and nothing else reads it: [`FORMATS`] holds the names a case must
 /// answer with as static strings, so the list cannot be built from the predicate at run time, and
 /// this is what keeps the two from parting.
 #[cfg(test)]
 fn texel_bytes(pf: PixelFormat) -> Option<u32> {
-    if metal2vulkan::metal::format::copies_only(pf) {
+    if metal2vulkan::metal::format::copies_only(pf)
+        || matches!(pf, PixelFormat::GBGR422 | PixelFormat::BGRG422)
+    {
         return None;
     }
     let block = metal2vulkan::metal::format::byte_format(pf)?.block()?;

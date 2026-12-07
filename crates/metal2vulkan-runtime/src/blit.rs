@@ -43,11 +43,12 @@ use crate::copy_out;
 use crate::counters::Metric;
 use crate::device::Core;
 use crate::encoder::Resource;
-use crate::error::{Error, Gap, Refusal, TextureBytesCause};
+use crate::error::{ChromaPairsGap, Error, Gap, Refusal, TextureBytesCause, TwoPlaneGap};
 use crate::fence::Fence;
 use crate::hazard::Access;
 use crate::indirect::{reset_regions, IndirectCommandBuffer};
 use crate::over::Reached;
+use crate::pixel_format_info::pixel_format_info;
 use crate::record::{memory_barrier, Reach};
 use crate::texture::{
     copy_unit, place, BytesPlace, CopyUnit, Placed, Region, Rows, Texture, TextureDescriptor,
@@ -197,8 +198,14 @@ impl BlitCommandEncoder {
     /// buffer as [`copy_from_buffer`](Self::copy_from_buffer) or
     /// [`copy_from_texture_to_buffer`](Self::copy_from_texture_to_buffer) does.
     ///
-    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureRegion`] for
-    /// a level, slice or region outside either texture or off its format's block grid;
+    /// Where either is a texture of `Memoryless` storage, whatever the size, the call records
+    /// nothing and answers `Ok`, and the command buffer fails with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's does.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture;
+    /// [`Refusal::TextureRegion`] for a level, slice or region outside either texture or off its
+    /// format's block grid;
     /// [`Refusal::TextureCopyMismatch`]; [`Gap::TextureCopy`]; [`Gap::OverlappingCopy`], counted,
     /// for regions of two textures over one buffer whose rows meet where neither a cut along one
     /// axis nor rows one at a time order them (one destination row on a source row before its own
@@ -221,6 +228,11 @@ impl BlitCommandEncoder {
     ) -> Result<(), Error> {
         if !source.is_of(&self.core) || !destination.is_of(&self.core) {
             return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        // `MTLResource.h` of memoryless storage: "Blit operations are disallowed".
+        if source.memoryless() || destination.memoryless() {
+            self.building().invalid_resource();
+            return Ok(());
         }
         // A texture buffer's texels are its buffer's bytes: the copy is one of a buffer's bytes.
         let (source_texels, destination_texels) =
@@ -469,6 +481,11 @@ impl BlitCommandEncoder {
     /// [`copy_from_buffer_to_buffer`](Self::copy_from_buffer_to_buffer) copies them, refused as
     /// that call refuses bytes that meet.
     ///
+    /// A texture of `Memoryless` storage, whatever the size, records nothing, answers `Ok`, and
+    /// fails the command buffer with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's does.
+    ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer or texture;
     /// [`Refusal::TextureRegion`]; [`Refusal::BufferCopyLayout`] for a layout Metal's validation
     /// stops; [`Gap::BufferCopyAlignment`] for one no copy command in the floor addresses;
@@ -715,6 +732,10 @@ impl BlitCommandEncoder {
         };
         if !texture.is_of(&self.core) || !buffer.is_of(&self.core) {
             return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        if texture.memoryless() {
+            self.building().invalid_resource();
+            return Ok(());
         }
         // A texture buffer's texels are its buffer's bytes: the copy is one between two buffers.
         if let Some(texels) = texture.texel_buffer() {
@@ -1105,8 +1126,14 @@ impl BlitCommandEncoder {
     /// home layout for the chain and come back in the same call, between a copy's barriers with
     /// one between each level and the next; the command buffer keeps the texture until it retires.
     ///
-    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::MipmapFormat`] for
-    /// a format Apple defines no mipmaps of; [`Gap::MipmapFilter`] where the device's blits do not
+    /// A texture of `Memoryless` storage of more than one level records nothing, answers `Ok`, and
+    /// fails the command buffer with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's does; one of one level records nothing and fails nothing, as plain Metal's
+    /// call fails nothing.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::MipmapFormat`] for a format
+    /// Apple defines no mipmaps of; [`Gap::MipmapFilter`] where the device's blits do not
     /// filter the texture's image; [`Error::Vulkan`] where the command buffer cannot record.
     pub fn generate_mipmaps(&mut self, texture: &Texture) -> Result<(), Error> {
         let (core, building) = self.parts();
@@ -1118,11 +1145,16 @@ impl BlitCommandEncoder {
         if d.mipmap_level_count < 2 {
             return Ok(());
         }
+        if texture.memoryless() {
+            building.invalid_resource();
+            return Ok(());
+        }
         if !mipmapped(pixel_format) {
             return Err(Error::Refused(Refusal::MipmapFormat { pixel_format }));
         }
-        // The blit filters the image's own format, so a view in another format's levels, or a
-        // format the image holds through a conversion, would be filtered as other values.
+        // The blit filters the image's own format, so a view in another format's levels, a
+        // target held in its word's format (`Plan`'s `attachment_word`), or a format the image
+        // holds through a conversion, would be filtered as other values.
         use vk::FormatFeatureFlags2 as F;
         let filters = F::BLIT_SRC | F::BLIT_DST | F::SAMPLED_IMAGE_FILTER_LINEAR;
         let (_, optimal) = core.format_features(texture.image_format());
@@ -1892,12 +1924,17 @@ impl BufferCopy {
 ///
 /// Metal's validation stops an offset or a row stride of a format of single texels that is no
 /// whole number of its texels, rows or images closer than the region's, and a region past the
-/// buffer's end ([`Refusal::BufferCopyLayout`]). A copy command in the floor further takes an
-/// offset of whole texel blocks, a multiple of 4 for a depth or stencil aspect, for each image,
-/// and a row stride of whole blocks ([`Gap::BufferCopyAlignment`]).
+/// buffer's end ([`Refusal::BufferCopyLayout`]), but takes a `GBGR422` or `BGRG422` region's rows
+/// closer than the region's (the conformance case `chroma-pair-copies`, an Apple M3 Max), which
+/// is a gap ([`Gap::ChromaPairsUse`] of [`ChromaPairsGap::CloseRows`]), and an
+/// `RGB10A8_2P_XR10` layout of Metal's 2-byte texels that its 4-byte color words do not fill
+/// ([`Gap::TwoPlaneUse`] of [`TwoPlaneGap::TexelPitch`]). A copy command in the
+/// floor further takes an offset of whole texel blocks, a multiple of 4 for a depth or stencil
+/// aspect, for each image, and a row stride of whole blocks ([`Gap::BufferCopyAlignment`]).
 ///
 /// Err: [`Gap::TextureBytes`]; [`Refusal::TextureRegion`];
-/// [`Refusal::BufferCopyLayout`]; [`Gap::BufferCopyAlignment`]; [`Refusal::AliasingCopy`].
+/// [`Refusal::BufferCopyLayout`]; [`Gap::ChromaPairsUse`]; [`Gap::TwoPlaneUse`];
+/// [`Gap::BufferCopyAlignment`]; [`Refusal::AliasingCopy`].
 pub(crate) fn buffer_copy(
     texture: &Side<'_>,
     at: TexturePlace,
@@ -1954,31 +1991,70 @@ pub(crate) fn buffer_copy(
     };
     let [bw, bh] = unit.block;
     let bytes = u64::from(unit.bytes);
-    let row = u64::from(placed.size[0].div_ceil(bw)) * bytes;
+    let across = u64::from(placed.size[0].div_ceil(bw));
+    let row = across * bytes;
     let rows = u64::from(placed.size[1].div_ceil(bh));
     let images = u64::from(placed.size[2]);
     let single = unit.block == [1, 1];
-    if single && (offset % bytes != 0 || (rows > 1 && bytes_per_row % bytes != 0)) {
+    // The bytes a texel takes in Metal's layouts of a level: the unit's, but for
+    // `RGB10A8_2P_XR10`, whose 4-byte color words Metal describes at 2 bytes a texel, so that a
+    // layout of Metal's 2-byte texels the words do not fill is that gap rather than Metal's
+    // refusal (`TwoPlaneGap::TexelPitch`).
+    let pitch = match formats::second_plane(pixel_format) {
+        Some(_) => pixel_format_info(u64::from(pixel_format.as_raw())).words[0].clamp(1, bytes),
+        None => bytes,
+    };
+    let texel_pitch = || {
+        Error::Unsupported(Gap::TwoPlaneUse {
+            cause: TwoPlaneGap::TexelPitch,
+        })
+    };
+    let whole = |unit: u64| offset % unit == 0 && (rows == 1 || bytes_per_row % unit == 0);
+    if single && !whole(pitch) {
         return Err(refused());
     }
-    let image_span = match rows {
-        1 => Some(row),
-        _ if bytes_per_row < row => return Err(refused()),
-        _ => (rows - 1)
-            .checked_mul(bytes_per_row)
-            .and_then(|span| span.checked_add(row)),
+    if single && !whole(bytes) {
+        return Err(texel_pitch());
+    }
+    let pairs = matches!(pixel_format, PixelFormat::GBGR422 | PixelFormat::BGRG422);
+    // The bytes the region's rows and images reach from `offset` where a row is `row` bytes long.
+    let span_of = |row: u64| -> Result<Option<u64>, Error> {
+        let image_span = match rows {
+            1 => Some(row),
+            _ if bytes_per_row < row => return Err(refused()),
+            _ => (rows - 1)
+                .checked_mul(bytes_per_row)
+                .and_then(|span| span.checked_add(row)),
+        };
+        Ok(match (images, image_span) {
+            (_, None) => None,
+            (1, span) => span,
+            (_, Some(image_span)) if bytes_per_image < image_span => return Err(refused()),
+            (_, Some(image_span)) => (images - 1)
+                .checked_mul(bytes_per_image)
+                .and_then(|span| span.checked_add(image_span)),
+        })
     };
-    let span = match (images, image_span) {
-        (_, None) => None,
-        (1, span) => span,
-        (_, Some(image_span)) if bytes_per_image < image_span => return Err(refused()),
-        (_, Some(image_span)) => (images - 1)
-            .checked_mul(bytes_per_image)
-            .and_then(|span| span.checked_add(image_span)),
+    let fits = |span: Option<u64>| {
+        span.filter(|span| span.checked_add(offset).is_some_and(|end| end <= len))
     };
-    let Some(span) = span.filter(|span| span.checked_add(offset).is_some_and(|end| end <= len))
-    else {
-        return Err(refused());
+    if rows > 1 && bytes_per_row < row && pairs {
+        return Err(Error::Unsupported(Gap::ChromaPairsUse {
+            cause: ChromaPairsGap::CloseRows,
+        }));
+    }
+    let span = match span_of(row) {
+        Ok(span) => fits(span),
+        Err(error) if pitch == bytes => return Err(error),
+        Err(_) => None,
+    };
+    let Some(span) = span else {
+        return Err(
+            match pitch < bytes && fits(span_of(across * pitch)?).is_some() {
+                true => texel_pitch(),
+                false => refused(),
+            },
+        );
     };
     let align = match unit.aspect {
         vk::ImageAspectFlags::COLOR => bytes,

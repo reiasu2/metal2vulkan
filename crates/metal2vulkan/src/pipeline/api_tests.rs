@@ -6,23 +6,13 @@ use std::sync::Arc;
 
 use super::*;
 use crate::cache::{PipelineKey, VariantKey};
-use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
 use crate::{metal, vk};
-
-fn slot(stage: Stage, class: SlotClass, index: u32) -> SlotRef {
-    SlotRef {
-        stage,
-        class,
-        index,
-    }
-}
 
 #[test]
 fn keys_and_inputs_start_empty() {
     assert!(VariantKey::new().is_empty());
     let mut v = VariantKey::new();
-    v.swizzled_storage
-        .insert(slot(Stage::Kernel, SlotClass::Texture, 3));
+    v.rotated_weights = true;
     assert!(!v.is_empty());
     assert_eq!(LoweringInputs::new(), LoweringInputs::default());
     let key = PipelineKey::new([0xab; 32]);
@@ -44,6 +34,8 @@ fn stage_module_bytes_are_little_endian_words() {
         strategies: StrategyCensus::default(),
         rounded_colors: Vec::new(),
         own_pixel_textures: Vec::new(),
+        in_place_colors: Vec::new(),
+        in_place_textures: Vec::new(),
         private_bytes: 0,
         stats: ModuleStats::default(),
     };
@@ -61,7 +53,15 @@ mod serde_round_trips {
 
     use crate::cache::{ArtifactError, SpecializationKey};
     use crate::pipeline::facts::{Mechanism, RuntimeFact};
-    use crate::pipeline::sym::{SampledType, SpecKey, SyntheticBinding};
+    use crate::pipeline::sym::{SampledType, SlotClass, SlotRef, SpecKey, Stage, SyntheticBinding};
+
+    fn slot(stage: Stage, class: SlotClass, index: u32) -> SlotRef {
+        SlotRef {
+            stage,
+            class,
+            index,
+        }
+    }
 
     fn round_trip<T>(value: &T)
     where
@@ -114,13 +114,13 @@ mod serde_round_trips {
             depth_clamp_range: true,
             rotated_weights: true,
             line_band: Some(crate::pipeline::BandPrimitive::Triangles),
-            swizzled_storage: BTreeSet::from([slot(Stage::Kernel, SlotClass::Texture, 6)]),
             addressed_function_tables: true,
             primitive_id_indices: Some(metal::IndexType::UInt16),
             quad_primitive_ids: true,
             private_list: true,
-            open_cl_lines: BTreeSet::from([slot(Stage::Kernel, SlotClass::Texture, 1)]),
             region_viewports: true,
+            depth_range_fold: true,
+            input_attachments: true,
         });
         round_trip(&SpecializationKey {
             data: vec![1, 0, 0, 0],
@@ -233,6 +233,14 @@ mod serde_round_trips {
                     true,
                 ),
             )]),
+            extended_unorm_colors: BTreeMap::from([(
+                6,
+                ExtendedUnormColor::new(metal::PixelFormat::BGRA10XR).with_blend(
+                    ExtendedUnormBlend::of(&crate::pipeline::ColorAttachmentDescriptor::new(
+                        metal::PixelFormat::BGRA10XR,
+                    )),
+                ),
+            )]),
             word_colors: BTreeMap::from([(
                 5,
                 crate::metal::format::WordAttachment::layout(metal::PixelFormat::ABGR4Unorm)
@@ -243,7 +251,6 @@ mod serde_round_trips {
             kept_imageblock_bytes: Some(12),
             depth_clamp_range: true,
             rotated_weights: true,
-            swizzled_storage: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 3)]),
             addressed_function_tables: true,
             unattached_colors: BTreeSet::from([5, 7]),
             sample_mask: Some([0b1010, 0b0010, 0b1000, 0]),
@@ -263,14 +270,20 @@ mod serde_round_trips {
             threadgroup_size_matches_tile_size: true,
             rotated_blends: BTreeSet::from([4, 6]),
             texture_write_rounding: metal::TextureWriteRoundingMode::NearestEven,
-            open_cl_lines: BTreeSet::from([slot(Stage::Kernel, SlotClass::Texture, 2)]),
             uniform_varyings: BTreeSet::from([VaryingKey::user(b"user(tint)")]),
+            widened_varyings: BTreeMap::from([(VaryingKey::user(b"user(tint)"), 4)]),
             instanced_attributes: BTreeSet::from([1]),
             object_payload: Some(64),
             region_viewports: true,
+            depth_range_fold: true,
             push_base: 24,
             word_bound_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 2)]),
             arrayed_fetches: BTreeSet::from([1]),
+            chroma_pairs: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 2)]),
+            chroma_handles: true,
+            two_plane_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 3)]),
+            two_plane_handles: true,
+            input_attachments: BTreeMap::from([(0, SampledType::Float), (2, SampledType::Uint)]),
         });
     }
 
@@ -384,6 +397,8 @@ mod serde_round_trips {
             color_outputs: 0b101,
             sample_mask: Some(0b1001),
             logic_op: Some(vk::LogicOp::EQUIVALENT),
+            max_total_threads_per_object_threadgroup: Some(64),
+            max_total_threads_per_mesh_threadgroup: Some(1024),
             line_band: Some(crate::pipeline::LineBandState {
                 push_offset: 112,
                 primitive: crate::pipeline::BandPrimitive::Triangles,
@@ -452,6 +467,7 @@ mod serde_round_trips {
                 step_rate: 2,
                 index: None,
             }],
+            handle_float_images: true,
         });
         round_trip(&RuntimeDependency {
             fact: RuntimeFact::StorageTextureNumericType {
@@ -462,10 +478,9 @@ mod serde_round_trips {
         round_trip(&SpecializationLayout {
             constants: vec![SpecConstant {
                 id: 0,
-                key: SpecKey::NearestPixelSampler(slot(Stage::Fragment, SlotClass::Sampler, 1)),
+                key: SpecKey::SamplerMinLevel(slot(Stage::Fragment, SlotClass::Sampler, 1)),
                 size: 4,
                 default: 0,
-                unread_bits: 0,
             }],
         });
         round_trip(&ComputePipelineMetalInfo {
@@ -587,9 +602,6 @@ fn descriptor_and_library_serde_round_trips() {
     });
     round_trip(&FunctionCompileKey::new([9; 32]));
 }
-
-#[cfg(feature = "serde")]
-mod bind_serde_round_trips {}
 
 /// Every precision note's code is `metal2vulkan-degrade-` and the note's name in kebab case, and
 /// no two notes share one. The names are read from the enum's source, each note made from its

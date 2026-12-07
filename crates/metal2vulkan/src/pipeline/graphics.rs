@@ -25,7 +25,10 @@ pub struct GraphicsState {
     /// within the class and the primitive restart Metal applies to it, both from
     /// [`metal::state::input_assembly`].
     pub topology: vk::PrimitiveTopology,
-    /// Color attachments by Metal index; `None` for an absent attachment. Build
+    /// Color attachments by Metal index; `None` for an absent attachment. Past the last, the
+    /// alpha plane of each `RGB10A8_2P_XR10` attachment, in index order
+    /// ([`metal::format::second_plane_attachments`]),
+    /// which a pass renders at the same places. Build
     /// `VkPipelineColorBlendStateCreateInfo::pAttachments` from
     /// [`color_blend_attachments`](GraphicsState::color_blend_attachments), which also states
     /// the elements of absent attachments.
@@ -182,6 +185,24 @@ pub struct GraphicsState {
     /// attachments' states already draw them. `None` with the logic operation off, and for those.
     #[cfg_attr(feature = "serde", serde(default))]
     pub logic_op: Option<vk::LogicOp>,
+    /// A mesh render pipeline's `maxTotalThreadsPerObjectThreadgroup` by Metal's rule, before
+    /// any device limit: the threads of the descriptor's required object threadgroup size where
+    /// it states one, else its maximum where it states one, else the object function's
+    /// `[[max_total_threads_per_threadgroup(n)]]`, else 1024, each as an M3 recorded (an M3 Max,
+    /// macOS 27.0.1, a first compile, the conformance probe `mesh_pipeline_limits.m`; Metal's
+    /// headers state no default). `None` for a
+    /// pipeline without an object function. A consumer answers the least of it and the task
+    /// stage's `maxTaskWorkGroupInvocations` and `maxTaskWorkGroupSize[0]`, and specializes the
+    /// object stage's workgroup to that many threads (`SpecKey::ObjectLocalSize`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_total_threads_per_object_threadgroup: Option<u32>,
+    /// A mesh render pipeline's `maxTotalThreadsPerMeshThreadgroup` by Metal's rule, as
+    /// [`max_total_threads_per_object_threadgroup`](Self::max_total_threads_per_object_threadgroup)
+    /// states it for the mesh function, its device limits the mesh stage's
+    /// (`maxMeshWorkGroupInvocations`, `maxMeshWorkGroupSize[0]`) and its workgroup's keys
+    /// `SpecKey::LocalSize`. `None` for a pipeline without a mesh function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_total_threads_per_mesh_threadgroup: Option<u32>,
 }
 
 /// What a consumer and the binder need of a tessellation pipeline.
@@ -328,6 +349,8 @@ impl GraphicsState {
             color_outputs: 0,
             sample_mask: None,
             logic_op: None,
+            max_total_threads_per_object_threadgroup: None,
+            max_total_threads_per_mesh_threadgroup: None,
         }
     }
 

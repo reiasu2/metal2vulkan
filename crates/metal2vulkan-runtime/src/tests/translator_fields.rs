@@ -95,6 +95,8 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
     ),
     ("sample_mask", Applied),
     ("logic_op", Applied),
+    ("max_total_threads_per_object_threadgroup", Applied),
+    ("max_total_threads_per_mesh_threadgroup", Applied),
 ];
 
 const RENDER_PIPELINE: &[(&str, Verdict)] = &[
@@ -137,6 +139,8 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
         Fact("what the rounding costs, which the module pays"),
     ),
     ("own_pixel_textures", Applied),
+    ("in_place_colors", Applied),
+    ("in_place_textures", Applied),
     (
         "private_bytes",
         Fact("the bytes FunctionStorageAssumed's announcement may name"),

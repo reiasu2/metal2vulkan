@@ -151,33 +151,28 @@ pub struct SlotPlan {
     /// The texel class its reads and writes spell; `None` when only queries use it.
     pub texel: Option<TexelClass>,
     pub uses: Uses,
-    /// `is_null` observes the slot's presence (`RuntimeFact::ResourcePresence`).
-    pub presence: bool,
     /// A read whose out-of-bounds texel the shader selects observes its alpha, which the slot's
     /// resource ID's word gives (`TextureWord::OUT_OF_BOUNDS_ALPHA_ONE`): a read the shader checks,
     /// or a level-view read under any check, past the bound level count.
     pub oob_alpha: bool,
-    /// A read of the slot through a sampler may read the border texel, which the slot's
-    /// `BorderTexels` specialization gives (`RuntimeFact::BorderTexels`). Never under the identity
-    /// domains, where the slot's resource ID's word holds the border texels.
-    pub border_texels: bool,
     /// The device is left both an out-of-bounds store and an out-of-bounds load of the slot, so
     /// its variable is decorated `Volatile`; set by [`finish`].
     pub volatile: bool,
-    /// A read of the slot, a texture buffer, applies the bound texture buffer's swizzle, which
-    /// the slot's `TextureSwizzle` specialization gives (`RuntimeFact::TextureSwizzle`); or the
-    /// slot, a storage slot of `LoweringInputs::swizzled_storage`, applies the bound texture's to
-    /// its reads and undoes it on its writes, or an extended-range sampled slot of it to the
-    /// decoded texels it reads, samples and gathers.
-    pub swizzle: bool,
     /// An access of the slot places a texel offset by Metal's rule on an axis that may repeat or
-    /// mirror (`sampler::position::offset_dropped`): the slot declares its `OffsetBaseAxes`
-    /// specialization, which states the axes on which the base-level size the rule reads, a
-    /// view's parent's, is not a power of two where the bound view's is.
+    /// mirror (`sampler::position::offset_dropped`), which reads a view's parent's base-level size:
+    /// state of the bound texture beyond its resource ID, which the identity domains refuse
+    /// ([`identity_lowered`](Self::identity_lowered)).
     pub offset_base: bool,
     /// The declaration, set by [`finish`] for a slot that is read, written, or queried, or
     /// whose faces are fetched.
     pub decl: Option<ImageDecl>,
+    /// The slot is bound to a 4:2:2 texture (`LoweringInputs::chroma_pairs`), whose `float` 2D
+    /// sampled reads, samples and gathers decode its bytes (`super::chroma`).
+    pub chroma: bool,
+    /// The slot is bound to a texture held in two planes (`LoweringInputs::two_plane_slots`): where
+    /// its word names a format held as its planes, its `float` 2D sampled reads and samples read
+    /// Metal's texels from both planes (`super::planes`).
+    pub two_plane: bool,
 }
 
 impl SlotPlan {
@@ -189,13 +184,12 @@ impl SlotPlan {
             shape: None,
             texel: None,
             uses: Uses::default(),
-            presence: false,
             oob_alpha: false,
-            border_texels: false,
             volatile: false,
-            swizzle: false,
             offset_base: false,
             decl: None,
+            chroma: false,
+            two_plane: false,
         }
     }
 
@@ -394,13 +388,13 @@ fn declare_heap(
                 VkFeature::DescriptorBindingStorageImageUpdateAfterBind,
             );
         }
-        // A heap's storage classes are declared without a format, and the binder views its
-        // members for every access the device's features grant (`bind::heap`). The features name
-        // storage texel buffers too. A read needs `shaderStorageImageReadWithoutFormat`, or the
-        // formats' own bits (`DeviceProfile::storage_reads_by_format_bits`): the binder then
-        // holds a member whose view's format lacks the read bit for its writes alone, flagged,
-        // and a read through its handle reads the null element (`Read::heap_unreadable`), where
-        // no read-write tier format's view lacks it (below).
+        // A heap's storage classes are declared without a format, and the binder views its members
+        // for every access the device's features grant (`bind::heap`). The features name storage
+        // texel buffers too. A read needs `shaderStorageImageReadWithoutFormat`, or the formats'
+        // own bits (`DeviceProfile::storage_reads_by_format_bits`): the binder then holds a member
+        // whose view's format lacks the read bit for its writes alone, flagged, and a read through
+        // its handle reads the null element, where no read-write tier format's view lacks it
+        // (below).
         need(
             !h.uses.read
                 || images.storage_read_without_format
@@ -541,14 +535,14 @@ pub enum ReadCheck {
 }
 
 /// Whether a read of a texture slot of shape `shape` (`storage`: a storage slot) is a sample of
-/// its cube element: a sampled cube's or cube
-/// array's element is its cube view, whose texels no fetch addresses (SPIR-V's `OpImageFetch`
-/// takes no cube), so the read samples it through element 0 of its sampler array
-/// ([`SlotPlan::face_sampler`]) at the texel's centre (`emit::cube_face_texel`). A sample clamps
-/// each operand, so such a read is checked in the shader on every device ([`ReadCheck::Shader`]).
-/// A depth cube's read keeps the 2D-array view.
+/// its cube element: a sampled cube's or cube array's element, a depth one's included, is its
+/// cube view, whose texels no fetch addresses (SPIR-V's `OpImageFetch` takes no cube), so the
+/// read samples it through element 0 of its sampler array ([`SlotPlan::face_sampler`]) at the
+/// texel's centre (`emit::cube_face_texel`). A depth cube's element is its depth view, which the
+/// plain float sampler samples as any other, its depth the first component. A sample clamps each
+/// operand, so such a read is checked in the shader on every device ([`ReadCheck::Shader`]).
 pub(super) fn samples_cube_element(storage: bool, shape: ImageShape) -> bool {
-    shape.dim == ImageDim::Cube && !storage && !shape.depth
+    shape.dim == ImageDim::Cube && !storage
 }
 
 /// The sampler use of a read of a slot declared `decl`, a sampled cube or cube array
@@ -1242,11 +1236,10 @@ impl SlotPlan {
     /// Whether the identity domains lower the slot: its declaration has an identity array class
     /// ([`identity_class`]), or it has none (a slot that is only tested for presence), and it reads
     /// no state of the bound texture but its resource ID's (its presence, its format's missing
-    /// alpha and its border texels). A conversion by the bound format, a swizzle and offset
-    /// bases each read a constant or a binding the slot does not have there yet.
+    /// alpha and its border texels). A conversion by the bound format and an offset base each read
+    /// a constant or a binding the slot does not have there yet.
     pub(crate) fn identity_lowered(&self) -> bool {
-        let state = self.swizzle || self.offset_base;
-        !state
+        !self.offset_base
             && self
                 .decl
                 .as_ref()
@@ -1277,11 +1270,10 @@ impl SlotPlan {
 /// elements of the same array, the run its `PushField::TextureLevelBase` names. A sampled cube or
 /// cube array, read by face or not, is its cube view's ([`samples_cube_element`]). `None` for a
 /// declaration the identity arrays hold no element of yet: a sampled cube viewed as an array (a
-/// depth cube read by face, or a cube whose faces an emulated filter fetches), a
-/// texture buffer's parts, an extended-range or RGBX form, or a storage image with another format
-/// or a conversion. A storage image without a format whose class converts 8-bit sRGB codes
-/// (`SrgbEncode`, `LoweringInputs::srgb_storage`) is an element of the array without a format: the
-/// runtime holds such a texture's UNORM twin there.
+/// cube whose faces an emulated filter fetches), a texture buffer's parts, an extended-range or
+/// RGBX form, or a storage image with another format or a conversion. A storage image without a
+/// format whose class converts 8-bit sRGB codes (`SrgbEncode`, `LoweringInputs::srgb_storage`) is
+/// an element of the array without a format: the runtime holds such a texture's UNORM twin there.
 pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
     let storage = decl.usage == ImageUsage::Storage;
     let srgb = storage

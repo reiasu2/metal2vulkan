@@ -36,7 +36,7 @@ use crate::empty_command_buffers::{
 use crate::event_orders::Status;
 use crate::transcript::{Negative, Value};
 use ash::vk;
-use metal2vulkan::device::{ApiVersion, DeviceDescription};
+use metal2vulkan::device::{ApiVersion, DeviceDescription, VkFeature};
 use metal2vulkan::metal::PixelFormat;
 use metal2vulkan_runtime as rt;
 use std::cell::RefCell;
@@ -52,6 +52,7 @@ pub(crate) mod fields;
 mod functions;
 mod heap_sizes;
 mod managed_naming;
+mod mesh;
 mod render;
 mod state_facts;
 mod states;
@@ -113,7 +114,7 @@ impl RtDevice {
         candidates.sort_by_key(|(rank, _)| *rank);
         let mut refused = Vec::new();
         for (_, physical) in candidates {
-            let venue = venue(&instance, &physical);
+            let named = venue(&instance, &physical, true);
             // SAFETY: the physical device is the instance's, which the runtime made at its
             // floor's version.
             let offered = unsafe {
@@ -123,9 +124,12 @@ impl RtDevice {
                     ApiVersion::from_packed(rt::floor::VERSION),
                 )
             }
-            .map_err(|error| format!("{}: {error}", venue.device))?;
+            .map_err(|error| format!("{}: {error}", named.device))?;
             match rt::Device::new(&physical, rt::DeviceOptions::default()) {
                 Ok(device) => {
+                    let looped = (device.translator().profile().enabled().features)
+                        .contains(&VkFeature::AttachmentFeedbackLoopLayout);
+                    let venue = venue(&instance, &physical, looped);
                     for class in [rt::IndexClass::Texture, rt::IndexClass::Sampler] {
                         let range = class.range();
                         (device.grant_indices(class, range.start, range.end - range.start))
@@ -138,7 +142,7 @@ impl RtDevice {
                         offered,
                     });
                 }
-                Err(why) => refused.push(format!("{}: {why}", venue.device)),
+                Err(why) => refused.push(format!("{}: {why}", named.device)),
             }
         }
         Err(format!(
@@ -281,10 +285,24 @@ impl Indices {
     }
 }
 
-/// The venue of `physical`, a device of `instance`: its name, the runtime and the driver, and the
-/// API version as Vulkan reports them, and the host's vector instruction set for a CPU
+/// The runtime's form on a device, as a venue's description names it before the driver: on a
+/// device whose creation did not enable the attachment feedback loop (the translator profile's
+/// enabled features lack it), the runtime reads attachments through copies and renders every pass
+/// through render pass objects, and a case whose translation needs the loop lacks the feature
+/// there, so the venue says so. A ledger row of an answer only the loop gives names
+/// `metal2vulkan-runtime on <driver>`, which covers the device with the loop and not without it.
+pub(crate) fn runtime_form(looped: bool) -> &'static str {
+    match looped {
+        true => "metal2vulkan-runtime",
+        false => "metal2vulkan-runtime without the attachment feedback loop",
+    }
+}
+
+/// The venue of `physical`, a device of `instance`: its name, the runtime's form
+/// ([`runtime_form`], `looped`: the device takes the attachment feedback loop) and the driver,
+/// and the API version as Vulkan reports them, and the host's vector instruction set for a CPU
 /// implementation.
-fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> Venue {
+fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice, looped: bool) -> Venue {
     let (_, raw) = instance.raw();
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
     let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
@@ -302,7 +320,8 @@ fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> Venue {
     Venue {
         device: text(&properties.device_name),
         driver: format!(
-            "metal2vulkan-runtime on {} {}",
+            "{} on {} {}",
+            runtime_form(looped),
             text(&driver.driver_name),
             text(&driver.driver_info)
         ),
@@ -1736,6 +1755,61 @@ impl Side for RtSide<'_> {
         self.mesh_target(width, height)
     }
 
+    fn mesh_pipeline(
+        &mut self,
+        library: Handle,
+        functions: &crate::case::MeshFunctions<'_>,
+    ) -> Answer<Handle> {
+        self.mesh_state(library, functions, false)
+    }
+
+    fn mesh_pipeline_for_commands(
+        &mut self,
+        library: Handle,
+        functions: &crate::case::MeshFunctions<'_>,
+    ) -> Answer<Handle> {
+        self.mesh_state(library, functions, true)
+    }
+
+    fn mesh_pass(
+        &mut self,
+        targets: &[Handle],
+        steps: &[crate::case::MeshStep],
+    ) -> Answer<crate::case::PassOutcome> {
+        self.run_mesh_pass(targets, steps)
+    }
+
+    fn mesh_pipeline_limits(
+        &mut self,
+        library: Handle,
+        spec: &crate::pipeline_limits::MeshLimitsSpec<'_>,
+    ) -> Answer<crate::pipeline_limits::Creation<crate::pipeline_limits::MeshStateLimits>> {
+        self.mesh_limits(library, spec)
+    }
+
+    fn mesh_descriptor_facts(
+        &mut self,
+        library: Handle,
+        spec: &crate::mesh_descriptors::DescriptorSpec<'_>,
+    ) -> Answer<crate::mesh_descriptors::MeshDescriptorFacts> {
+        self.mesh_descriptor(library, spec)
+    }
+
+    /// The consumer's own: a mesh pipeline's bindings are its reflection's
+    /// (`reflection_is_the_consumers`).
+    fn mesh_pipeline_bindings(
+        &mut self,
+        _library: Handle,
+        _spec: &crate::case::MeshReflectionSpec<'_>,
+        _options: u64,
+    ) -> Answer<crate::function_bindings::StageReflection> {
+        Err(reflection_is_the_consumers())
+    }
+
+    fn mesh_command_buffer(&mut self, commands: &[crate::case::MeshCommand]) -> Answer<Handle> {
+        self.mesh_commands(commands)
+    }
+
     fn visible_function_table(
         &mut self,
         caller: Handle,
@@ -1854,23 +1928,37 @@ impl Side for RtSide<'_> {
     /// A texture over the buffer itself, the buffer's `newTextureWithDescriptor:offset:bytesPerRow:`
     /// of one 2D level at its first plane's offset and pitch, readable and writable by shaders, as
     /// the old side makes it. A texture over a surface's plane the buffer stands for is one of
-    /// Metal's two-plane YCbCr formats, which converts the codes of both planes as it reads, and
-    /// the runtime has no texture of one; another format over a surface's plane is
-    /// [`Side::surface_texture`]'s.
+    /// Metal's two-plane YCbCr formats, which converts the codes of both planes as it reads: the
+    /// runtime's `Buffer::new_ycbcr_texture` over both planes, by the range and matrix the case
+    /// states beside the surface, and unavailable where it states none; another format over a
+    /// surface's plane is [`Side::surface_texture`]'s.
     fn plane_texture(
         &mut self,
         buffer: Handle,
         over: &crate::case::PlaneTexture,
     ) -> Answer<Handle> {
-        if over.ostype.is_some() {
-            return Err(Failure::unavailable(
-                "newTextureWithDescriptor:iosurface:plane: of a two-plane YCbCr format",
-            ));
-        }
         let format = rt::PixelFormat::try_from(over.format).map_err(|problem| {
             Failure::named("NoSuchPixelFormat", format!("{}: {problem}", over.format))
         })?;
         let [width, height] = over.size;
+        if over.ostype.is_some() {
+            // A texture of a two-plane YCbCr format over the surface the buffer stands for, made
+            // as the runtime holds one: over both planes, converted by the range and matrix the
+            // case states beside the surface, as a consumer does.
+            let Some(conversion) = over.conversion else {
+                return Err(Failure::unavailable(
+                    "newTextureWithDescriptor:iosurface:plane: of a two-plane YCbCr format",
+                ));
+            };
+            let mut descriptor =
+                rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
+            descriptor.usage = rt::TextureUsage::SHADER_READ;
+            let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
+            let texture = (self.held(buffer)?)
+                .new_ycbcr_texture(&descriptor, index, over.planes, conversion)
+                .map_err(|error| self.on.failure(&error))?;
+            return Ok(self.keep_texture(texture));
+        }
         let mut descriptor =
             rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
         descriptor.usage = rt::TextureUsage::SHADER_READ | rt::TextureUsage::SHADER_WRITE;
@@ -1989,7 +2077,7 @@ mod answered {
     };
 
     /// Each call the side answers, with a case that reaches it.
-    const CALLS: [(&str, &str); 20] = [
+    const CALLS: [(&str, &str); 25] = [
         (
             "heap_buffer_size_and_align",
             crate::cases::device_queries::HEAP_BUFFERS,
@@ -2046,6 +2134,11 @@ mod answered {
             "newBufferWithBytesNoCopy",
             "host-page-writes-kernel-store-writable",
         ),
+        ("mesh_pipeline", "mesh-grid-draws"),
+        ("mesh_pass", "mesh-grid-draws"),
+        ("mesh_pipeline_limits", "mesh-limits-plain"),
+        ("mesh_descriptor_facts", "mesh-descriptor-defaults"),
+        ("mesh_pipeline_for_commands", "mesh-commands-own-state"),
     ];
 
     /// The calls `value` records as unavailable, wherever in it they sit.

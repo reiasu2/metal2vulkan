@@ -1,6 +1,6 @@
 //! Canonicalization tests over IR built with the typed test builder.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::*;
 use crate::abi::{
@@ -21,6 +21,7 @@ use crate::ir::{
 mod aggregates;
 mod command_buffers;
 mod constant_fields;
+mod constant_hoist;
 mod constant_sets;
 mod conversions;
 mod float_compares;
@@ -97,6 +98,7 @@ fn kernel(func: FuncId, params: Vec<ParamBinding>) -> EntryPoint {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }
 }
 
@@ -165,6 +167,7 @@ fn load(f: &mut FunctionBuilder<'_>, ty: TypeId, ptr: Value) -> Value {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     )
 }
@@ -184,7 +187,6 @@ fn request(constants: &[(u32, ConstValue)]) -> SpecRequest {
     SpecRequest {
         call_stack_depth: 1,
         open_cl_mode: false,
-        open_cl_lines: BTreeSet::new(),
         entry: "k".into(),
         constants: constants.iter().cloned().collect::<BTreeMap<_, _>>(),
     }
@@ -2052,6 +2054,7 @@ fn a_deeply_nested_written_global_is_rebuilt_on_a_small_stack() {
                 volatile: true,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         store(&mut f, v, arg(0));
@@ -2864,7 +2867,6 @@ fn a_static_initializer_branch_on_an_unsupplied_constant_takes_its_false_way() {
     let r = SpecRequest {
         call_stack_depth: 1,
         open_cl_mode: false,
-        open_cl_lines: BTreeSet::new(),
         entry: "k".into(),
         constants: [(3, boolean(1))].into_iter().collect(),
     };

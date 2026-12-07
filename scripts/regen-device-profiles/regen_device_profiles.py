@@ -157,14 +157,14 @@ RUNTIME_FLOOR = {
             "maxFragmentOutputAttachments": 8,
         }},
         "VkPhysicalDeviceVulkan12Properties": {
-            "maxPerStageDescriptorUpdateAfterBindSampledImages": 131072,
-            "maxDescriptorSetUpdateAfterBindSampledImages": 131072,
+            "maxPerStageDescriptorUpdateAfterBindSampledImages": 196608,
+            "maxDescriptorSetUpdateAfterBindSampledImages": 196608,
             "maxPerStageDescriptorUpdateAfterBindStorageImages": 196608,
             "maxDescriptorSetUpdateAfterBindStorageImages": 196608,
             "maxPerStageDescriptorUpdateAfterBindSamplers": 24000,
             "maxDescriptorSetUpdateAfterBindSamplers": 24000,
-            "maxPerStageUpdateAfterBindResources": 327688,
-            "maxUpdateAfterBindDescriptorsInAllPools": 351680,
+            "maxPerStageUpdateAfterBindResources": 393224,
+            "maxUpdateAfterBindDescriptorsInAllPools": 417216,
         },
     },
 }

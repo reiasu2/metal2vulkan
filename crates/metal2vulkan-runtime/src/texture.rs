@@ -48,8 +48,9 @@ use crate::copy_out;
 use crate::counters::{Counters, Gauge, Metric, OverCause, OverCopyKind, Part, Site};
 use crate::device::{lock, Core, Device};
 use crate::error::{
-    Error, Gap, Limit, Refusal, RenderPassKind, StorageElementCase, TextureBacking,
-    TextureBytesCause, TextureViewKind,
+    ChromaPairsGap, ChromaPairsRule, Error, Gap, Limit, Refusal, RenderPassKind,
+    StorageElementCase, TextureBacking, TextureBytesCause, TextureFormatCause, TextureViewKind,
+    TwoPlaneGap, YCbCrPlanesGap,
 };
 use crate::handed::{Aliases, Handed};
 use crate::hazard::HeapId;
@@ -65,7 +66,9 @@ use crate::ImportHandle;
 use crate::PlaneLayout;
 use ash::vk;
 use metal2vulkan::device::FormatUsage;
-use metal2vulkan::metal::format::{self as formats, bicubic_texels_word, FormatEmulation};
+use metal2vulkan::metal::format::{
+    self as formats, bicubic_texels_word, FormatEmulation, WordAttachment, YCbCrMatrix, YCbCrRange,
+};
 use metal2vulkan::metal::resource_word::TextureWord;
 use metal2vulkan::metal::{
     PixelFormat, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
@@ -75,9 +78,9 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// `MTLStorageMode` of a texture. Shared, Managed and Private textures are all device images;
-/// Shared and Managed differ from Private only in that [`Texture::replace_region`] and
-/// [`Texture::get_bytes`] take them. A Managed texture made by [`Device::new_managed_texture`]
+/// `MTLStorageMode` of a texture. Shared, Managed, Private and Memoryless textures are all device
+/// images; Shared and Managed differ from Private only in that [`Texture::replace_region`] and
+/// [`Texture::get_bytes`] take them, and Memoryless from Private only in what Metal refuses of it. A Managed texture made by [`Device::new_managed_texture`]
 /// also has the consumer's bytes of it, which those two calls reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StorageMode {
@@ -87,7 +90,19 @@ pub enum StorageMode {
     Managed,
     /// `MTLStorageModePrivate`.
     Private,
-    /// `MTLStorageModeMemoryless`: refused, [`Gap::MemorylessTexture`].
+    /// `MTLStorageModeMemoryless`: a device image as a Private texture's, in device memory of its
+    /// own, where Metal's on an Apple GPU has none (the crate's README, the known gaps of
+    /// textures). As an attachment it loads as its pass's load action says and is stored at every
+    /// end of a rendering, as a `DontCare` store is, so its contents last the whole render encoder
+    /// across the renderings the encoder ends and begins again inside it, as Metal keeps a
+    /// memoryless attachment's contents for its encoder; a `Load` reads what the texture last
+    /// held, where Metal's contents are undefined. A heap's is an image of its own as well
+    /// ([`Device::new_heap_texture`]). Metal fails a command buffer that blits it, that draws or
+    /// dispatches a function using a texture slot it is bound at, whose encoder uses it as a
+    /// resource, or whose pass resolves into it
+    /// ([`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource): the
+    /// command records nothing, but for the pass, which runs), makes no view of it ([`Refusal::MemorylessView`]), and the
+    /// CPU reaches it no more than a Private texture ([`Refusal::TextureBytesPrivate`]).
     Memoryless,
 }
 
@@ -223,7 +238,8 @@ pub(crate) struct TextureInner {
     descriptor: TextureDescriptor,
     /// What holds its texels: its image, or a texture buffer's view of its buffer's bytes.
     body: Body,
-    /// The format of its views: the image's, or a view's own.
+    /// The format of its views: the texture's own, its image's but where it renders through its
+    /// word (whose image is of the word's format, `Plan::image_format`), or a view's own.
     format: vk::Format,
     /// Its views' format reads as storage without a format ([`Plan`]'s `storage_reads`).
     storage_reads: bool,
@@ -235,6 +251,9 @@ pub(crate) struct TextureInner {
     /// for its views' storage ([`Plan`]'s `extended`) (`VkImageViewUsageCreateInfo`): the image's
     /// that the format's features hold. `None` where its views take the image's.
     views_usage: Option<vk::ImageUsageFlags>,
+    /// The word its attachment views are of ([`Plan`]'s `attachment_word`), whose format its
+    /// image is of or lists; `None` where they are of its own format.
+    attachment_word: Option<WordAttachment>,
     /// How bytes move between the image and the CPU or another image; `None` where no copy is
     /// built.
     unit: Option<CopyUnit>,
@@ -270,6 +289,51 @@ pub(crate) struct TextureInner {
     /// draw bound it to a slot written or read at a level other than the constant 0, and given
     /// back with it.
     levels: Mutex<Option<LevelRun>>,
+    /// Whether its index's element of set 2 is its second plane, a texture of a format Metal holds
+    /// in two planes, which only the functions the runtime lowers for it read
+    /// ([`TextureObject::two_plane`], [`Gauge::TwoPlaneTextures`]).
+    two_plane: bool,
+    /// Whether its pixel format, a view's own, has a unorm, snorm or sRGB channel
+    /// (`metal::format::normalized_color`), decided at its making: a render pass's `Clear` of it
+    /// carries [`PrecisionNote::DeviceColorConversion`]
+    /// ([`RenderPassDescriptor::precision_notes`](crate::RenderPassDescriptor::precision_notes)).
+    normalized_color: bool,
+    /// What a texture over a surface's two planes holds beside its own image
+    /// ([`Buffer::new_ycbcr_texture`]); `None` for any other texture.
+    planes: Option<Box<Planes>>,
+}
+
+/// What a texture over a surface's two planes ([`Buffer::new_ycbcr_texture`]) holds beside its
+/// own image, which lies over the first plane: its second plane, a texture over the same buffer
+/// that no index of its own reaches, whose view is the texture's element of set 2's second-plane
+/// array. That plane is a two-plane YCbCr texture's chroma plane, or the alpha plane of a texture
+/// of a format with a second plane of its own (`metal::format::second_plane`), which a pass
+/// renders as an attachment of its own ([`TextureInner::alpha_plane`]). The command buffers that
+/// use the texture hold it, and so hold the plane until they complete.
+struct Planes {
+    plane: Texture,
+    /// The plane's view that is the texture's element of set 2, where that is not the plane's own
+    /// sampled view: an alpha plane's, read with its byte in every lane (the mapping
+    /// `metal::format::second_plane` names). It goes before the plane's image.
+    element: Option<vk::ImageView>,
+}
+
+impl Drop for Planes {
+    fn drop(&mut self) {
+        if let Some(element) = self.element {
+            let core = &self.plane.inner.core;
+            (core.pool).release(core, Free::PlaneView(element));
+        }
+    }
+}
+
+/// What a texture made over the first plane of a surface's two planes answers in place of its
+/// own ([`Buffer::new_ycbcr_texture`]): the texture's descriptor and, where it is not the made
+/// texture's own, its word; and its second plane.
+struct Answered {
+    descriptor: TextureDescriptor,
+    word: Option<u32>,
+    planes: Box<Planes>,
 }
 
 /// A texture's run of set 1's level elements ([`TextureInner`]'s `levels`): its first element,
@@ -344,6 +408,8 @@ pub(crate) struct AttachmentView {
     /// Its first layer: a slice, or a 3D image's depth plane.
     layer: u32,
     layers: u32,
+    /// A view of the image's second plane ([`TextureObject::plane_attachment`]).
+    plane: bool,
     view: vk::ImageView,
 }
 
@@ -377,12 +443,18 @@ struct AttachmentViews {
 /// other first slices and layer counts take the place of the least recently used.
 fn attachment_bound(d: &TextureDescriptor) -> usize {
     let levels = d.mipmap_level_count as usize;
-    match d.texture_type {
-        TextureType::Type3D => (0..d.mipmap_level_count)
-            .map(|level| (d.depth >> level).max(1) as usize)
-            .sum(),
-        _ => levels * (slices(d) as usize + 1),
-    }
+    // A 2D texture with a second plane renders each level of it too.
+    let planes = match formats::second_plane(d.pixel_format) {
+        Some(_) => levels,
+        None => 0,
+    };
+    planes
+        + match d.texture_type {
+            TextureType::Type3D => (0..d.mipmap_level_count)
+                .map(|level| (d.depth >> level).max(1) as usize)
+                .sum(),
+            _ => levels * (slices(d) as usize + 1),
+        }
 }
 
 /// Evicts the least recently taken views of `views` that no command buffer holds, to the reaper,
@@ -426,8 +498,12 @@ pub(crate) struct Attachment {
     pub(crate) home: vk::ImageLayout,
     /// The level's width and height.
     pub(crate) extent: [u32; 2],
-    /// The image's format, the view's.
+    /// The view's format: the image's, or the texture's word's (`word`).
     pub(crate) format: vk::Format,
+    /// The word the view is of (`metal::format::WordAttachment`), whose integer format renders
+    /// the texture's bits ([`Plan`]'s `attachment_word`): a pass clears it to the word of
+    /// Metal's clear (`crate::pass`). `None` for a view of the image's own format.
+    pub(crate) word: Option<WordAttachment>,
     /// The image's samples, one bit (`VkSampleCountFlags`).
     pub(crate) samples: vk::SampleCountFlags,
     /// The image renders as a linear colour attachment alone (`Image::stand_ins`): a pass that
@@ -436,6 +512,16 @@ pub(crate) struct Attachment {
     pub(crate) linear: bool,
     /// The image is 3D: a barrier names its one layer ([`barrier_layers`]).
     pub(crate) volume: bool,
+    /// The usage the view takes: its image's as made, or its own where it is of another format.
+    pub(crate) view_usage: vk::ImageUsageFlags,
+}
+
+impl Attachment {
+    /// The view takes the input attachment usage: a render pass object's subpass takes it as its
+    /// own input attachment (`crate::render_pass`).
+    pub(crate) fn input(&self) -> bool {
+        (self.view_usage).contains(vk::ImageUsageFlags::INPUT_ATTACHMENT)
+    }
 }
 
 /// A texture's bytes in a buffer, which [`Texture::replace_region`] and [`Texture::get_bytes`]
@@ -521,11 +607,14 @@ struct Views {
     core: Arc<Core>,
     sampled: Option<vk::ImageView>,
     storage: Option<vk::ImageView>,
+    /// The view of its texture's second plane, its element of set 2, where it has one.
+    plane: Option<vk::ImageView>,
 }
 
 impl Drop for Views {
     fn drop(&mut self) {
-        (self.core.pool).release(&self.core, Free::Views([self.sampled, self.storage]));
+        let views = [self.sampled, self.storage, self.plane];
+        (self.core.pool).release(&self.core, Free::Views(views));
     }
 }
 
@@ -572,6 +661,9 @@ pub(crate) struct Image {
     format: vk::Format,
     usage: vk::ImageUsageFlags,
     view_formats: Vec<vk::Format>,
+    /// The usage the image was made with, which its views of its own format take: where `usage`
+    /// is its plan's, a linear image in place over a buffer was made with its plan's linear usage.
+    made_usage: vk::ImageUsageFlags,
     /// The image is cube-compatible ([`Plan`]'s `cube`), so a cube view takes six of its layers.
     cube: bool,
     /// Of a surface plane's `LINEAR` image whose format renders only through
@@ -608,6 +700,16 @@ pub(crate) struct Image {
     /// A drawable's image ([`Device::new_drawable_texture`]): whose turn it is between the
     /// consumer's acquires and presents. `None` for every other image.
     drawable: Option<Drawable>,
+    /// The second plane of a texture of a format Metal holds in two planes
+    /// (`metal::format::second_plane`, `RGB10A8_2P_XR10`'s alpha plane), where shaders read the
+    /// texture or a pass renders it: an image of its own, of the texture's extent, levels and
+    /// layers ([`Plan::second_plane`]), in memory of the runtime's own, zeroed in its move home
+    /// as the texture's own image is, or a heap's texture's in its heap range past its own image
+    /// ([`plane_offset`]), moved from undefined where the texture's own image is (`crate::alias`).
+    /// Its sampled view is the texture's element of set 2 (`crate::arrays`), and a pass renders it
+    /// as a color attachment of its own ([`TextureObject::plane_attachment`]). `None` for every
+    /// other image.
+    plane: Option<Arc<Image>>,
     /// What holds the memory the image lies in, where it is not the image's own, while anything
     /// holds the image.
     _under: Option<Under>,
@@ -1229,9 +1331,10 @@ impl Image {
             shadow: true,
             resolving: None,
             aspects: self.aspects,
-            format: plan.format,
+            format: plan.image_format(),
             usage: plan.usage,
             view_formats: plan.view_formats.clone(),
+            made_usage: plan.image_usage(),
             cube: plan.cube,
             stand_ins: None,
             first: vk::ImageLayout::UNDEFINED,
@@ -1240,6 +1343,7 @@ impl Image {
             zero: None,
             imported: None,
             drawable: None,
+            plane: None,
             _under: None,
         });
         core.work.home(core, &made)?;
@@ -1332,6 +1436,12 @@ impl Drop for TextureInner {
         if !attachments.views.is_empty() {
             let views = attachments.views.drain(..).map(|(a, _)| a.view).collect();
             core.reaper.give(Job::Free(Free::AttachmentViews(views)));
+        }
+        if self.view.is_none() && self.emulation == FormatEmulation::ChromaPairs {
+            core.counters.fall(Gauge::ChromaTextures);
+        }
+        if self.two_plane {
+            core.counters.fall(Gauge::TwoPlaneTextures);
         }
         // A view's id and image are its parent's, which it keeps.
         if self.view.is_none() {
@@ -1450,7 +1560,7 @@ impl Device {
     /// [`Refusal::TextureSwizzleWithWrites`]); [`Refusal::TextureIndex`];
     /// [`Refusal::IndicesNotGranted`] for an index not granted; [`Limit::TextureSize`] and [`Limit::TextureSamples`] past the device's;
     /// [`Refusal::TextureBufferNotOverBuffer`] for a texture buffer's descriptor;
-    /// [`Gap::TextureFormat`] and [`Gap::MemorylessTexture`];
+    /// [`Gap::TextureFormat`];
     /// [`Limit::MemoryAllocations`] where its memory would take the device past its count;
     /// [`Error::Vulkan`] where the image or its memory cannot be made; [`Error::Quiesced`].
     pub fn new_texture(
@@ -1520,18 +1630,21 @@ impl Device {
         descriptor: &TextureDescriptor,
     ) -> Result<(vk::MemoryRequirements, bool), Error> {
         let (shape, plan, _) = self.prepare(descriptor)?;
-        let mut list = plan.format_list();
-        let info = image_info(descriptor, &shape, &plan, &mut list);
-        let mut dedicated = vk::MemoryDedicatedRequirements::default();
-        let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
-        let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
-        // SAFETY: the device is live, and `plan` was checked against its image format query.
-        unsafe { (self.core().device).get_device_image_memory_requirements(&query, &mut needs) };
-        let requirements = needs.memory_requirements;
-        Ok((
-            requirements,
-            dedicated.requires_dedicated_allocation != vk::FALSE,
-        ))
+        plane_read(descriptor, &plan)?;
+        let core = self.core();
+        let (own, dedicated) = image_requirements(core, descriptor, &shape, &plan);
+        // A texture with a second plane lies in the heap with it, after its own image
+        // ([`plane_offset`]).
+        let Some(second) = plan.second_of(descriptor) else {
+            return Ok((own, dedicated));
+        };
+        let (plane, apart) = image_requirements(core, descriptor, &shape, &second);
+        let both = vk::MemoryRequirements {
+            size: plane_offset(&own, &plane) + plane.size,
+            alignment: own.alignment.max(plane.alignment),
+            memory_type_bits: own.memory_type_bits & plane.memory_type_bits,
+        };
+        Ok((both, dedicated || apart))
     }
 
     /// For the device tests: whether the device's image of `d` takes the memory type of `class`
@@ -1543,6 +1656,14 @@ impl Device {
                 !dedicated
                     && requirements.memory_type_bits & (1 << self.core().memory_type(class)) != 0
             })
+    }
+
+    /// For the device tests: the bytes of the device's image of `d` (its memory requirements'
+    /// size), and whether the device requires an allocation of its own for it.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn image_bytes(&self, d: &TextureDescriptor) -> Result<(u64, bool), Error> {
+        let (requirements, dedicated) = self.heap_image_requirements(d)?;
+        Ok((requirements.size, dedicated))
     }
 
     /// `minimumLinearTextureAlignmentForPixelFormat:`: the device's linear row rounding, the
@@ -1644,7 +1765,12 @@ impl Device {
     /// known gaps of textures). The host reaches a Shared heap's texture as any texture's,
     /// through [`Texture::replace_region`] and [`Texture::get_bytes`], whose copies go through
     /// the GPU; where it lies in the block, the block's mapping over the image holds the device's
-    /// own layout, which Metal's texture states nothing of.
+    /// own layout, which Metal's texture states nothing of. A descriptor of `Memoryless`
+    /// storage, which Metal's heap takes whatever the heap's own mode, is an image of its own in
+    /// a heap of either class, as that Shared heap's texture is, at any `offset`, past the heap's
+    /// end too: plain Metal's takes none of its heap and is made at any offset of a placement
+    /// heap (the consumer's answers for it, its `heapOffset`, `isAliasable` and the heap's used
+    /// size, are the crate's README's).
     ///
     /// A texture buffer ([`TextureType::TextureBuffer`]) is made in place in the heap's bytes, as
     /// Metal's is: a buffer of its texels' bytes is placed at `offset` as
@@ -1664,10 +1790,12 @@ impl Device {
     /// `Device::import_dma_buf` and `Device::import_dma_bufs`; on a device without it, a texture in
     /// an imported block, a Shared one, is an image of its own as in any Shared heap), or an image
     /// the device requires an allocation of its own for or that does not take the memory type of
-    /// the block's class (the Private or the Shared type; for a Shared heap's image of its own, as
-    /// [`Device::heap_texture_size_and_align`]); [`Refusal::HeapTexturePlace`] for a heap range
+    /// the block's class (the Private or the Shared type; for a Shared heap's image of its own,
+    /// as [`Device::heap_texture_size_and_align`]); [`Refusal::HeapTexturePlace`] for a heap range
     /// that leaves its block, or a texture that does not fit in the heap at `offset` or is not
-    /// aligned there as the device requires ([`Device::heap_texture_size_and_align`]).
+    /// aligned there as the device requires ([`Device::heap_texture_size_and_align`]). A
+    /// `Memoryless` descriptor's texture, an image of its own whose place is not checked, takes
+    /// none of these but [`Error::NoSuchBlock`].
     pub fn new_heap_texture(
         &self,
         descriptor: &TextureDescriptor,
@@ -1714,7 +1842,8 @@ impl Device {
     /// unified memory (rule 2's unified-memory query, [`Device::has_unified_memory`]), a Shared
     /// heap's texture is an image of its own, its place in the heap checked against the size
     /// query's answers ([`Device::heap_texture_size_and_align`]) as an image in the heap's memory
-    /// is against its own.
+    /// is against its own. A `Memoryless` descriptor's is an image of its own in any heap, at any
+    /// offset, its place unchecked, as plain Metal's takes none of its heap.
     ///
     /// Err: [`Error::NoSuchBlock`]; for an image of its own, [`Device::heap_texture_size_and_align`]'s
     /// errors and [`Refusal::HeapTexturePlace`]; else [`Gap::HeapTexture`] for an exported block,
@@ -1728,6 +1857,11 @@ impl Device {
         offset: u64,
     ) -> Result<Source<'static>, Error> {
         let block = self.block(heap.block)?;
+        // A memoryless texture takes none of its heap: plain Metal makes one at any offset of a
+        // placement heap, past its end too (probe `memoryless_load_heap.m`).
+        if descriptor.storage_mode == StorageMode::Memoryless {
+            return Ok(Source::HeapOwn(block, heap));
+        }
         if block.memory.class == MemoryClass::Shared && !self.core().unified_memory() {
             let fit = self.heap_texture_size_and_align(descriptor)?;
             let (base, block_len) = (block.memory.base(), block.memory.len);
@@ -1876,6 +2010,18 @@ impl Device {
             unsafe { made.destroy(core) };
         }
         let (sampled, storage) = views?;
+        // Without the loop, a colour render target whose swapchain gives its images the input
+        // attachment usage is its own input in a render pass object's subpass, at home in the
+        // general layout, the one such a pass renders it in (`crate::render_pass`).
+        let inputs = !core.feedback_loop
+            && plan.aspects == vk::ImageAspectFlags::COLOR
+            && (swapchain.image_usage).contains(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT,
+            );
+        let home = match plan.home {
+            vk::ImageLayout::ATTACHMENT_OPTIMAL if inputs => vk::ImageLayout::GENERAL,
+            home => home,
+        };
         core.counters.rise(Gauge::Textures);
         let image = Arc::new(Image {
             core: Arc::clone(core),
@@ -1884,7 +2030,7 @@ impl Device {
             bytes: 0,
             sampled,
             storage,
-            home: plan.home,
+            home,
             attachment_reads: false,
             shadowing: None,
             shadow: false,
@@ -1893,6 +2039,7 @@ impl Device {
             format: plan.format,
             usage: swapchain.image_usage,
             view_formats: Vec::new(),
+            made_usage: swapchain.image_usage,
             cube: false,
             stand_ins: None,
             first: vk::ImageLayout::UNDEFINED,
@@ -1905,13 +2052,14 @@ impl Device {
                 turn: Mutex::new(Turn::New),
                 from_present: AtomicBool::new(false),
             }),
+            plane: None,
             _under: None,
         });
         // The texture's elements of set 1, written as it takes its index; a refusal frees the
         // views as `image` drops.
         let index = match index {
             Some(index) => {
-                let sampled = sampled.map(|view| (view, plan.home));
+                let sampled = sampled.map(|view| (view, home));
                 // SAFETY: the texture's views are live; its image is in its home layout whenever
                 // work uses it, from the upload after each acquire to its present.
                 let owner = unsafe {
@@ -1919,7 +2067,7 @@ impl Device {
                         &core.device,
                         &core.counters,
                         index,
-                        (sampled, storage),
+                        (sampled, storage, None),
                         None,
                     )
                 }?;
@@ -1927,6 +2075,11 @@ impl Device {
             }
             None => None,
         };
+        // A 4:2:2 texture counts live while it lives ([`Gauge::ChromaTextures`]).
+        if plan.emulation == FormatEmulation::ChromaPairs {
+            core.counters.rise(Gauge::ChromaTextures);
+        }
+        let normalized_color = formats::normalized_color(d.pixel_format);
         let inner = TextureInner {
             core: Arc::clone(core),
             descriptor: d,
@@ -1935,6 +2088,7 @@ impl Device {
             storage_reads: plan.storage_reads,
             twin: plan.twin,
             views_usage: None,
+            attachment_word: None,
             unit: plan.unit,
             index,
             word: plan.word,
@@ -1947,6 +2101,9 @@ impl Device {
             attachments: Mutex::default(),
             shadow: None,
             levels: Mutex::new(None),
+            two_plane: false,
+            normalized_color,
+            planes: None,
         };
         Ok(Texture {
             inner: Arc::new(inner),
@@ -2001,6 +2158,23 @@ impl Device {
         source: Source<'_>,
         fence: Option<&mut dyn RestoreFence>,
     ) -> Result<Texture, Error> {
+        self.texture_answered(descriptor, reach, source, fence, None)
+    }
+
+    /// [`Device::texture`]'s texture, answering as `answered` says where it is given: a texture
+    /// over the first plane of a surface's two planes, made of that plane's descriptor, answers
+    /// the texture's descriptor and word, and its index's second-plane element is its second
+    /// plane's ([`Buffer::new_ycbcr_texture`]): a two-plane YCbCr texture's chroma plane, or the
+    /// alpha plane of a texture of a format with a second plane of its own, which then holds no
+    /// second image of its own.
+    fn texture_answered(
+        &self,
+        descriptor: &TextureDescriptor,
+        reach: Reach,
+        source: Source<'_>,
+        fence: Option<&mut dyn RestoreFence>,
+        answered: Option<Answered>,
+    ) -> Result<Texture, Error> {
         let d = *descriptor;
         let (shape, mut plan, usage) = self.prepare(&d)?;
         let index = match reach {
@@ -2011,6 +2185,44 @@ impl Device {
             Reach::Views => None,
         };
         let core = self.core();
+        // A texture of a format with a second plane that shaders read or a pass renders holds the
+        // plane in an image of its own ([`Image`]'s `plane`), made first, so that it frees itself
+        // where the texture's own image fails: none lies over a buffer's bytes, where the plane is
+        // a texture of its own over the surface's second plane (`answered`). In a heap it lies
+        // past the texture's own image in its range ([`plane_offset`]), which reaches to its end
+        // (`planed_end`, from the range's first byte).
+        let mut planed_end = None;
+        plane_read(&d, &plan)?;
+        let plane = match plan.second_of(&d) {
+            Some(_) if answered.is_some() => None,
+            Some(_) if matches!(source, Source::Over(..)) => {
+                return Err(Error::Unsupported(Gap::TextureOverBuffer {
+                    pixel_format: d.pixel_format,
+                }));
+            }
+            Some(second) => {
+                let bind = match &source {
+                    Source::Heap(block, heap, offset) => {
+                        let (own, _) = image_requirements(core, &d, &shape, &plan);
+                        let (planed, _) = image_requirements(core, &d, &shape, &second);
+                        let at = plane_offset(&own, &planed);
+                        planed_end = Some(at.saturating_add(planed.size));
+                        Bind::Heap {
+                            memory: block.memory.device_memory(),
+                            class: block.memory.class,
+                            base: block.memory.base(),
+                            block_len: block.memory.len,
+                            heap: *heap,
+                            offset: offset.saturating_add(at),
+                        }
+                    }
+                    _ => Bind::Pooled,
+                };
+                let zeroed = matches!(source, Source::Plain | Source::Managed(..));
+                Some(second_plane(core, &d, &shape, &second, bind, zeroed)?)
+            }
+            None => None,
+        };
         // A heap's texture takes the heap's id in the hazard sets, and its image's first byte in
         // the heap's block is its placement's.
         let (heap_id, heap_at) = match &source {
@@ -2094,8 +2306,9 @@ impl Device {
                     }),
                 )
             }
-            // On a device without unified memory, an image of its own in device memory
-            // (`heap_source`); the texture holds the heap's block, as one in it does.
+            // An image of its own in device memory (`heap_source`): a Shared heap's on a device
+            // without unified memory, a memoryless one's in any heap; the texture holds the heap's
+            // block, as one in it does.
             Source::HeapOwn(block, _) => (Bind::Pooled, Some(Under::Heap { block, at: None })),
             Source::Over(..)
                 if named
@@ -2226,15 +2439,21 @@ impl Device {
         // bytes meet its (`crate::alias`). Placed over another's bytes, it is unmoved: its first
         // use in the command stream moves it from undefined, after every command before it, and
         // no upload does.
+        // A second plane lies past it in the range, and moves with it.
         let place = (heap_id.as_ref().zip(heap_at)).map(|(heap, at)| {
             let moved = Moved {
                 image,
                 home,
                 aspects: plan.aspects,
+                plane: plane.as_ref().map(|plane| plane.image),
             };
-            Placement::new(heap, at, at.saturating_add(bytes), Some(moved))
+            let end = planed_end.unwrap_or(bytes).max(bytes);
+            Placement::new(heap, at, at.saturating_add(end), Some(moved))
         });
         let unmoved = place.as_ref().is_some_and(|place| place.unmoved());
+        if let Some(plane) = plane.as_ref().filter(|_| unmoved) {
+            plane.homed.store(true, Ordering::Relaxed);
+        }
         let image = Arc::new(Image {
             core: Arc::clone(core),
             image,
@@ -2248,15 +2467,23 @@ impl Device {
             shadow: false,
             resolving,
             aspects: plan.aspects,
-            format: plan.format,
+            format: plan.image_format(),
             // A linear image in place takes the attachment usage for its resolves where they stay
-            // within reach.
+            // within reach, and the input attachment usage where its query took it
+            // (`Plan::linear_usage`).
             usage: match (laid_over, resolved) {
-                (true, true) => plan.usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                (true, false) => plan.usage,
+                (true, true) => linear_input_usage(
+                    plan.usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    plan.linear_inputs,
+                ),
+                (true, false) => linear_input_usage(plan.usage, plan.linear_inputs),
                 (false, _) => plan.image_usage(),
             },
             view_formats: plan.view_formats.clone(),
+            made_usage: match laid_over {
+                true => plan.linear_usage(),
+                false => plan.image_usage(),
+            },
             cube: plan.cube,
             stand_ins: None,
             first,
@@ -2266,6 +2493,7 @@ impl Device {
             released: Mutex::new(None),
             zero,
             drawable: None,
+            plane,
             _under: block,
         });
         // In place over host memory's import, the block its move home saves the bytes under it
@@ -2281,20 +2509,39 @@ impl Device {
             *lock(scratch) = Some(Arc::new(Block::new(memory, Arc::clone(core))));
         }
         let shadow = ShadowView::of(&image, &plan, index, shape.view_type, whole);
+        // The texture's second plane, its element of set 2, where its format is one Metal holds
+        // in two planes: the second plane over a surface's bytes (a two-plane YCbCr texture's
+        // chroma plane, or an alpha plane through its element's mapping), or the second image of
+        // a texture whose own image holds the first plane ([`Image`]'s `plane`), its view in its
+        // image's home layout.
+        let plane: Option<crate::arrays::Sampled> = (answered.as_ref())
+            .and_then(|answered| {
+                let planes = &answered.planes;
+                let image = planes.plane.inner.imaged();
+                (planes.element.or(image.sampled)).map(|view| (view, image.home))
+            })
+            .or_else(|| {
+                (image.plane.as_ref())
+                    .and_then(|plane| plane.sampled.map(|view| (view, plane.home)))
+            });
+        let two_plane = index.is_some() && plane.is_some();
         // The texture's elements of set 1, written as it takes its index; a refusal frees the
         // image as `image` drops.
         let index = match index {
             Some(index) => {
                 let element = sampled.filter(|_| plan.read).map(|view| (view, home));
                 let looped = sampled.filter(|_| image.looped());
-                // SAFETY: the texture's views are live; its image is in its home layout whenever
-                // work uses it, the upload of the next commit going first.
+                // SAFETY: the texture's views are live; its image, and a chroma plane's or its
+                // second plane's, are in their home layouts whenever work uses them, the upload
+                // of the next commit going first; a chroma plane is given only where the set
+                // holds the second-plane array (`Buffer::new_ycbcr_texture`), and a second plane
+                // is made only there (its format's mapping refuses it elsewhere).
                 let owner = unsafe {
                     (core.arrays).place_texture(
                         &core.device,
                         &core.counters,
                         index,
-                        (element, storage),
+                        (element, storage, plane),
                         looped,
                     )
                 }?;
@@ -2303,17 +2550,38 @@ impl Device {
             None => None,
         };
         let views_usage = plan.own_views(image.usage);
+        // A 4:2:2 texture counts live while it lives ([`Gauge::ChromaTextures`]).
+        if plan.emulation == FormatEmulation::ChromaPairs {
+            core.counters.rise(Gauge::ChromaTextures);
+        }
+        // So does one whose second plane is its element of set 2 ([`Gauge::TwoPlaneTextures`]).
+        if two_plane {
+            core.counters.rise(Gauge::TwoPlaneTextures);
+        }
+        // A two-plane YCbCr texture answers its own descriptor and word; its copy unit is its luma
+        // plane's, which its copies over the buffer move, and no copy of its bytes takes it
+        // ([`TextureObject::unit`]).
+        let (descriptor, word, planes) = match answered {
+            Some(answered) => (
+                answered.descriptor,
+                answered.word.unwrap_or(plan.word),
+                Some(answered.planes),
+            ),
+            None => (d, plan.word, None),
+        };
+        let normalized_color = formats::normalized_color(descriptor.pixel_format);
         let inner = TextureInner {
             core: Arc::clone(core),
-            descriptor: d,
+            descriptor,
             body: Body::Image(image),
             format: plan.format,
             storage_reads: plan.storage_reads,
             twin: plan.twin,
             views_usage,
+            attachment_word: plan.attachment_word,
             unit: plan.unit,
             index,
-            word: plan.word,
+            word,
             id: core.ids.take(),
             heap: heap_id,
             place,
@@ -2323,6 +2591,9 @@ impl Device {
             attachments: Mutex::default(),
             shadow,
             levels: Mutex::new(None),
+            two_plane,
+            normalized_color,
+            planes,
         };
         // Over a buffer of no device copy, the commands track what they write while it lives
         // (`crate::over`).
@@ -2375,6 +2646,9 @@ impl Device {
         };
         if !unmoved {
             core.work.home(core, texture.inner.imaged())?;
+            if let Some(plane) = &texture.inner.imaged().plane {
+                core.work.home(core, plane)?;
+            }
         }
         if texture.inner.imaged().imported.is_some() {
             core.counters.count(Metric::TexturesInPlaceOverImports);
@@ -2382,7 +2656,9 @@ impl Device {
         // The wait for the restore, counted with the submissions not yet seen complete as it began
         // and whether the restore went ahead of a group's command buffers with uploads that use
         // memory another API shares, in a part of their own, which the submit thread set before
-        // its `vkQueueSubmit2` (`Metrics::restoring_makes`).
+        // its `vkQueueSubmit2` (`Metrics::restoring_makes`). It returns once the batch completed
+        // or the device is lost, a failed call made again (`crate::complete::Done::wait`): the
+        // write-back of the host's bytes never runs after the make returns, an error included.
         if let Some(shared) = shared {
             let began = crate::host_time();
             let completed = core.done.completed();
@@ -2450,6 +2726,18 @@ struct Plan {
     /// of a storage view, and its own format's views take the usage that format holds
     /// (`VUID-VkImageViewCreateInfo-usage-02275`).
     extended: bool,
+    /// The word a pass renders the texture through (`metal::format::WordAttachment`): a
+    /// single-sample colour render target of a format the device samples but does not render,
+    /// whose word's unsigned integer format it renders (`WordAttachment::of`, the query the
+    /// translator gives a pipeline's attachment the word by). The image is of the word's format
+    /// ([`Plan::image_format`]), which holds each of its usages, so it takes no extended usage;
+    /// it is mutable and lists the texture's own format, of the same compatibility class
+    /// (`VUID-VkImageCreateInfo-pNext-06722`), whose views (sampled, storage) take the usage that
+    /// format holds ([`Plan::own_views`]: `VUID-VkImageViewCreateInfo-usage-02274`, `-08931`).
+    /// Its attachment views are of the word's format ([`TextureObject::attachment`]), and copies
+    /// move its bytes, the two formats' texels being the same size. `None` for every other
+    /// texture: a multisampled one, and one whose usage lacks `RenderTarget`, among them.
+    attachment_word: Option<WordAttachment>,
     /// A draw may read an attachment of its own pass through the texture, and each sampled view
     /// has a second element ([`Image`]'s `attachment_reads`): the image has the feedback usage on
     /// a device with the attachment feedback loop, and a shadow on one without it.
@@ -2496,6 +2784,23 @@ struct Plan {
     /// ([`check_over`]). Where the image with them does not lie as the texture's bytes do, it is
     /// made without them, in place, and a draw reads it through its shadow.
     linear_loop: bool,
+    /// The linear image of a texture in place over a buffer takes the input attachment usage too,
+    /// so that a render pass object's subpass of the own inputs form takes it as its own input
+    /// attachment (`crate::render_pass`), as it takes an optimal image that has it: on a device
+    /// without the loop, where the plan renders a colour format, the device's linear tiling
+    /// features hold the colour attachment and its image format query makes the linear image with
+    /// it at the texture's extent ([`check_over`]). Where the image with it does not lie as the
+    /// texture's bytes do, it is made without it, in place, and a pass that attaches it below
+    /// `IN_PLACE_COLORS` takes the no inputs form.
+    linear_inputs: bool,
+    /// The second plane of a texture a pass renders, `RGB10A8_2P_XR10`'s alpha plane, is at home
+    /// in the attachment feedback layout and sampled there through its set-2 element
+    /// ([`Plan::second_plane`]), so that a draw's `[[color(n)]]` read of the attachment reads its
+    /// alpha there (`PushField::FetchedPlane`): where the texture's own image reads attachments
+    /// through the loop (`attachment_reads` on a device with it) and the device's image format
+    /// query makes the plane with the sampled and feedback usages at the texture's extent
+    /// ([`planned`]).
+    plane_loop: bool,
 }
 
 impl Plan {
@@ -2512,9 +2817,13 @@ impl Plan {
     /// usage, and without the sampled usage where shaders do not read the texture, as a colour
     /// render target takes it for attachment reads alone, but where a draw reads it through the
     /// attachment feedback loop (`linear_loop`), which takes both; with the colour attachment
-    /// usage where a pass resolves into it (`linear_resolves`).
+    /// usage where a pass resolves into it (`linear_resolves`); with the input attachment usage
+    /// where its query takes it (`linear_inputs`), else a pass that attaches it takes the no
+    /// inputs form (`crate::render_pass`).
     fn linear_usage(&self) -> vk::ImageUsageFlags {
-        let mut usage = self.usage & !vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+        let mut usage = self.usage
+            & !(vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT
+                | vk::ImageUsageFlags::INPUT_ATTACHMENT);
         if !self.read {
             usage &= !vk::ImageUsageFlags::SAMPLED;
         }
@@ -2525,19 +2834,21 @@ impl Plan {
             usage |=
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         }
+        if self.linear_inputs {
+            usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        }
         usage
     }
 
     /// Whether a draw may read an attachment of its own pass through a texture of the plan, where
     /// its image takes the feedback usage or a shadow: a colour render target, read by shaders or
-    /// not, with a storage view or not, on a device that reads attachments, as Metal reads any
-    /// render target. Vulkan's feedback layout asks the attachment and sampled usages beside the
-    /// feedback usage (`VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-07006`) and bars none, the
-    /// storage usage included; in it the image is only rendered and sampled. A target not read
-    /// takes the sampled usage for the reads alone (`plan`).
-    fn reads_attachments(&self, core: &Core) -> bool {
-        core.attachment_reads
-            && self.sampled.is_some()
+    /// not, with a storage view or not, as Metal reads any render target. Vulkan's feedback layout
+    /// asks the attachment and sampled usages beside the feedback usage
+    /// (`VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-07006`) and bars none, the storage usage
+    /// included; in it the image is only rendered and sampled. A target not read takes the sampled
+    /// usage for the reads alone (`plan`).
+    fn reads_attachments(&self) -> bool {
+        self.sampled.is_some()
             && self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             && self.aspects == vk::ImageAspectFlags::COLOR
     }
@@ -2548,7 +2859,7 @@ impl Plan {
     fn shadow_offered(&self, core: &Core, shape: &Shape) -> bool {
         let mut list = self.format_list();
         let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(self.format)
+            .format(self.image_format())
             .ty(shape.image_type)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(SHADOW_USAGE)
@@ -2571,6 +2882,7 @@ impl Plan {
             resolves: false,
             linear_resolves: false,
             linear_loop: false,
+            linear_inputs: false,
             view_formats: self.view_formats.clone(),
             ..*self
         }
@@ -2586,8 +2898,71 @@ impl Plan {
             attachment_reads: false,
             linear_resolves: false,
             linear_loop: false,
+            linear_inputs: false,
             ..self.unextended()
         }
+    }
+
+    /// The plan of the second plane, of `format` read through `components`, of a texture of the
+    /// plan ([`Image`]'s `plane`): its samples; where shaders read the texture or a draw reads its
+    /// attachment there (`plane_loop`), sampled through a view of that mapping (an
+    /// `RGB10A8_2P_XR10` alpha plane's byte in every lane, of which the texture's sites take
+    /// those its swizzle reads alpha into, the translator's `lower::texture::extended_unorm`);
+    /// where a pass renders it, of the color attachment usage; at home in the attachment feedback
+    /// layout, of its usage, under `plane_loop`, else shader-read-only where shaders read it and
+    /// the attachment layout where they do not; cleared in its move home, and no other view or
+    /// use.
+    fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
+        let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        let looped = render && self.plane_loop;
+        let sampled = self.read || looped;
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
+        if sampled {
+            usage |= vk::ImageUsageFlags::SAMPLED;
+        }
+        if render {
+            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        if looped {
+            usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+        }
+        Plan {
+            format,
+            usage,
+            sampled: sampled.then_some((components, vk::ImageAspectFlags::COLOR)),
+            read: self.read,
+            storage: false,
+            twin: None,
+            storage_reads: false,
+            home: match (looped, self.read) {
+                (true, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+                (false, true) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                (false, false) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+            },
+            extended: false,
+            attachment_word: None,
+            attachment_reads: false,
+            aspects: vk::ImageAspectFlags::COLOR,
+            unit: None,
+            emulation: FormatEmulation::Direct,
+            supported: usage,
+            view_formats: Vec::new(),
+            cube: false,
+            resolves: false,
+            linear_resolves: false,
+            linear_loop: false,
+            linear_inputs: false,
+            ..*self
+        }
+    }
+
+    /// The plan of the second plane of a texture of `d` and the plan ([`Plan::second_plane`]),
+    /// where its format has one ([`formats::second_plane`]) and shaders read it or a pass renders
+    /// it; `None` else.
+    fn second_of(&self, d: &TextureDescriptor) -> Option<Plan> {
+        let (format, components) = formats::second_plane(d.pixel_format)?;
+        let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        (self.read || render).then(|| self.second_plane(format.into(), components.into()))
     }
 
     /// The plan without the storage usage for its views of another format (`extended`).
@@ -2622,17 +2997,19 @@ impl Plan {
     }
 
     /// The usage its own format's views take (`VkImageViewUsageCreateInfo`) of the image's
-    /// `usage`: the usage that format holds where it is extended (`extended`); `None`, the
-    /// image's, elsewhere.
+    /// `usage`: the usage that format holds where the image is of extended usage for its views'
+    /// storage (`extended`), or of its word's format (`attachment_word`); `None`, the image's,
+    /// elsewhere.
     fn own_views(&self, usage: vk::ImageUsageFlags) -> Option<vk::ImageUsageFlags> {
-        self.extended.then_some(usage & self.supported)
+        (self.extended || self.attachment_word.is_some()).then_some(usage & self.supported)
     }
 
     /// The image's create flags over `shape`'s: mutable where it lists formats for its views,
     /// cube-compatible where the plan makes it so, of extended usage where it is extended, and
-    /// 2D-array-compatible where it is a 3D image of the colour attachment usage, so that a pass
-    /// renders into one depth plane of a level through a 2D view of it
-    /// ([`TextureObject::attachment`]): `VUID-VkImageViewCreateInfo-image-06728`.
+    /// 2D-array-compatible where it is a 3D
+    /// image of the colour attachment usage, so that a pass renders into one depth plane of a
+    /// level through a 2D view of it ([`TextureObject::attachment`]):
+    /// `VUID-VkImageViewCreateInfo-image-06728`.
     fn flags(&self, shape: &Shape) -> vk::ImageCreateFlags {
         let mut flags = shape.flags;
         if !self.view_formats.is_empty() {
@@ -2650,6 +3027,13 @@ impl Plan {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
         flags
+    }
+
+    /// The image's format: its word's where the texture renders through it (`attachment_word`),
+    /// else the texture's own.
+    fn image_format(&self) -> vk::Format {
+        self.attachment_word
+            .map_or(self.format, |word| word.word_format().into())
     }
 
     /// The image's format list, which its create info and its format queries chain where it is
@@ -2859,6 +3243,16 @@ fn check_over(
         plan.linear_loop = true;
         plan.linear_loop = fits(linear_extent(core, shape, plan, laid.handle()));
     }
+    // In place, on a device without the loop, its linear image takes the input attachment usage
+    // where it renders a colour format, its tiling's features hold the colour attachment and the
+    // query makes the image with it, so a render pass object's subpass takes it as its own input
+    // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
+    let renders = plan.aspects == vk::ImageAspectFlags::COLOR
+        && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+    if !spilled && extent && features && !core.feedback_loop && renders && attached {
+        plan.linear_inputs = true;
+        plan.linear_inputs = fits(linear_extent(core, shape, plan, laid.handle()));
+    }
     Ok(if spilled {
         Err(OverCause::Spilled)
     } else if !extent {
@@ -3019,9 +3413,15 @@ fn linear_extent(
     if plan.extended && (core.extended_linear_refused).load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
+    // The device tests' stand-in for a device whose linear query refuses the input usage.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    if plan.linear_inputs && (core.linear_inputs_refused).load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
     let mut list = plan.format_list();
     let mut linear = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(plan.format)
+        .format(plan.image_format())
         .ty(shape.image_type)
         .tiling(vk::ImageTiling::LINEAR)
         .usage(plan.linear_usage())
@@ -3126,9 +3526,6 @@ fn linear_layout(
 /// an unknown usage is every usage, as Metal takes it.
 fn checked(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
     let shape = shape(d)?;
-    if d.storage_mode == StorageMode::Memoryless {
-        return Err(Error::Unsupported(Gap::MemorylessTexture));
-    }
     Ok((shape, usage_taken(d)))
 }
 
@@ -3226,6 +3623,24 @@ pub(crate) fn shape(d: &TextureDescriptor) -> Result<Shape, Error> {
             sample_count: d.sample_count,
         });
     }
+    // Metal's rules for a 4:2:2 texture: 2D, of an even width and one level.
+    if matches!(d.pixel_format, PixelFormat::GBGR422 | PixelFormat::BGRG422) {
+        let rule = if d.texture_type != T::Type2D {
+            Some(ChromaPairsRule::TextureType)
+        } else if !d.width.is_multiple_of(2) {
+            Some(ChromaPairsRule::OddWidth)
+        } else if d.mipmap_level_count != 1 {
+            Some(ChromaPairsRule::Levels)
+        } else {
+            None
+        };
+        if let Some(rule) = rule {
+            return refused(Refusal::ChromaPairs {
+                pixel_format: d.pixel_format,
+                rule,
+            });
+        }
+    }
     let max = match multisample || one_d {
         true => 1,
         false => 32 - d.width.max(d.height).max(d.depth).leading_zeros(),
@@ -3288,9 +3703,35 @@ fn planned(
 ) -> Result<Plan, Error> {
     let mut plan = form(core, d, usage)?;
     let pf = d.pixel_format;
-    let gap = || Error::Unsupported(Gap::TextureFormat { pixel_format: pf });
+    let gap = |cause| {
+        Error::Unsupported(Gap::TextureFormat {
+            pixel_format: pf,
+            cause,
+        })
+    };
+    // A texture of a format with a second plane that shaders read or a pass renders holds the
+    // plane in an image of its own ([`Image`]'s `plane`): one of a type but 2D, or that shaders
+    // read on a device that holds no set 2 layout (`crate::arrays`), whose element the plane's
+    // sampled view is, a 2D image's, is not made.
+    if plan.second_of(d).is_some()
+        && ((plan.read && core.arrays.planes_layout().is_none())
+            || d.texture_type != TextureType::Type2D)
+    {
+        return Err(gap(TextureFormatCause::SecondPlane));
+    }
     let profile = core.translator.profile();
-    let (view_formats, stored) = view_formats(profile, pf, usage, &plan);
+    let (mut view_formats, stored) = view_formats(profile, pf, usage, &plan);
+    // A texture that renders through its word is an image of the word's format that lists its
+    // own (`Plan::attachment_word`).
+    if let Some(word) = plan.attachment_word {
+        let word: vk::Format = word.word_format().into();
+        if view_formats.is_empty() {
+            view_formats.push(plan.format);
+        }
+        if !view_formats.contains(&word) {
+            view_formats.push(word);
+        }
+    }
     plan.view_formats = view_formats;
     plan.extended = extend
         && stored
@@ -3310,10 +3751,10 @@ fn planned(
         false => vk::ImageCreateFlags::empty(),
     };
     // A draw may read an attachment of its own pass through such a texture
-    // (`crate::render_encoder`), where the device reads attachments: in the feedback layout where
-    // it has the attachment feedback loop, else through a copy into the image's shadow. The image
-    // takes the sampled usage for it where shaders do not read the texture.
-    let mut attachment_reads = plan.reads_attachments(core);
+    // (`crate::render_encoder`): in the feedback layout where the device has the attachment
+    // feedback loop, else through a copy into the image's shadow. The image takes the sampled
+    // usage for it where shaders do not read the texture.
+    let mut attachment_reads = plan.reads_attachments();
     let looped = attachment_reads && core.feedback_loop;
     let mut image_usage = plan.usage;
     if attachment_reads {
@@ -3344,7 +3785,7 @@ fn planned(
     };
     let mut list = plan.format_list();
     let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(plan.format)
+        .format(plan.image_format())
         .ty(shape.image_type)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(image_usage | resolve_usage)
@@ -3398,7 +3839,26 @@ fn planned(
             properties = core.image_format_properties(&info.usage(image_usage));
         }
     }
-    let properties = properties.ok_or_else(gap)?;
+    // Without the loop, a pass whose colours are each their own input renders through a render
+    // pass object whose one subpass takes each as its input attachment too (`crate::render_pass`,
+    // the own inputs form): a colour render target's image takes the input attachment usage where
+    // its query makes the image with it, at home in the general layout, the one such a pass
+    // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
+    // inputs form.
+    let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
+    let inputs = !core.feedback_loop
+        && properties.is_some()
+        && plan.aspects == vk::ImageAspectFlags::COLOR
+        && image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        && plan.supported.contains(input)
+        && takes(&core.image_format_properties(&info.usage(image_usage | input)));
+    if inputs {
+        image_usage |= input;
+        if plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
+            plan.home = vk::ImageLayout::GENERAL;
+        }
+    }
+    let properties = properties.ok_or_else(|| gap(TextureFormatCause::ImageQuery))?;
     size_within(shape.extent, shape.layers, &properties)?;
     if !d.sample_count.is_power_of_two() || !properties.sample_counts.contains(plan.samples) {
         return Err(Error::Limit(Limit::TextureSamples {
@@ -3410,6 +3870,21 @@ fn planned(
     plan.attachment_reads = attachment_reads;
     plan.cube = cube;
     plan.resolves = resolves;
+    // The second plane of a render target whose own image reads attachments through the loop is
+    // at home in the feedback layout, where the device's image format query makes it so at the
+    // texture's extent (`Plan::plane_loop`).
+    if attachment_reads && looped {
+        plan.plane_loop = true;
+        if let Some(second) = plan.second_of(d) {
+            let info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(second.format)
+                .ty(shape.image_type)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(second.usage)
+                .flags(second.flags(shape));
+            plan.plane_loop = fits(&core.image_format_properties(&info));
+        }
+    }
     if !plan.read && !attachment_reads {
         plan.sampled = None;
     }
@@ -3417,12 +3892,19 @@ fn planned(
 }
 
 /// Whether a format held so gives Metal's values through its view, with no conversion in the
-/// shader.
+/// shader but the one every identity function makes where a texture's word names it: an
+/// extended-range format held as the UNORM codes of its bits (`ExtendedRangeUnorm`), whose
+/// `float` sample, gather and read map the codes to Metal's values; or the one a function
+/// lowered for the texture makes: a 4:2:2 format held as its bytes (`ChromaPairs`), whose reads,
+/// samples and gathers a function lowered under `LoweringInputs::chroma_pairs` or
+/// `chroma_handles` decodes ([`chroma_pairs_use`] refuses its other uses).
 fn viewed(emulation: FormatEmulation) -> bool {
     matches!(
         emulation,
         FormatEmulation::Direct
             | FormatEmulation::SwizzledView
+            | FormatEmulation::ExtendedRangeUnorm
+            | FormatEmulation::ChromaPairs
             | FormatEmulation::AlphaInRed
             | FormatEmulation::RotatedView
             | FormatEmulation::XChannel
@@ -3517,22 +3999,68 @@ fn reached(pf: PixelFormat, usage: TextureUsage) -> bool {
         || (usage.contains(TextureUsage::RENDER_TARGET) && !formats::is_depth_stencil(pf))
 }
 
+/// The uses a texture of `d` (a 4:2:2 format) and `usage` asks that the runtime does not build
+/// ([`Gap::ChromaPairsUse`]): shader writes, render-target usage and a swizzle. Its image holds
+/// the bytes, which only the functions lowered for it read as Metal's texels.
+fn chroma_pairs_use(d: &TextureDescriptor, usage: TextureUsage) -> Result<(), Error> {
+    let cause = if usage.contains(TextureUsage::SHADER_WRITE) {
+        ChromaPairsGap::ShaderWrite
+    } else if usage.contains(TextureUsage::RENDER_TARGET) {
+        ChromaPairsGap::RenderTarget
+    } else if d.swizzle != TextureSwizzleChannels::DEFAULT {
+        ChromaPairsGap::Swizzle
+    } else {
+        return Ok(());
+    };
+    Err(Error::Unsupported(Gap::ChromaPairsUse { cause }))
+}
+
 /// What a texture of `d` and `usage` holds in its views, as its own image or as a view of
 /// another's: the format and how it holds Metal's, the aspects, the sampled view's components and
 /// aspect, whether it has a storage view, the image usage its uses ask, its home layout, the copy
 /// unit and the word. An image's own parts, its format list, the feedback usage and the format
 /// query's checks, are `plan`'s.
+///
+/// A single-sample colour render target of a format the device samples but does not render,
+/// whose word's integer format it renders (`WordAttachment::of`), renders through a view of its
+/// word ([`Plan`]'s `attachment_word`), in an image of the word's format: its own format is asked
+/// for its other usages, and must hold the texels directly, as its views read the word's bits.
 fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan, Error> {
     let pf = d.pixel_format;
-    let gap = || Error::Unsupported(Gap::TextureFormat { pixel_format: pf });
-    let word = TextureWord::of(pf, d.swizzle).ok_or_else(gap)?.0;
-    let profile = core.translator.profile();
-    let mapping =
-        formats::vk_format(pf, &formats::texture_usages(pf, usage), profile).map_err(|_| gap())?;
-    if !viewed(mapping.emulation) {
-        return Err(gap());
+    let gap = |cause| {
+        Error::Unsupported(Gap::TextureFormat {
+            pixel_format: pf,
+            cause,
+        })
+    };
+    // A 4:2:2 use the runtime does not build is its own gap, asked before the format query,
+    // which offers the bytes' image no render-target use.
+    if matches!(pf, PixelFormat::GBGR422 | PixelFormat::BGRG422) {
+        chroma_pairs_use(d, usage)?;
     }
-    let block = mapping.format.block().ok_or_else(gap)?;
+    let word = (TextureWord::of(pf, d.swizzle))
+        .ok_or_else(|| gap(TextureFormatCause::Word))?
+        .0;
+    let profile = core.translator.profile();
+    let render = usage.contains(TextureUsage::RENDER_TARGET);
+    let attachment_word = (render && !multisampled(d.texture_type))
+        .then(|| WordAttachment::of(pf, profile))
+        .flatten();
+    let mut usages = formats::texture_usages(pf, usage);
+    if attachment_word.is_some() {
+        usages.remove(&FormatUsage::ColorAttachment);
+    }
+    let mapping = (formats::vk_format(pf, &usages, profile))
+        .map_err(|_| gap(TextureFormatCause::FormatQuery))?;
+    if !viewed(mapping.emulation) {
+        return Err(gap(TextureFormatCause::Conversion));
+    }
+    let direct = mapping.emulation == FormatEmulation::Direct
+        && formats::direct_format(pf) == Some(mapping.format);
+    if attachment_word.is_some() && !direct {
+        return Err(gap(TextureFormatCause::WordOwnFormat));
+    }
+    let block = (mapping.format.block()).ok_or_else(|| gap(TextureFormatCause::FormatQuery))?;
     let format: vk::Format = mapping.format.into();
     let metal_aspects: vk::ImageAspectFlags = mapping.aspects.into();
     let mut aspects = vk::ImageAspectFlags::empty();
@@ -3553,7 +4081,6 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
         && stores(profile, &mapping);
     let storage_reads =
         profile.supports_format(mapping.format, FormatUsage::StorageImageReadWithoutFormat);
-    let render = usage.contains(TextureUsage::RENDER_TARGET);
     let supports = |use_| profile.supports_format(mapping.format, use_);
     let mut supported = vk::ImageUsageFlags::empty();
     for (use_, flag) in [
@@ -3572,8 +4099,12 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
             supported |= flag;
         }
     }
+    // A format that renders takes the feedback usage, and the input attachment usage, which
+    // Vulkan gives a view of a format with the colour attachment feature
+    // (`VUID-VkImageViewCreateInfo-usage-08932`).
     if supported.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
-        supported |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+        supported |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT
+            | vk::ImageUsageFlags::INPUT_ATTACHMENT;
     }
     let mut image_usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
     if read {
@@ -3611,7 +4142,8 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
     let color_target = image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
     let sampled = match read || color_target {
         true => Some((
-            components(mapping.components.into(), d.swizzle).ok_or_else(gap)?,
+            components(mapping.components.into(), d.swizzle)
+                .ok_or_else(|| gap(TextureFormatCause::Swizzle))?,
             view_aspect,
         )),
         false => None,
@@ -3627,6 +4159,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
         storage_reads,
         home,
         extended: false,
+        attachment_word,
         attachment_reads: false,
         aspects,
         unit,
@@ -3639,6 +4172,8 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
         resolves: false,
         linear_resolves: false,
         linear_loop: false,
+        linear_inputs: false,
+        plane_loop: false,
     })
 }
 
@@ -3834,16 +4369,112 @@ unsafe fn make(
     objects
 }
 
+/// Whether a texture of `d` and `plan` that holds a second plane ([`Plan::second_of`]) and that
+/// shaders read is one whose plane the functions the runtime lowers read: they read it at a
+/// `float` 2D image's sites, into the texel's alpha lane (`LoweringInputs::two_plane_slots`).
+///
+/// Err: [`Gap::TwoPlaneUse`] of [`TwoPlaneGap::Swizzle`] for a swizzle other than each channel
+/// from itself. A type other than 2D is refused before, where the plan is made (`planned`).
+fn plane_read(d: &TextureDescriptor, plan: &Plan) -> Result<(), Error> {
+    if plan.second_of(d).is_none() || !plan.read {
+        return Ok(());
+    }
+    if d.swizzle != TextureSwizzleChannels::DEFAULT {
+        let cause = TwoPlaneGap::Swizzle;
+        return Err(Error::Unsupported(Gap::TwoPlaneUse { cause }));
+    }
+    Ok(())
+}
+
+/// Makes the second plane of a texture of `d` and `shape`, of `plan` ([`Plan::second_plane`],
+/// [`Image`]'s `plane`): an optimal image bound as `bind` says, in memory of the runtime's own or,
+/// for a heap's texture, in the texture's heap range past its own image ([`plane_offset`]),
+/// zeroed in its move home where `zeroed`, as the texture's own image is. The caller has its move
+/// home recorded as the texture's own image's is. The textures gauge counts it beside the
+/// texture's own image.
+///
+/// Err: [`Gap::TextureFormat`] of the texture's pixel format where the device's image format
+/// query does not make the plane at the texture's extent and layers; [`Gap::HeapTexture`] and
+/// [`Refusal::HeapTexturePlace`] as for the texture's own image in a heap; [`Error::Vulkan`] where
+/// it cannot be made or bound; [`Error::Quiesced`].
+fn second_plane(
+    core: &Arc<Core>,
+    d: &TextureDescriptor,
+    shape: &Shape,
+    plan: &Plan,
+    bind: Bind,
+    zeroed: bool,
+) -> Result<Arc<Image>, Error> {
+    let format = plan.format;
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(format)
+        .ty(shape.image_type)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(plan.usage)
+        .flags(plan.flags(shape));
+    let properties =
+        (core.image_format_properties(&info)).ok_or(Error::Unsupported(Gap::TextureFormat {
+            pixel_format: d.pixel_format,
+            cause: TextureFormatCause::SecondPlane,
+        }))?;
+    size_within(shape.extent, shape.layers, &properties)?;
+    // SAFETY: the device is live, and its image format query makes the plan's image over the
+    // shape.
+    let (image, backing, bytes, sampled, _) =
+        unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
+    core.counters.rise(Gauge::Textures);
+    let plane = Arc::new(Image {
+        core: Arc::clone(core),
+        image,
+        backing,
+        bytes,
+        sampled,
+        storage: None,
+        home: plan.home,
+        attachment_reads: false,
+        shadowing: None,
+        shadow: false,
+        resolving: None,
+        aspects: plan.aspects,
+        format,
+        usage: plan.usage,
+        view_formats: Vec::new(),
+        made_usage: plan.image_usage(),
+        cube: false,
+        stand_ins: None,
+        first: vk::ImageLayout::UNDEFINED,
+        homed: AtomicBool::new(false),
+        released: Mutex::new(None),
+        zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
+        imported: None,
+        drawable: None,
+        plane: None,
+        _under: None,
+    });
+    Ok(plane)
+}
+
+/// `usage` with the input attachment usage where a linear image in place took it (`inputs`,
+/// `Plan::linear_inputs`), and without it else.
+fn linear_input_usage(usage: vk::ImageUsageFlags, inputs: bool) -> vk::ImageUsageFlags {
+    match inputs {
+        true => usage | vk::ImageUsageFlags::INPUT_ATTACHMENT,
+        false => usage & !vk::ImageUsageFlags::INPUT_ATTACHMENT,
+    }
+}
+
 /// Makes `attempt` of `plan`, and where its linear image in place does not lie as the texture's
-/// bytes do with the feedback usage (`Plan::linear_loop`), of the plan without it, as a draw then
-/// reads the texture through its shadow.
+/// bytes do with the feedback usage (`Plan::linear_loop`) or, on a device without the loop, the
+/// input attachment usage (`Plan::linear_inputs`), of the plan without it, as a draw then reads
+/// the texture through its shadow, or a pass that attaches it takes the no inputs form.
 fn without_loop_where_unfit<T>(
     plan: &mut Plan,
     mut attempt: impl FnMut(&Plan) -> Result<T, Unmade>,
 ) -> Result<T, Unmade> {
     let made = attempt(plan);
-    if matches!(made, Err(Unmade::Unfit(_))) && plan.linear_loop {
+    if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
         plan.linear_loop = false;
+        plan.linear_inputs = false;
         return attempt(plan);
     }
     made
@@ -4040,8 +4671,9 @@ enum Source<'a> {
     Managed(&'a Buffer, &'a [BytesPlace]),
     /// A block, a heap's range of it, and the texture's offset in the heap.
     Heap(Arc<Block>, HeapRange, u64),
-    /// A Shared heap's block and range, for an image of its own in device memory, on a device
-    /// without unified memory ([`Device::new_heap_texture`]).
+    /// A heap's block and range, for an image of its own in device memory: a Shared heap's on a
+    /// device without unified memory, and a `Memoryless` descriptor's in any heap
+    /// ([`Device::new_heap_texture`]).
     HeapOwn(Arc<Block>, HeapRange),
     /// A buffer, the texture's offset in it, its rows' pitch, and what the making does where the
     /// device's linear image does not take it.
@@ -4101,7 +4733,7 @@ fn image_info<'a, 'b: 'a>(
     let info = vk::ImageCreateInfo::default()
         .flags(plan.flags(shape))
         .image_type(shape.image_type)
-        .format(plan.format)
+        .format(plan.image_format())
         .extent(vk::Extent3D {
             width,
             height,
@@ -4144,6 +4776,35 @@ fn heap_fit(
         size: requirements.size.next_multiple_of(granularity),
         align: requirements.alignment.max(granularity),
     })
+}
+
+/// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
+/// requires an allocation of its own for it.
+fn image_requirements(
+    core: &Core,
+    d: &TextureDescriptor,
+    shape: &Shape,
+    plan: &Plan,
+) -> (vk::MemoryRequirements, bool) {
+    let mut list = plan.format_list();
+    let info = image_info(d, shape, plan, &mut list);
+    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+    let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+    let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
+    // SAFETY: the device is live, and `plan` was checked against its image format query.
+    unsafe { (core.device).get_device_image_memory_requirements(&query, &mut needs) };
+    let requirements = needs.memory_requirements;
+    (
+        requirements,
+        dedicated.requires_dedicated_allocation != vk::FALSE,
+    )
+}
+
+/// Where a heap texture's second plane ([`Image`]'s `plane`) lies past the texture's own first
+/// byte, the two in one heap range: the own image's bytes `own` rounded up to the plane's
+/// alignment. The heap's answers ([`Device::heap_texture_size_and_align`]) are both images'.
+fn plane_offset(own: &vk::MemoryRequirements, plane: &vk::MemoryRequirements) -> u64 {
+    own.size.next_multiple_of(plane.alignment.max(1))
 }
 
 /// The byte in its block's memory where a heap texture of `fit` at `offset` in `heap` lies: its
@@ -4603,6 +5264,30 @@ impl Transfer {
 }
 
 impl TextureInner {
+    /// The second plane of a texture over a surface's two planes ([`Buffer::new_ycbcr_texture`]):
+    /// a two-plane YCbCr texture's chroma plane or an alpha plane, which a command that reaches
+    /// the texture reaches too; `None` for any other texture.
+    pub(crate) fn plane_texture(&self) -> Option<&Arc<TextureInner>> {
+        (self.planes.as_ref()).map(|planes| &planes.plane.inner)
+    }
+
+    /// The alpha plane over a surface's second plane of a texture of a format with a second plane
+    /// of its own (`metal::format::second_plane`, [`Buffer::new_ycbcr_texture`]), which a pass
+    /// renders as an attachment of its own; `None` for any other texture.
+    pub(crate) fn alpha_plane(&self) -> Option<&Texture> {
+        let second = formats::second_plane(self.descriptor.pixel_format).is_some();
+        (self.planes.as_ref())
+            .filter(|_| second)
+            .map(|planes| &planes.plane)
+    }
+
+    /// Whether a copy of its bytes moves its own image alone: every texture's but a two-plane
+    /// YCbCr texture's, whose texels its two planes hold. A texture of a format with a second
+    /// plane of its own moves its colour words alone, as Metal's copies do, over a surface too.
+    fn copies_own_image(&self) -> bool {
+        self.planes.is_none() || self.alpha_plane().is_some()
+    }
+
     /// Whether it is a texture buffer held as words
     /// (`metal2vulkan::metal::format::texel_buffer_form` of its format and usage), for which a draw or dispatch that binds
     /// it where a function reaches it runs its words twin.
@@ -4628,10 +5313,12 @@ impl TextureInner {
         ) {
             return Err(Error::Refused(Refusal::TextureBytesPrivate));
         }
-        let unit = self.unit.ok_or(Error::Unsupported(Gap::TextureBytes {
-            pixel_format: d.pixel_format,
-            cause: TextureBytesCause::of_unit(d),
-        }))?;
+        let unit = (self.unit.filter(|_| self.copies_own_image())).ok_or(Error::Unsupported(
+            Gap::TextureBytes {
+                pixel_format: d.pixel_format,
+                cause: TextureBytesCause::of_unit(d),
+            },
+        ))?;
         let Some(placed) = place(d, self.base(), unit.block, region, level, slice)? else {
             return Ok(None);
         };
@@ -5020,9 +5707,14 @@ impl TextureInner {
     }
 
     /// The swizzle its texels are sampled and read through: a view's over its parent's, else its
-    /// descriptor's.
+    /// descriptor's; a texture buffer's, and a view of one's, each channel's own, as its swizzle
+    /// leaves its format's read unchanged (`texel_swizzle`).
     fn reads(&self) -> TextureSwizzleChannels {
-        (self.view.as_ref()).map_or(self.descriptor.swizzle, |view| view.reads)
+        match (&self.view, &self.body) {
+            (Some(view), _) => view.reads,
+            (None, Body::Texels(_)) => TextureSwizzleChannels::DEFAULT,
+            (None, Body::Image(_)) => self.descriptor.swizzle,
+        }
     }
 
     /// A layout change of the texture's levels `levels`, counted from its first, over each of its
@@ -5122,7 +5814,10 @@ impl Texture {
     /// a cube array's faces as a 2D texture (one face) or a 2D array (any faces), six of a cube
     /// array's faces as a cube, a cube as a cube array of one cube, and six slices of a square 2D
     /// array as a cube, or a multiple of six as a cube array, its image made cube-compatible where
-    /// the device's format query takes the flag, each over any level subrange. A texture's image
+    /// the device's format query takes the flag, each over any level subrange. A view of an
+    /// `RGB10A8_2P_XR10` texture in that format takes the texture's alpha plane of its own levels
+    /// and slices: its element of set 2 a view of the plane, and a pass that attaches it renders
+    /// the plane's level beside it, as the texture's own does; nothing is copied. A texture's image
     /// lists the formats Metal views
     /// it as that the device holds in a viewed form of the image format's compatibility class: its
     /// sRGB sibling whatever its usage, and with `PixelFormatView` usage, or an empty usage
@@ -5135,14 +5830,26 @@ impl Texture {
     /// [`Device::new_texture`] takes it; its usage, storage mode, sample count and swizzle are the
     /// texture's.
     ///
-    /// Err: [`Refusal::TextureViewRange`] for an empty range of levels or slices or one past the
-    /// texture's, [`Refusal::TextureViewSlices`] for a slice count the view's type does not take,
+    /// Of a texture buffer (`MTLTextureTypeTextureBuffer`, [`Buffer::new_texture`]), Metal makes a
+    /// view of its own pixel format as a texture buffer, its one level and slice (an Apple M3 Max
+    /// under macOS 27.0.1), and so does this: a second texture buffer over the same bytes, in the
+    /// form the texture buffer holds them (its format's own buffer view, or words where the device
+    /// holds the format so), its own buffer view at `index`, its resource ID's word the texture
+    /// buffer's; nothing is copied, and its uses take the bytes' buffer in the encoders' hazard
+    /// sets as the texture buffer's do. Apple documents no other cast of a texture buffer.
+    ///
+    /// Err: [`Refusal::MemorylessView`] for a texture of `Memoryless` storage, of which Metal
+    /// makes no view; [`Refusal::TextureViewRange`] for an empty range of levels or slices or one
+    /// past the texture's, [`Refusal::TextureViewSlices`] for a slice count the view's type does not take,
     /// and [`Refusal::TextureViewFormat`] for another pixel format of a texture made with a usage
     /// that is not empty and lacks `PixelFormatView`, as Metal's validation stops them, but one
     /// held in the texture image's own Vulkan format, its component mapping alone another (an
     /// `A8Unorm` view of an `R8Unorm` texture), which Metal's validation stops and is made, as
     /// plain Metal makes it;
-    /// [`Gap::TextureView`] for another kind Metal makes, naming it;
+    /// [`Gap::TextureView`] for another kind Metal makes, naming it, and of a texture buffer
+    /// [`TextureViewKind::TextureBuffer`] for one of another pixel format or texture type;
+    /// [`Gap::TwoPlaneUse`] of [`TwoPlaneGap::Swizzle`] for a view of `RGB10A8_2P_XR10` that
+    /// shaders read through a swizzle other than each channel from itself, as the texture's own;
     /// [`Refusal::TextureIndex`], [`Refusal::IndicesNotGranted`] as [`Device::new_texture`];
     /// [`Error::Vulkan`] where a view cannot be made.
     pub fn new_texture_view(
@@ -5173,8 +5880,19 @@ impl Texture {
     /// slot that reads through the storage element, `access::read_write`, would read them
     /// unswizzled: a draw or dispatch that binds the view there is [`Gap::SwizzledReadWrite`].
     ///
+    /// A view of a texture buffer reads through `swizzle` in place of the texture buffer's own, as
+    /// Metal's does (an Apple M3 Max and an M4: a view's swizzle replaces its parent's on every
+    /// read, past the width included). A buffer view maps no swizzle, so the view is built for a
+    /// swizzle that leaves the format's read unchanged at every texel: each channel from itself, or
+    /// from a source that reads the same constant where the format lacks the channel (for
+    /// `R32Sint`, red from red, green and blue each from zero, green or blue, alpha from one or
+    /// alpha; for a format of four channels, the identity alone,
+    /// `metal::format::swizzle_reads_unchanged`). Such a view reads as the texture buffer does
+    /// through either element, so a slot reading through its storage element takes it.
+    ///
     /// Err: as [`Texture::new_texture_view`]; [`Gap::TextureFormat`] for a swizzle source this
-    /// crate does not know.
+    /// crate does not know; of a texture buffer, [`Gap::TextureBufferSwizzle`] for a swizzle that
+    /// changes its format's read, naming it.
     pub fn new_texture_view_with_swizzle(
         &self,
         pixel_format: PixelFormat,
@@ -5203,8 +5921,18 @@ impl Texture {
         let inner = &self.inner;
         let p = &inner.descriptor;
         let gap = |kind| Err(Error::Unsupported(Gap::TextureView { kind }));
-        if let Body::Texels(_) = inner.body {
-            return gap(TextureViewKind::TextureBuffer);
+        // Metal answers nil for every view of a memoryless texture.
+        if p.storage_mode == StorageMode::Memoryless {
+            return Err(Error::Refused(Refusal::MemorylessView));
+        }
+        // A view of a texture whose alpha plane over a surface is a texture of its own is refused
+        // below where shaders read it or a pass renders it, as a view of a texture whose image
+        // holds no second plane is.
+        if inner.planes.is_some() && inner.alpha_plane().is_none() {
+            return Err(Error::Unsupported(Gap::YCbCrPlanes {
+                pixel_format: p.pixel_format,
+                cause: YCbCrPlanesGap::View,
+            }));
         }
         let level_count = levels.end.saturating_sub(levels.start);
         let slice_count = slices.end.saturating_sub(slices.start);
@@ -5218,6 +5946,16 @@ impl Texture {
                 level_count,
                 slice: slices.start,
                 slice_count,
+            }));
+        }
+        if let Body::Texels(_) = inner.body {
+            return self.texel_view(pixel_format, texture_type, swizzle, index);
+        }
+        // Metal casts no 4:2:2 texture to a view.
+        if matches!(p.pixel_format, PixelFormat::GBGR422 | PixelFormat::BGRG422) {
+            return Err(Error::Refused(Refusal::ChromaPairs {
+                pixel_format: p.pixel_format,
+                rule: ChromaPairsRule::View,
             }));
         }
         let refused = || {
@@ -5285,8 +6023,26 @@ impl Texture {
         // makes of a texture's own descriptor alone.
         let (shape, usage) = checked(&d)?;
         let mut plan = form(&inner.core, &d, usage)?;
+        // A view of a format with a second plane, or of a texture holding one, that shaders read
+        // or a pass renders: in the texture's own format, over a second plane the texture holds,
+        // it takes that plane of its own levels and slices (its element of set 2 below, and a
+        // pass's plane attachment, `TextureObject::plane_attachment`) and reads it as the texture
+        // does (`plane_read`); in another, it would read one plane of the two, which the runtime
+        // does not make.
+        let reaches = plan.read || plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        let second = formats::second_plane(pixel_format).is_some();
+        let own_plane = second && pixel_format == p.pixel_format && inner.imaged().plane.is_some();
+        if (second || inner.imaged().plane.is_some()) && reaches && !own_plane {
+            return gap(TextureViewKind::SecondPlane);
+        }
+        plane_read(&d, &plan)?;
         let image = inner.imaged();
-        if own_format_only && plan.format != image.format {
+        // The texture's own format, which its image is of but where it renders through its word
+        // (`Plan::image_format`).
+        let own = (inner.view.as_ref())
+            .map_or(inner, |view| &view.parent)
+            .format;
+        if own_format_only && plan.format != own {
             return refused();
         }
         // Another format is built where the image lists it; its views take the image's usage
@@ -5300,6 +6056,14 @@ impl Texture {
             false if image.surface() => return gap(TextureViewKind::SurfacePixelFormat),
             false => return gap(TextureViewKind::PixelFormat),
         };
+        // The view renders through its word where the image is of the word's format or lists it,
+        // with the attachment usage (`Plan`'s `attachment_word`); else a pass's attachment of it is
+        // the format's gap, as on a device without the word.
+        let attachment_word = plan.attachment_word.filter(|word| {
+            let format: vk::Format = word.word_format().into();
+            image.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                && (image.format == format || image.view_formats.contains(&format))
+        });
         let usable = views_usage.unwrap_or(image.usage);
         let stores = plan.storage;
         plan.storage &= usable.contains(vk::ImageUsageFlags::STORAGE);
@@ -5371,14 +6135,42 @@ impl Texture {
             vk::ImageAspectFlags::COLOR,
             vk::ImageUsageFlags::STORAGE,
         ));
+        // Where shaders read it over a second plane, its element of set 2: a view of the plane of
+        // its levels and slices, through the plane's own mapping, as the texture's element is.
+        let planes = inner
+            .imaged()
+            .plane
+            .as_ref()
+            .filter(|_| own_plane && plan.read);
+        let plane = planes.zip(plan.second_of(&d).and_then(|second| second.sampled));
+        let plane_view = |(plane, (components, aspect)): (&Arc<Image>, _)| {
+            // SAFETY: the plane is bound, of its format, with the sampled usage where shaders read
+            // the texture, and holds the texture's levels and layers, the view's among them.
+            let view = unsafe {
+                image_view(
+                    core,
+                    plane.image,
+                    shape.view_type,
+                    plane.format,
+                    components,
+                    range(aspect),
+                    None,
+                )
+            };
+            view.map(|view| (view, plane.home))
+        };
         let mut views = Views {
             core: Arc::clone(core),
             sampled: None,
             storage: None,
+            plane: None,
         };
+        let mut plane_element = None;
         let mut made = || {
             views.sampled = sampled.map(make).transpose()?;
             views.storage = storage.map(make).transpose()?;
+            plane_element = plane.map(plane_view).transpose()?;
+            views.plane = plane_element.map(|(view, _)| view);
             Ok::<_, Error>(())
         };
         let made = made();
@@ -5394,14 +6186,15 @@ impl Texture {
             Some(index) => {
                 let element = (sampled.filter(|_| plan.read)).map(|view| (view, image.home));
                 let looped = sampled.filter(|_| image.looped());
-                // SAFETY: the view's image views are live; the image is in its home layout
-                // whenever work uses it.
+                // SAFETY: the view's image views are live; the image, and its second plane, are in
+                // their home layouts whenever work uses them; a second plane is made only where
+                // the set holds the second-plane array.
                 let owner = unsafe {
                     (core.arrays).place_texture(
                         &core.device,
                         &core.counters,
                         index,
-                        (element, storage),
+                        (element, storage, plane_element),
                         looped,
                     )
                 }?;
@@ -5409,6 +6202,12 @@ impl Texture {
             }
             None => None,
         };
+        // It counts live while it lives where its second plane is its element of set 2
+        // ([`Gauge::TwoPlaneTextures`]), as a texture's own does.
+        let two_plane = index.is_some() && plane_element.is_some();
+        if two_plane {
+            core.counters.rise(Gauge::TwoPlaneTextures);
+        }
         let parent = match &inner.view {
             Some(view) => Arc::clone(&view.parent),
             None => Arc::clone(&self.inner),
@@ -5425,6 +6224,7 @@ impl Texture {
                 form: named.form,
             }
         });
+        let normalized_color = formats::normalized_color(d.pixel_format);
         let view = TextureInner {
             core: Arc::clone(&inner.core),
             descriptor: TextureDescriptor {
@@ -5436,6 +6236,7 @@ impl Texture {
             storage_reads: plan.storage_reads,
             twin,
             views_usage,
+            attachment_word,
             unit: plan.unit,
             index,
             word: plan.word,
@@ -5455,11 +6256,59 @@ impl Texture {
             attachments: Mutex::default(),
             shadow,
             levels: Mutex::new(None),
+            two_plane,
+            normalized_color,
+            planes: None,
         };
         Ok(Texture {
             inner: Arc::new(view),
             device: self.device.clone(),
         })
+    }
+
+    /// The view [`Texture::view`] makes of a texture buffer, its one level and slice in range: of
+    /// its own pixel format as a texture buffer, read through `swizzle` where the call states one,
+    /// else through this one's, at `index`. It is a second texture buffer over the same bytes, in
+    /// the form this one holds them (the format's own buffer view or words,
+    /// `metal::format::texel_buffer_form`), keeping their buffer as this one does: a buffer view,
+    /// an index and an id of its own, its word this one's, its usage and storage mode this one's;
+    /// nothing is copied.
+    ///
+    /// Err: [`Refusal::TextureViewFormat`] for a pixel format Metal views it in under no usage;
+    /// [`Gap::TextureView`] of [`TextureViewKind::TextureBuffer`] for another pixel format or
+    /// texture type; [`Gap::TextureBufferSwizzle`] for a swizzle that changes its format's read
+    /// ([`texel_swizzle`]); as [`Buffer::new_texture`] of its descriptor, but for the swizzle's
+    /// refusal with writes, which Metal makes of a texture's own descriptor alone.
+    fn texel_view(
+        &self,
+        pixel_format: PixelFormat,
+        texture_type: TextureType,
+        swizzle: Option<TextureSwizzleChannels>,
+        index: Option<u32>,
+    ) -> Result<Texture, Error> {
+        let inner = &self.inner;
+        let p = &inner.descriptor;
+        if !formats::views_with_usage(p.pixel_format, pixel_format) {
+            return Err(Error::Refused(Refusal::TextureViewFormat {
+                texture: p.pixel_format,
+                view: pixel_format,
+            }));
+        }
+        let other = pixel_format != p.pixel_format || texture_type != TextureType::TextureBuffer;
+        let Some(named) = inner.named.as_ref().filter(|_| !other) else {
+            return Err(Error::Unsupported(Gap::TextureView {
+                kind: TextureViewKind::TextureBuffer,
+            }));
+        };
+        let swizzle = swizzle.unwrap_or(p.swizzle);
+        texel_swizzle(p.pixel_format, swizzle)?;
+        let d = TextureDescriptor { swizzle, ..*p };
+        let place = named.places[0];
+        let bytes = Buffer::of(Arc::clone(&named.buffer), self.device.clone());
+        let at = (place.offset, place.bytes_per_row);
+        let heaps = inner.heap.is_some();
+        let usage = usage_taken(p);
+        (self.device).texel_texture(&d, usage, Reach::Index(index), &bytes, at, heaps)
     }
 
     /// No Metal counterpart: the runtime's part of `CAMetalLayer`'s `nextDrawable`, for a
@@ -5533,13 +6382,35 @@ impl Texture {
         TextureObject::descriptor(self)
     }
 
+    /// Whether its pixel format, a view's own, has a unorm, snorm or sRGB channel, as decided at
+    /// its making (`TextureInner::normalized_color`).
+    pub(crate) fn normalized_color(&self) -> bool {
+        self.inner.normalized_color
+    }
+
     /// No Metal counterpart: the static note of a read, sample or gather of its texels, where its
     /// own pixel format is block-compressed ([`PrecisionNote::CompressedTexelDecode`]: a texel is
-    /// the device's decode of its blocks, where Metal interpolates with 6-bit weights); `None` for
-    /// any other format. Decided by the pixel format alone, on every device: a view answers by
-    /// its own format, and its blocks' bytes, copies and sizes are Metal's either way.
+    /// the device's decode of its blocks, where Metal interpolates with 6-bit weights), or is
+    /// `GBGR422` or `BGRG422` ([`PrecisionNote::BicubicFilterArithmetic`]: a linear or bicubic
+    /// sample filters the texels the function lowered for the texture decodes from its bytes, in
+    /// the shader's arithmetic, where Metal's sampler filters them; reads, nearest samples and
+    /// gathers are Metal's decode exactly), or is a two-plane YCbCr format held as its planes
+    /// ([`Buffer::new_ycbcr_texture`], [`PrecisionNote::PlaneSampleConversion`]: a linear sample
+    /// is the device's sample of each plane, converted; reads and nearest samples are Metal's
+    /// texels exactly); `None` for any
+    /// other format. Decided by the pixel format alone, on every device: a view answers by its own
+    /// format, and its blocks' bytes, copies and sizes are Metal's either way. A render pass's
+    /// clear of the texture carries its own note
+    /// ([`RenderPassDescriptor::precision_notes`](crate::RenderPassDescriptor::precision_notes)).
     pub fn precision_note(&self) -> Option<PrecisionNote> {
-        let compressed = formats::block_extent(self.inner.descriptor.pixel_format).is_some();
+        let pixel_format = self.inner.descriptor.pixel_format;
+        if matches!(pixel_format, PixelFormat::GBGR422 | PixelFormat::BGRG422) {
+            return Some(PrecisionNote::BicubicFilterArithmetic);
+        }
+        if metal2vulkan::metal::format::plane_formats(pixel_format).is_some() {
+            return Some(PrecisionNote::PlaneSampleConversion);
+        }
+        let compressed = formats::block_extent(pixel_format).is_some();
         compressed.then_some(PrecisionNote::CompressedTexelDecode)
     }
 
@@ -5906,6 +6777,13 @@ pub(crate) trait TextureObject {
         Arc::ptr_eq(&self.object().core, core)
     }
 
+    /// Whether it is of `Memoryless` storage, a command that uses which plain Metal fails its
+    /// command buffer for
+    /// ([`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource)).
+    fn memoryless(&self) -> bool {
+        self.object().descriptor.storage_mode == StorageMode::Memoryless
+    }
+
     /// Whether shaders reach it through its views alone: its usage reaches shaders and it has no
     /// index of its own ([`Device::new_texture_for_views`]), so no slot reaches it
     /// ([`Refusal::TextureWithoutIndex`]). A texture no shader reaches has no index either.
@@ -5950,6 +6828,15 @@ pub(crate) trait TextureObject {
     /// the image's shadow.
     fn looped(&self) -> bool {
         self.object().image_of().is_some_and(|image| image.looped())
+    }
+
+    /// Whether its image takes the input attachment usage: on a device without the feedback
+    /// loop, a pass renders its own-format view as its own input attachment
+    /// (`crate::render_pass::own_input`).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    fn takes_input(&self) -> bool {
+        (self.object().image_of())
+            .is_some_and(|image| image.usage.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT))
     }
 
     /// Its element of set 1's sampled-image array: its index, where it holds one, still owns it
@@ -6142,7 +7029,9 @@ pub(crate) trait TextureObject {
     /// attachment takes a depth plane (`plane`, a color attachment's `depthPlane`) and the pass
     /// renders one layer, is that plane of the level: a 2D view of the plane, which its image's
     /// 2D-array compatibility gives (`Plan::flags`); `plane` is read of no other type, as Metal
-    /// ignores it.
+    /// ignores it. A texture that renders through its word (`Plan`'s `attachment_word`) is viewed
+    /// as the word's unsigned integer format, the format the translator gives a pipeline's
+    /// attachment of it on the device, so the two agree.
     ///
     /// Err: [`Refusal::AttachmentUsage`] for a texture made without `RenderTarget` usage;
     /// [`Gap::RenderPass`] of [`RenderPassKind::TextureType`] for one but a 2D texture, a 2D
@@ -6278,8 +7167,10 @@ pub(crate) trait TextureObject {
             home: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             extent: [d.width, d.height],
             format: plan.format,
+            word: None,
             samples: vk::SampleCountFlags::TYPE_1,
             linear: false,
+            view_usage: plan.image_usage(),
         };
         let texel = u64::from(unit.bytes);
         let copy = ResolveCopy {
@@ -6416,24 +7307,45 @@ pub(crate) trait TextureObject {
         // The type's check above refused a texture buffer.
         let image = self.object().imaged();
         // A view of another format than the image's renders where the format's features hold an
-        // attachment.
+        // attachment. Where the image takes the feedback usage, the view keeps it and the sampled
+        // usage too: a pass whose draw reads the attachment renders it in the feedback layout,
+        // and Vulkan asks a view of an attachment with the feedback loop enabled for the
+        // feedback usage, an attachment usage, and the sampled or input attachment usage
+        // (`VUID-VkRenderingAttachmentInfo-imageView-10780`; Vulkan's "Non-Overlapping Access
+        // Between Resources": the loop is enabled for an attachment in the feedback layout).
         let renders =
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
         let looped = vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
-        let usage = match self.object().views_usage {
-            None => None,
-            Some(usage) if usage.intersects(renders) => Some(usage & (renders | looped)),
-            Some(_) => {
+        // It keeps the input attachment usage too, where the image takes it: a render pass
+        // object's subpass takes it as its own input (`crate::render_pass`).
+        let inputs = renders | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        let attachment_usage = |usage: vk::ImageUsageFlags| match usage.contains(looped) {
+            true => usage & (inputs | looped | vk::ImageUsageFlags::SAMPLED),
+            false => usage & inputs,
+        };
+        // A texture that renders through its word is viewed as the word's format, its image's
+        // own, with the image's attachment usage, and the feedback and sampled usages where the
+        // image takes them, each of which that format holds (`Plan`'s `attachment_word`:
+        // `VUID-VkImageViewCreateInfo-usage-08931`, `-02274`).
+        let word = self.object().attachment_word;
+        let usage = match (word, self.object().views_usage) {
+            (Some(_), _) => Some(attachment_usage(image.usage)),
+            (None, None) => None,
+            (None, Some(usage)) if usage.intersects(renders) => Some(attachment_usage(usage)),
+            (None, Some(_)) => {
                 return Err(Error::Unsupported(Gap::TextureFormat {
                     pixel_format: d.pixel_format,
+                    cause: TextureFormatCause::ViewNotRendered,
                 }))
             }
         };
+        let format = word.map_or(self.object().format, |word| word.word_format().into());
         let mut kept = lock(&self.object().attachments);
         let take = kept.takes;
         kept.takes += 1;
-        let found = (kept.views.iter_mut())
-            .find(|(a, _)| a.level == level_in_image && a.layer == first && a.layers == layers);
+        let found = (kept.views.iter_mut()).find(|(a, _)| {
+            a.level == level_in_image && a.layer == first && a.layers == layers && !a.plane
+        });
         let held = match found {
             Some((held, taken)) => {
                 *taken = take;
@@ -6453,7 +7365,8 @@ pub(crate) trait TextureObject {
                     1 => vk::ImageViewType::TYPE_2D,
                     _ => vk::ImageViewType::TYPE_2D_ARRAY,
                 };
-                // SAFETY: the image is bound, of the texture's format, holds the level and layers
+                // SAFETY: the image is bound, of the texture's format or mutable with it listed,
+                // and lists the word's format where the view is of it, holds the level and layers
                 // (the texture's own, which lie in its image), or the level's depth plane, of a 3D
                 // image of the attachment usage, which its plan made 2D-array-compatible
                 // (`Plan::flags`), and has the attachment usage its render target usage or its
@@ -6463,7 +7376,7 @@ pub(crate) trait TextureObject {
                         core,
                         image.image,
                         kind,
-                        self.object().format,
+                        format,
                         vk::ComponentMapping::default(),
                         range,
                         usage,
@@ -6474,6 +7387,7 @@ pub(crate) trait TextureObject {
                     level: level_in_image,
                     layer: first,
                     layers,
+                    plane: false,
                     view,
                 });
                 kept.views.push((Arc::clone(&held), take));
@@ -6492,15 +7406,102 @@ pub(crate) trait TextureObject {
             aspects: image.aspects,
             home: image.home,
             extent: [(d.width >> level).max(1), (d.height >> level).max(1)],
-            format: self.object().format,
+            format,
+            word,
             samples: vk::SampleCountFlags::from_raw(d.sample_count),
             linear: image.stand_ins.is_some(),
+            view_usage: usage.unwrap_or(image.made_usage),
         })
     }
 
-    /// The unit its copies move; `None` where no copy is built.
+    /// The second plane ([`Image`]'s `plane`) of `attachment`, this texture's attachment
+    /// ([`attachment`](TextureObject::attachment)), as a render pass attachment of its own: the
+    /// image view of the plane's level, of its format, kept with the texture as `attachment`'s
+    /// is, within the same bound. `None` for a texture whose image holds no plane, or one whose
+    /// plane a pass does not render (no `RenderTarget` usage, which `attachment` refuses).
+    ///
+    /// Err: [`Error::Vulkan`] where the view cannot be made.
+    fn plane_attachment(&self, attachment: &Attachment) -> Result<Option<Attachment>, Error> {
+        let object = self.object();
+        let image = object.imaged();
+        let Some(plane) = image.plane.as_ref() else {
+            return Ok(None);
+        };
+        if !plane.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+            return Ok(None);
+        }
+        let d = &object.descriptor;
+        let (level, layer, layers) = (attachment.level, attachment.layer, attachment.layers);
+        let mut kept = lock(&object.attachments);
+        let take = kept.takes;
+        kept.takes += 1;
+        let found = (kept.views.iter_mut())
+            .find(|(a, _)| a.level == level && a.layer == layer && a.layers == layers && a.plane);
+        let held = match found {
+            Some((held, taken)) => {
+                *taken = take;
+                Arc::clone(held)
+            }
+            None => {
+                let core = &object.core;
+                evict_idle(core, &mut kept.views, attachment_bound(d).saturating_sub(1));
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: plane.aspects,
+                    base_mip_level: level,
+                    level_count: 1,
+                    base_array_layer: layer,
+                    layer_count: layers,
+                };
+                let kind = match layers {
+                    1 => vk::ImageViewType::TYPE_2D,
+                    _ => vk::ImageViewType::TYPE_2D_ARRAY,
+                };
+                // SAFETY: the plane is bound, of its format, holds the texture's levels and layers,
+                // `attachment`'s among them, and has the attachment usage.
+                let view = unsafe {
+                    image_view(
+                        core,
+                        plane.image,
+                        kind,
+                        plane.format,
+                        vk::ComponentMapping::default(),
+                        range,
+                        None,
+                    )
+                }?;
+                core.counters.rise(Gauge::AttachmentViews);
+                let held = Arc::new(AttachmentView {
+                    level,
+                    layer,
+                    layers,
+                    plane: true,
+                    view,
+                });
+                kept.views.push((Arc::clone(&held), take));
+                held
+            }
+        };
+        drop(kept);
+        Ok(Some(Attachment {
+            view: held.view,
+            held: Some(held),
+            image: plane.image,
+            aspects: plane.aspects,
+            home: plane.home,
+            format: plane.format,
+            word: None,
+            linear: false,
+            volume: false,
+            view_usage: plane.made_usage,
+            ..*attachment
+        }))
+    }
+
+    /// The unit its copies move; `None` where no copy is built, a two-plane YCbCr texture's
+    /// among them (`TextureBytesCause::YCbCrPlanes`).
     fn unit(&self) -> Option<CopyUnit> {
-        self.object().unit
+        let object = self.object();
+        object.unit.filter(|_| object.copies_own_image())
     }
 
     /// The layout a copy names the texture's image in, for its role's transfer `layout`
@@ -6654,6 +7655,19 @@ pub(crate) trait TextureObject {
     /// [`Metrics::extended_view_dispatches`](crate::Metrics::extended_view_dispatches) counts.
     fn extended_view(&self) -> bool {
         (self.object().view.as_ref()).is_some_and(|view| view.extended)
+    }
+
+    /// Whether it is a texture of `GBGR422` or `BGRG422`, held as its bytes, which only a
+    /// function lowered for it reads as Metal's texels (`LoweringInputs::chroma_pairs`).
+    fn chroma_pairs(&self) -> bool {
+        self.object().emulation == FormatEmulation::ChromaPairs
+    }
+
+    /// Whether it is a texture of a format Metal holds in two planes whose second plane is its
+    /// element of set 2, which only a function lowered for it reads
+    /// (`LoweringInputs::two_plane_slots`).
+    fn two_plane(&self) -> bool {
+        self.object().two_plane
     }
 
     /// Where it has a storage element the device cannot write without a format: a texture buffer
@@ -7133,6 +8147,14 @@ impl Buffer {
     /// buffer's device copy only at Metal's Managed events. Each copy counts in
     /// [`Metrics::over_copies`](crate::Metrics::over_copies).
     ///
+    /// A 4:2:2 texture (`GBGR422`, `BGRG422`) is made over the buffer as any other 2D texture,
+    /// its image `R8G8_UNORM` of the bytes at the buffer's pitch, which the functions lowered for
+    /// it decode as Metal reads it. Metal itself refuses such a texture over a buffer (asked for its
+    /// linear alignment, Metal's validation answers "Linear textures do not support compressed
+    /// pixel formats", our probe on an Apple M3 Max under macOS 27.0.1), and makes one over an
+    /// IOSurface: the runtime takes it here because a consumer makes a surface's texture
+    /// (`newTextureWithDescriptor:iosurface:plane:`) as a texture over the surface's buffer.
+    ///
     /// A texture buffer (`MTLTextureTypeTextureBuffer`) is one Vulkan buffer view of the bytes
     /// shaders reach, from `offset`, its width's texels long: nothing is copied or allocated, and
     /// its texels are the buffer's bytes, which the host, a blit or a shader writing the buffer
@@ -7142,9 +8164,10 @@ impl Buffer {
     /// its format without a format. Its uses take the buffer's id in the encoders' hazard sets.
     /// Its offset is a multiple of [`Device::minimum_texture_buffer_alignment`], and its
     /// `bytesPerRow`, which no texel reads past its one row, is at least that row. Its storage
-    /// mode is the buffer's. A view of it ([`Texture::new_texture_view`]) is
-    /// [`Gap::TextureView`] of [`TextureViewKind::TextureBuffer`]; a pass that renders into it is
-    /// a gap too, while [`Texture::replace_region`] and [`Texture::get_bytes`] write and read its
+    /// mode is the buffer's. Made with a swizzle, it reads through it where the swizzle leaves its
+    /// format's read unchanged (`metal::format::swizzle_reads_unchanged`), as a texture buffer
+    /// without one; a view of it of its own pixel format as a texture buffer is a second one over
+    /// the same bytes ([`Texture::new_texture_view`]). A pass that renders into it is a gap, while [`Texture::replace_region`] and [`Texture::get_bytes`] write and read its
     /// bytes in the buffer, and a blit's copy between it and a buffer or another texture copies
     /// them as bytes of the buffer
     /// ([`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer),
@@ -7167,8 +8190,8 @@ impl Buffer {
     /// buffer; [`Refusal::TextureIndex`] and [`Refusal::IndicesNotGranted`] as
     /// [`Device::new_texture`]; [`Limit::TextureSize`] for a width past the device's
     /// `maxTexelBufferElements`; [`Gap::TextureFormat`] as
-    /// [`Device::minimum_texture_buffer_alignment`]; [`Gap::TextureBufferSwizzle`];
-    /// [`Gap::TextureOverBuffer`] where its first texel in the bytes shaders reach is off the
+    /// [`Device::minimum_texture_buffer_alignment`]; [`Gap::TextureBufferSwizzle`] for a swizzle
+    /// that changes its format's read; [`Gap::TextureOverBuffer`] where its first texel in the bytes shaders reach is off the
     /// alignment, the buffer's own place there being off it; [`Error::Vulkan`] where the view
     /// cannot be made.
     pub fn new_texture(
@@ -7288,6 +8311,200 @@ impl Buffer {
         self.texture_over(descriptor, reach, rows, Unplaced::Refuse, Some(fence))
     }
 
+    /// `newTextureWithDescriptor:iosurface:plane:` of plane 0 of a two-plane YCbCr surface whose
+    /// bytes this buffer holds: a texture of `descriptor`'s format held as its planes
+    /// (`metal::format::plane_formats`: `YCBCR10_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`,
+    /// `YCBCR8_444_2P`), at `index` as for
+    /// [`Device::new_texture`]. Its luma plane lies from `planes[0]`'s offset, rows its bytes per
+    /// row apart, one code a texel of `descriptor`'s width and height; its chroma plane from
+    /// `planes[1]`'s, a Cb and a Cr code a texel, half the width and height rounded up for a 4:2:0
+    /// format and the texture's own for a 4:4:4 one; `range` and `matrix` are the surface's (its OSType's range, its
+    /// `IOSurfaceYCbCrMatrix`, none being BT.601), which Metal reads at the make, and which an
+    /// `RGB*_2P` texture's texels, its codes, do not read. Each plane is the image
+    /// [`Buffer::new_texture`] makes over the buffer of the plane's own format (`R16Unorm` and
+    /// `RG16Unorm`, or `R8Unorm` and `RG8Unorm`) at the plane's
+    /// place, in place where the device's linear image takes it and the counted copy elsewhere,
+    /// for the same causes; nothing else is copied. The texture answers `descriptor`, and its
+    /// [`Texture::gpu_resource_id`]'s word carries the range and matrix
+    /// (`TextureWord::of_ycbcr`). Its luma plane's view is its element of set 1's sampled-image
+    /// array and its chroma plane's its element of the second-plane array, which a function
+    /// lowered for the texture reads and converts. A copy of its bytes ([`Texture::get_bytes`],
+    /// [`Texture::replace_region`], a blit copy) is [`Gap::TextureBytes`], and a view of it
+    /// [`Gap::YCbCrPlanes`].
+    ///
+    /// Of `RGB10A8_2P_XR10` (a `b3a8` surface's), a format with a second plane of its own
+    /// (`metal::format::second_plane`), `range` and `matrix` unread: the texture's own image is
+    /// the format's over `planes[0]`, a colour word a texel, `BGR10_XR`'s codes, and its alpha
+    /// plane an `R8Unorm` texture over `planes[1]`, an alpha byte a texel, both at `descriptor`'s
+    /// size, each in place where the device's linear image takes it and the counted copy
+    /// elsewhere, as [`Buffer::new_texture`] makes them. The alpha plane's view, its byte in every
+    /// lane, is the texture's element of the second-plane array, from which a function lowered for
+    /// the texture reads its alpha; a pass renders the texture's colour words and its alpha plane,
+    /// as two colour attachments, into the buffer's bytes (or the copies' images, which go back to
+    /// them). Its copies move its colour words alone, as Metal's do; a view of it that shaders read
+    /// or a pass renders is [`Gap::TextureView`] of [`TextureViewKind::SecondPlane`].
+    ///
+    /// Err: [`Gap::TextureFormat`] for a format not held as its planes; [`Gap::YCbCrPlanes`] on a
+    /// device whose limits hold no second-plane array (`DeviceProfile::second_planes`), and for
+    /// `RenderTarget` or `ShaderWrite` usage or a swizzle other than each channel's own, which the
+    /// planes do not hold; [`Gap::TextureOverBuffer`] for a texture other than 2D of one level,
+    /// sample and slice, and for `RGB10A8_2P_XR10` with `ShaderWrite` usage (Metal's unknown usage
+    /// included); for `RGB10A8_2P_XR10`, what [`Device::new_texture`] answers of a texture of the
+    /// format ([`Gap::TwoPlaneUse`] among them); and what [`Buffer::new_texture`] answers of
+    /// either plane's texture.
+    pub fn new_ycbcr_texture(
+        &self,
+        descriptor: &TextureDescriptor,
+        index: Option<u32>,
+        planes: [(u64, u64); 2],
+        (range, matrix): (YCbCrRange, YCbCrMatrix),
+    ) -> Result<Texture, Error> {
+        let d = self.over_descriptor(descriptor);
+        let pf = d.pixel_format;
+        if formats::second_plane(pf).is_some() {
+            return self.over_two_planes(&d, index, planes);
+        }
+        let gap = || {
+            Error::Unsupported(Gap::TextureFormat {
+                pixel_format: pf,
+                cause: TextureFormatCause::NotPlanes,
+            })
+        };
+        let [luma, chroma] = formats::plane_formats(pf).ok_or_else(gap)?;
+        let halved = (formats::ycbcr_format(pf).ok_or_else(gap)?)
+            .subsampling
+            .halved();
+        let device = self.device();
+        let planes_gap = |cause| {
+            Err(Error::Unsupported(Gap::YCbCrPlanes {
+                pixel_format: pf,
+                cause,
+            }))
+        };
+        if !device.core().translator.profile().second_planes() {
+            return planes_gap(YCbCrPlanesGap::SecondPlaneArray);
+        }
+        if d.usage.contains(TextureUsage::RENDER_TARGET) {
+            return planes_gap(YCbCrPlanesGap::RenderTarget);
+        }
+        if d.usage.contains(TextureUsage::SHADER_WRITE) {
+            return planes_gap(YCbCrPlanesGap::ShaderWrite);
+        }
+        if d.swizzle != TextureSwizzleChannels::DEFAULT {
+            return planes_gap(YCbCrPlanesGap::Swizzle);
+        }
+        if d.texture_type != TextureType::Type2D
+            || d.mipmap_level_count != 1
+            || d.sample_count != 1
+            || d.array_length != 1
+        {
+            return Err(Error::Unsupported(Gap::TextureOverBuffer {
+                pixel_format: pf,
+            }));
+        }
+        let word = TextureWord::of_ycbcr(pf, d.swizzle, range, matrix).ok_or_else(gap)?;
+        let read = TextureUsage::SHADER_READ;
+        let chroma = TextureDescriptor {
+            pixel_format: chroma,
+            width: d.width.div_ceil(1 + u32::from(halved[0])),
+            height: d.height.div_ceil(1 + u32::from(halved[1])),
+            usage: read,
+            ..d
+        };
+        let chroma = self.texture_over(&chroma, Reach::Views, planes[1], Unplaced::Copy, None)?;
+        let luma = TextureDescriptor {
+            pixel_format: luma,
+            usage: read,
+            ..d
+        };
+        let answered = Answered {
+            descriptor: d,
+            word: Some(word.0),
+            planes: Box::new(Planes {
+                plane: chroma,
+                element: None,
+            }),
+        };
+        let (offset, bytes_per_row) = planes[0];
+        let over = Source::Over(self, offset, bytes_per_row, Unplaced::Copy);
+        let reach = Reach::Index(index);
+        device.texture_answered(&luma, reach, over, None, Some(answered))
+    }
+
+    /// [`Buffer::new_ycbcr_texture`] of `d`, of a format with a second plane of its own
+    /// (`metal::format::second_plane`, `RGB10A8_2P_XR10`): the texture's own image is `d`'s over
+    /// `planes[0]`, its colour words; its alpha plane an `R8Unorm` texture of `d`'s size over
+    /// `planes[1]`, its alpha bytes, of `d`'s shader-read and render-target usage, whose view
+    /// through the format's mapping (its byte in every lane) is the texture's element of set 2,
+    /// and which a pass renders as the texture's alpha attachment ([`TextureInner::alpha_plane`]).
+    /// Each is the image [`Buffer::new_texture`] makes over the buffer, in place where the
+    /// device's linear image takes it and the counted copy elsewhere.
+    ///
+    /// Err: [`Gap::TextureOverBuffer`] for shader-write usage (Metal's unknown usage included) and
+    /// for a texture other than 2D of one level, sample and slice; what [`Device::new_texture`]
+    /// answers of a texture of the format, and [`Buffer::new_texture`] of either plane's.
+    fn over_two_planes(
+        &self,
+        d: &TextureDescriptor,
+        index: Option<u32>,
+        planes: [(u64, u64); 2],
+    ) -> Result<Texture, Error> {
+        let taken = usage_taken(d);
+        if taken.contains(TextureUsage::SHADER_WRITE)
+            || d.texture_type != TextureType::Type2D
+            || d.mipmap_level_count != 1
+            || d.sample_count != 1
+            || d.array_length != 1
+        {
+            return Err(Error::Unsupported(Gap::TextureOverBuffer {
+                pixel_format: d.pixel_format,
+            }));
+        }
+        let device = self.device();
+        // The texture's own refusals come before its alpha plane is made.
+        let (shape, plan, _) = device.prepare(d)?;
+        plane_read(d, &plan)?;
+        let alpha = TextureDescriptor {
+            pixel_format: PixelFormat::R8Unorm,
+            usage: taken & (TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET),
+            swizzle: TextureSwizzleChannels::DEFAULT,
+            ..*d
+        };
+        let alpha = self.texture_over(&alpha, Reach::Views, planes[1], Unplaced::Copy, None)?;
+        let image = alpha.inner.imaged();
+        let mapped = plan.second_of(d).and_then(|second| second.sampled);
+        let element = match (mapped, image.sampled) {
+            (Some((components, aspect)), Some(_)) => {
+                // SAFETY: the alpha plane's image is bound, of its format, of one level and
+                // layer, with the sampled usage.
+                let view = unsafe {
+                    image_view(
+                        device.core(),
+                        image.image,
+                        shape.view_type,
+                        image.format,
+                        components,
+                        whole(aspect),
+                        None,
+                    )
+                }?;
+                Some(view)
+            }
+            _ => None,
+        };
+        let answered = Answered {
+            descriptor: *d,
+            word: None,
+            planes: Box::new(Planes {
+                plane: alpha,
+                element,
+            }),
+        };
+        let (offset, bytes_per_row) = planes[0];
+        let over = Source::Over(self, offset, bytes_per_row, Unplaced::Copy);
+        device.texture_answered(d, Reach::Index(index), over, None, Some(answered))
+    }
+
     /// No Metal counterpart, as Metal makes every texture over a buffer in place: whether
     /// [`Buffer::new_texture`] of `descriptor` at `offset`, rows `bytes_per_row` apart, over this
     /// buffer makes the texture in place, answered as `new_texture` decides it: `None` where it
@@ -7365,7 +8582,9 @@ impl Buffer {
     ) -> Result<Texture, Error> {
         let d = self.over_descriptor(descriptor);
         if d.texture_type == TextureType::TextureBuffer {
-            return (self.device()).texel_texture(&d, reach, self, offset, bytes_per_row, false);
+            let usage = texel_shape(&d)?;
+            let at = (offset, bytes_per_row);
+            return (self.device()).texel_texture(&d, usage, reach, self, at, false);
         }
         let over = Source::Over(self, offset, bytes_per_row, unplaced);
         self.device().texture(&d, reach, over, fence)
@@ -7449,10 +8668,18 @@ struct TexelForm {
 ///
 /// Err: [`Gap::TextureFormat`] for any other format.
 fn texel_form(core: &Core, pf: PixelFormat, usage: TextureUsage) -> Result<TexelForm, Error> {
-    let gap = || Error::Unsupported(Gap::TextureFormat { pixel_format: pf });
-    TextureWord::of(pf, TextureSwizzleChannels::DEFAULT).ok_or_else(gap)?;
+    let gap = |cause| {
+        Error::Unsupported(Gap::TextureFormat {
+            pixel_format: pf,
+            cause,
+        })
+    };
+    (TextureWord::of(pf, TextureSwizzleChannels::DEFAULT))
+        .ok_or_else(|| gap(TextureFormatCause::Word))?;
     let profile = core.translator.profile();
-    match formats::texel_buffer_form(pf, usage, profile).ok_or_else(gap)? {
+    match (formats::texel_buffer_form(pf, usage, profile))
+        .ok_or_else(|| gap(TextureFormatCause::TexelBuffer))?
+    {
         formats::TexelBufferForm::Words(words) => Ok(TexelForm {
             format: words.element_format().into(),
             bytes: words.bytes,
@@ -7462,7 +8689,7 @@ fn texel_form(core: &Core, pf: PixelFormat, usage: TextureUsage) -> Result<Texel
             reads: true,
         }),
         formats::TexelBufferForm::View(format) => {
-            let block = format.block().ok_or_else(gap)?;
+            let block = (format.block()).ok_or_else(|| gap(TextureFormatCause::FormatQuery))?;
             let supports = |use_| profile.supports_format(format, use_);
             Ok(TexelForm {
                 format: format.into(),
@@ -7481,10 +8708,18 @@ fn texel_form(core: &Core, pf: PixelFormat, usage: TextureUsage) -> Result<Texel
 ///
 /// Err: [`Refusal::TextureZeroExtent`], [`Refusal::TextureExtentForType`],
 /// [`Refusal::TextureArrayLength`], [`Refusal::TextureSampleCount`],
-/// [`Refusal::TextureLevelCount`] and [`Refusal::TextureSwizzleWithWrites`] for any other;
-/// [`Gap::TextureBufferSwizzle`] for a swizzle of a texture buffer shaders only read.
+/// [`Refusal::TextureLevelCount`] and [`Refusal::TextureSwizzleWithWrites`] for any other,
+/// [`Refusal::ChromaPairs`] for a 4:2:2 format;
+/// [`Gap::TextureBufferSwizzle`] for a swizzle that changes its format's read ([`texel_swizzle`]).
 fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
     let refused = |refusal| Err(Error::Refused(refusal));
+    // Metal makes a 4:2:2 texture of the 2D type alone.
+    if matches!(d.pixel_format, PixelFormat::GBGR422 | PixelFormat::BGRG422) {
+        return refused(Refusal::ChromaPairs {
+            pixel_format: d.pixel_format,
+            rule: ChromaPairsRule::TextureType,
+        });
+    }
     if d.width == 0 || d.height == 0 || d.depth == 0 {
         return refused(Refusal::TextureZeroExtent);
     }
@@ -7508,16 +8743,31 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
         });
     }
     let usage = usage_taken(d);
-    if d.swizzle != TextureSwizzleChannels::DEFAULT {
-        if usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET) {
-            return refused(Refusal::TextureSwizzleWithWrites);
-        }
-        // Metal applies it to the reads, which no buffer view maps and no resource ID carries.
-        return Err(Error::Unsupported(Gap::TextureBufferSwizzle {
-            pixel_format: d.pixel_format,
-        }));
+    if d.swizzle != TextureSwizzleChannels::DEFAULT
+        && usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
+    {
+        return refused(Refusal::TextureSwizzleWithWrites);
     }
+    texel_swizzle(d.pixel_format, d.swizzle)?;
     Ok(usage)
+}
+
+/// Checks the swizzle a texture buffer of `pixel_format` is read through, made with it
+/// ([`Buffer::new_texture`]) or viewed through it ([`Texture::new_texture_view_with_swizzle`]):
+/// one that leaves the format's read unchanged at every texel, past the width included
+/// (`metal::format::swizzle_reads_unchanged`), is read through the texture buffer's own buffer
+/// view as it is, which maps no swizzle, and its resource ID's word is the unswizzled one.
+///
+/// Err: [`Gap::TextureBufferSwizzle`] for any other, which Metal applies to every read, and
+/// which neither a buffer view nor a texture buffer's resource ID carries.
+fn texel_swizzle(pixel_format: PixelFormat, swizzle: TextureSwizzleChannels) -> Result<(), Error> {
+    match formats::swizzle_reads_unchanged(pixel_format, swizzle) {
+        true => Ok(()),
+        false => Err(Error::Unsupported(Gap::TextureBufferSwizzle {
+            pixel_format,
+            swizzle,
+        })),
+    }
 }
 
 /// The elements of the view of a texture buffer of `d`'s width in `form`: its texels, or where
@@ -7642,27 +8892,28 @@ impl Device {
         }
         let bytes = self.new_heap_buffer(heap, offset, fit.size)?;
         let d = bytes.over_descriptor(descriptor);
-        self.texel_texture(&d, reach, &bytes, 0, fit.size, true)
+        let usage = texel_shape(&d)?;
+        self.texel_texture(&d, usage, reach, &bytes, (0, fit.size), true)
     }
 
-    /// A texture buffer of `descriptor` over `buffer`'s bytes from `offset`, reached as `reach`
-    /// says, as [`Buffer::new_texture`] makes it: one buffer view of the bytes shaders reach.
-    /// Where `heaps` (a heap's own, [`Device::new_heap_texture`]), it takes the buffer's heap and
-    /// placement as its own, and so has no buffer of the consumer's
-    /// ([`TextureBacking::Texture`]).
+    /// A texture buffer of `descriptor` over `buffer`'s bytes from `offset`, rows `bytes_per_row`
+    /// apart, reached as `reach` says, as [`Buffer::new_texture`] makes it: one buffer view of
+    /// the bytes shaders reach. `usage` is the usage its descriptor's checks took
+    /// ([`texel_shape`]), or a view's parent's ([`Texture::new_texture_view`]). Where `heaps` (a
+    /// heap's own, [`Device::new_heap_texture`]), it takes the buffer's heap and placement as its
+    /// own, and so has no buffer of the consumer's ([`TextureBacking::Texture`]).
     fn texel_texture(
         &self,
         descriptor: &TextureDescriptor,
+        usage: TextureUsage,
         reach: Reach,
         buffer: &Buffer,
-        offset: u64,
-        bytes_per_row: u64,
+        (offset, bytes_per_row): (u64, u64),
         heaps: bool,
     ) -> Result<Texture, Error> {
         let d = *descriptor;
         let core = self.core();
         let refused = |refusal| Err(Error::Refused(refusal));
-        let usage = texel_shape(&d)?;
         let index = match reach {
             Reach::Index(index) if reached(d.pixel_format, usage) != index.is_some() => {
                 return refused(Refusal::TextureIndex { index });
@@ -7762,6 +9013,7 @@ impl Device {
             }],
             form: Form::InPlace,
         };
+        let normalized_color = formats::normalized_color(d.pixel_format);
         let inner = TextureInner {
             core: Arc::clone(core),
             descriptor: d,
@@ -7775,6 +9027,7 @@ impl Device {
             storage_reads: form.reads,
             twin: None,
             views_usage: None,
+            attachment_word: None,
             unit: Some(CopyUnit {
                 aspect: vk::ImageAspectFlags::COLOR,
                 bytes: form.bytes,
@@ -7784,6 +9037,7 @@ impl Device {
             word: TextureWord::of_texture_buffer(d.pixel_format, d.width, d.usage)
                 .ok_or(Error::Unsupported(Gap::TextureFormat {
                     pixel_format: d.pixel_format,
+                    cause: TextureFormatCause::Word,
                 }))?
                 .0,
             id: core.ids.take(),
@@ -7795,6 +9049,9 @@ impl Device {
             attachments: Mutex::default(),
             shadow: None,
             levels: Mutex::new(None),
+            two_plane: false,
+            normalized_color,
+            planes: None,
         };
         if form.words.is_some() {
             core.counters.rise(Gauge::WordTextureBuffers);
@@ -7904,16 +9161,28 @@ impl Device {
     /// over a buffer: its image format, the image usage its uses ask, its view formats and its
     /// texel's bytes. The plane's image is made by the surface's rule, never extended for its
     /// views' storage (`Plan`'s `extended`).
+    ///
+    /// Err: as [`Device::new_texture`]; [`Gap::TextureFormat`] for a plane that would render
+    /// through its word (`Plan`'s `attachment_word`), which no surface's image lists.
     pub(crate) fn plane_plan(
         &self,
         d: &TextureDescriptor,
     ) -> Result<crate::surface::PlanePlan, Error> {
         let plan = self.prepare(d)?.1.unextended();
+        if plan.attachment_word.is_some() {
+            return Err(Error::Unsupported(Gap::TextureFormat {
+                pixel_format: d.pixel_format,
+                cause: TextureFormatCause::PlaneWord,
+            }));
+        }
         let texel = over_texel(d, &plan)?;
         Ok(crate::surface::PlanePlan {
             format: plan.format,
             usage: plan.linear_usage(),
-            looped: plan.reads_attachments(self.core()) && self.core().feedback_loop,
+            looped: plan.reads_attachments() && self.core().feedback_loop,
+            inputs: !self.core().feedback_loop
+                && plan.aspects == vk::ImageAspectFlags::COLOR
+                && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
             view_formats: plan.view_formats.clone(),
             texel,
         })
@@ -7990,19 +9259,18 @@ impl Device {
         let views_usage = (made.format != plan.format).then_some(made.usage & plan.supported);
         // A draw may read an attachment of its own pass through it as through a texture of its
         // own image: in the feedback layout where the plane's image took the feedback usage
-        // (`crate::surface`), else through a copy into its shadow.
+        // (`crate::surface`), else through a copy into its shadow, as it reads a Direct3D 11
+        // plane, whose image never takes it (`Device::import_d3d11_surface`).
         let looped = made
             .usage
             .contains(vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT);
-        let shadowing = (!looped
-            && plan.reads_attachments(core)
-            && plan.shadow_offered(core, &shape))
-        .then(|| {
-            Box::new(Shadowing {
-                made: (d, shape, plan.shadow()),
-                shadow: Mutex::new(None),
-            })
-        });
+        let shadowing = (!looped && plan.reads_attachments() && plan.shadow_offered(core, &shape))
+            .then(|| {
+                Box::new(Shadowing {
+                    made: (d, shape, plan.shadow()),
+                    shadow: Mutex::new(None),
+                })
+            });
         let image = Arc::new(Image {
             core: Arc::clone(core),
             image: made.image,
@@ -8018,6 +9286,7 @@ impl Device {
             aspects: plan.aspects,
             format: made.format,
             usage: made.usage,
+            made_usage: made.usage,
             view_formats: made.view_formats,
             cube: false,
             stand_ins: made.linear_attachment.then(Box::default),
@@ -8029,6 +9298,7 @@ impl Device {
             imported: None,
             zero: None,
             drawable: None,
+            plane: None,
             _under: Some(Under::Surface {
                 _block: made.block,
                 d3d11: general,
@@ -8052,7 +9322,7 @@ impl Device {
                         &core.device,
                         &core.counters,
                         index,
-                        (element, storage),
+                        (element, storage, None),
                         looped,
                     )
                 }?;
@@ -8060,6 +9330,11 @@ impl Device {
             }
             None => None,
         };
+        // A 4:2:2 texture counts live while it lives ([`Gauge::ChromaTextures`]).
+        if plan.emulation == FormatEmulation::ChromaPairs {
+            core.counters.rise(Gauge::ChromaTextures);
+        }
+        let normalized_color = formats::normalized_color(d.pixel_format);
         let inner = TextureInner {
             core: Arc::clone(core),
             descriptor: d,
@@ -8068,6 +9343,7 @@ impl Device {
             storage_reads: plan.storage_reads,
             twin: plan.twin,
             views_usage,
+            attachment_word: None,
             unit: plan.unit,
             index,
             word: plan.word,
@@ -8080,6 +9356,9 @@ impl Device {
             attachments: Mutex::default(),
             shadow,
             levels: Mutex::new(None),
+            two_plane: false,
+            normalized_color,
+            planes: None,
         };
         let texture = Texture {
             inner: Arc::new(inner),

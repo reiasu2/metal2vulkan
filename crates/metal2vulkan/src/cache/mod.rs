@@ -60,7 +60,7 @@ mod tests;
 /// unchanged version, and its bless records the version. Independent of the crate's version and of
 /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
 /// history.
-pub const SEMANTICS_VERSION: u32 = 2370;
+pub const SEMANTICS_VERSION: u32 = 2424;
 
 /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
 /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2370;
 /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
 /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
 /// bumps it says what changed; this comment keeps no history.
-pub const ARTIFACT_FORMAT_VERSION: u32 = 609;
+pub const ARTIFACT_FORMAT_VERSION: u32 = 624;
 
 /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
 /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 609;
 /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
 /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
 /// keeps no history.
-pub const RUNTIME_VERSION: u32 = 2571;
+pub const RUNTIME_VERSION: u32 = 2595;
 
 /// Writes a digest as lowercase hex.
 pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -241,19 +241,6 @@ pub struct VariantKey {
     /// not draw runs. Its graphics state states it (`GraphicsState::line_band`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub line_band: Option<crate::pipeline::BandPrimitive>,
-    /// Storage-image texture slots bound to a texture with a swizzle (`MTLTexture.swizzle` other
-    /// than the default) whose texels the function reads or writes
-    /// (`LoweringInputs::swizzled_storage`): a Vulkan storage view takes no swizzle, so the
-    /// function applies the bound texture's swizzle to its reads and undoes it on its writes, as
-    /// plain Metal does, under the slot's `SpecKey::TextureSwizzle`, and the slot's storage view
-    /// takes none. It holds too each sampled slot of
-    /// `extended_range` bound to such a texture whose texels the function reads or samples: its
-    /// view holds raw codes, so the function swizzles the decoded texels and the view takes none.
-    /// So does, on a device without Metal's own sampler, each sampled slot bound to a swizzled
-    /// packed normalized texture, whose texels the function converts by each channel's own scale
-    /// before it swizzles them.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub swizzled_storage: BTreeSet<SlotRef>,
     /// Every function that reads visible-function tables by their resource ids reads their
     /// words through their device addresses (`LoweringInputs::addressed_function_tables`): the
     /// variant a shape whose listed tables may pass `maxStorageBufferRange` asks for
@@ -281,18 +268,25 @@ pub struct VariantKey {
     /// a list's base vertex cannot carry (`RuntimeFact::PrivateList`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub private_list: bool,
-    /// The texture slots of a kernel of OpenCL mode whose `RuntimeFact::OpenClLineTexture` (a 1D
-    /// image it reads as the 2D texture of height 1 Apple's OpenCL binds) the shape binds a 1D or
-    /// 1D array texture at (`LoweringInputs::open_cl_lines`): the variant's kernel declares each
-    /// as that 1D texture and reads it.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub open_cl_lines: BTreeSet<SlotRef>,
     /// The render pipeline draws a rasterization-rate-mapped pass's regions several at a time,
     /// each one draw of a multi-draw whose index selects its viewport and scissor: its vertex
     /// function stores `ViewportIndex` as `DrawIndex`
     /// (`LoweringInputs::region_viewports`, `RuntimeFact::RegionViewports`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub region_viewports: bool,
+    /// The vertex function folds the draw's viewport depth range into its position's z and stores
+    /// clip space's z bounds as two clip distances (`LoweringInputs::depth_range_fold`,
+    /// `RuntimeFact::DepthRangeFold`): the variant a draw that reads the depth through a range
+    /// past `[0, 1]` runs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub depth_range_fold: bool,
+    /// The render pipeline is made against a render pass object whose one subpass takes each
+    /// colour attachment below [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS) as the
+    /// input attachment of its own index too (`LoweringInputs::input_attachments`): its fragment
+    /// function reads such an attachment at the fragment's own pixel through that input where
+    /// the consumer's pushed word says so (`docs/API.md` section 5).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub input_attachments: bool,
 }
 
 impl VariantKey {
@@ -319,13 +313,13 @@ impl VariantKey {
             && !self.depth_clamp_range
             && !self.rotated_weights
             && self.line_band.is_none()
-            && self.swizzled_storage.is_empty()
             && !self.addressed_function_tables
             && self.primitive_id_indices.is_none()
             && !self.quad_primitive_ids
             && !self.private_list
-            && self.open_cl_lines.is_empty()
             && !self.region_viewports
+            && !self.depth_range_fold
+            && !self.input_attachments
     }
 
     /// The lowering inputs of the function of `stage` under this key: its storage-image choices,
@@ -377,23 +371,13 @@ impl VariantKey {
             .filter(|_| stage != crate::pipeline::sym::Stage::Kernel);
         out.region_viewports =
             self.region_viewports && stage == crate::pipeline::sym::Stage::Vertex;
-        out.open_cl_lines = self
-            .open_cl_lines
-            .iter()
-            .filter(|s| s.stage == stage)
-            .copied()
-            .collect();
+        out.depth_range_fold =
+            self.depth_range_fold && stage == crate::pipeline::sym::Stage::Vertex;
         out.extended_range = self
             .extended_range
             .iter()
             .filter(|(s, _)| s.stage == stage)
             .map(|(s, x)| (*s, *x))
-            .collect();
-        out.swizzled_storage = self
-            .swizzled_storage
-            .iter()
-            .filter(|s| s.stage == stage)
-            .copied()
             .collect();
         if stage == crate::pipeline::sym::Stage::Fragment {
             out.zeroed_colors = self.zeroed_colors.clone();

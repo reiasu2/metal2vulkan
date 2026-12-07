@@ -162,9 +162,9 @@ impl UlpTable {
 
 /// The class derivation table: what each precision note allows.
 ///
-/// - `F16FmaDoubleRounding`, `F16IntConvDoubleRounding`: rounding the exact result to `f32` and
-///   then to `half` lands on one of the two `half` values around it, as correct rounding does, so
-///   the two differ by at most one `half` ulp.
+/// - `F16FmaDoubleRounding`: rounding the exact result to `f32` and then to `half` lands on one of
+///   the two `half` values around it, as correct rounding does, so the two differ by at most one
+///   `half` ulp.
 /// - `ReductionOrder`: [`Allowance::Reduction`].
 /// - `DeviceRayIntersection`: unbounded until Metal readings bound the device-computed hit
 ///   distance and barycentrics and settle the translation's conventions; a miss, a culled ray, or a
@@ -202,6 +202,9 @@ impl UlpTable {
 ///   and by the weights' distance times the taps, which cancellation makes any multiple of the
 ///   result's ulp. The comparator cannot see a lane's footprint, so it cannot check the
 ///   near-tie conditions; it hands back the narrowest bound it can check.
+/// - `PlaneSampleConversion`: unbounded: a sample of a texture held as its planes filters each plane
+///   and converts in floats, where Metal filters its chroma `9 / 3 / 3 / 1` and converts in
+///   integers; Metal's sample is not measured.
 /// - `RestrictedDepthRange`: unbounded: without `VK_EXT_depth_range_unrestricted` a depth image
 ///   takes no texel outside `[0, 1]`, so a comparison of one Metal holds there can answer
 ///   otherwise.
@@ -260,6 +263,14 @@ impl UlpTable {
 ///   not exact by construction may store a channel one code apart from Metal's, which moves every
 ///   later word that reads it: a difference is a mismatch for review, deferred until an exact path
 ///   exists.
+/// - `ExtendedRangeBlend` and `ExtendedRangeBlendWindow`: [`Allowance::Recorded`]. A blended
+///   `BGR10_XR` or `BGRA10_XR` channel rounds to the field at each draw, a code from Metal's value
+///   where its source term lies in the code range and up to 384 codes outside it: a difference is
+///   a mismatch for review.
+/// - `ExtendedRangeFetch`: [`Allowance::Recorded`]. A `[[color(n)]]` read of a `BGR10_XR`,
+///   `BGRA10_XR` or `RGB10A8_2P_XR10` attachment reads the stored code's value where Metal's tile
+///   holds the draw's `half`, within half a code but at a NaN: a difference is a mismatch for
+///   review.
 /// - `HalfOutputPrecision`, `DevicePointSize`, `LoopedSampleOutputs`, `NativeLogicOperation` and
 ///   `UnorderedFetchWithinDraw`: [`Allowance::Recorded`]. Each note's documentation keeps a
 ///   difference a mismatch for review.
@@ -315,9 +326,7 @@ impl UlpTable {
 pub fn allowance(note: PrecisionNote) -> Allowance {
     use PrecisionNote as N;
     match note {
-        N::F16FmaDoubleRounding | N::F16IntConvDoubleRounding => {
-            Allowance::Lanes(UlpTable::half(LaneTolerance { ulps: 1 }))
-        }
+        N::F16FmaDoubleRounding => Allowance::Lanes(UlpTable::half(LaneTolerance { ulps: 1 })),
         N::ReductionOrder => Allowance::Reduction,
         N::DeviceDenormals => Allowance::DenormalBoundary,
         N::NativeNanEncoding => Allowance::BothNan,
@@ -336,6 +345,9 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
         | N::CoverageReadsRoundedAlpha
         | N::DeviceAlphaCoverage
         | N::RotatedBlendRounding
+        | N::ExtendedRangeBlend
+        | N::ExtendedRangeBlendWindow
+        | N::ExtendedRangeFetch
         | N::HalfOutputPrecision
         | N::DevicePointSize
         | N::LoopedSampleOutputs
@@ -360,6 +372,7 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
         | N::Fp8Value
         | N::MultisamplePosition
         | N::BicubicFilterArithmetic
+        | N::PlaneSampleConversion
         | N::RestrictedDepthRange
         | N::CubeGradientFootprint
         | N::SrgbTexelDecode

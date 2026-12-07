@@ -85,8 +85,10 @@ pub mod empty_command_buffers;
 pub mod etc_textures;
 pub mod event_orders;
 pub mod extended_range_blends;
+pub mod extended_range_fetch;
 pub mod extended_range_gamut;
 pub mod extended_range_gradients;
+pub mod extended_range_plane_pair;
 pub mod extended_range_planes;
 pub mod extended_range_targets;
 pub mod extended_range_two_planes;
@@ -132,8 +134,8 @@ pub mod mesh_pipeline_reflection;
 pub mod nan_integer_conversions;
 pub mod nearest_positions;
 pub mod norm_storage_writes;
+pub mod one_level_filters;
 pub mod padded_blends;
-pub mod padded_fetch;
 pub mod pass_attachment_pairs;
 pub mod pass_bound_pairs;
 pub mod pass_bytes;
@@ -180,12 +182,14 @@ pub mod scheduled_handlers;
 pub mod shader_stencil;
 pub mod shared_creator_formats;
 pub mod shared_events;
+pub mod shared_exponent_draws;
 pub mod shared_exponent_storage;
 pub mod signed_remainders;
 pub mod simdgroup_lockstep;
 pub mod snorm_tile_store;
 pub mod sparse_heaps;
 pub mod sparse_mappings;
+pub mod sparse_read_through;
 pub mod sparse_status;
 pub mod sparse_tiles;
 pub mod srgb_fetch;
@@ -202,6 +206,7 @@ pub mod tessellation_crossings;
 pub mod tessellation_rendered;
 pub mod tessellation_sweeps;
 pub mod texel_swizzles;
+pub mod texel_views;
 pub mod texture_accesses;
 pub mod texture_buffer_fills;
 pub mod texture_buffer_tails;
@@ -218,6 +223,7 @@ pub mod topology_classes;
 pub mod two_plane_copies;
 pub mod two_plane_heap_blits;
 pub mod two_plane_samples;
+pub mod unmatched_varyings;
 pub mod vector_word_phases;
 pub mod vertex_attribute_strides;
 pub mod vertex_constant_step;
@@ -229,8 +235,10 @@ pub mod visibility;
 pub mod visible_tables;
 pub mod wide_int_attributes;
 pub mod wide_points;
+pub mod xr10_surface_planes;
 pub mod ycbcr_gathers;
 pub mod ycbcr_minify;
+pub mod ycbcr_plane_samples;
 pub mod ycbcr_textures;
 
 use crate::case::Case;
@@ -372,6 +380,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
     for case in wide_int_attributes::all() {
         cases.push(Box::new(case));
     }
+    for case in unmatched_varyings::all() {
+        cases.push(Box::new(case));
+    }
     for case in vertex_formats::all() {
         cases.push(Box::new(case));
     }
@@ -434,6 +445,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
     for case in extended_range_blends::all() {
         cases.push(Box::new(case));
     }
+    for case in extended_range_plane_pair::all() {
+        cases.push(Box::new(case));
+    }
     for case in extended_range_gamut::draws() {
         cases.push(Box::new(case));
     }
@@ -449,7 +463,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     for case in padded_blends::all() {
         cases.push(Box::new(case));
     }
-    for case in padded_fetch::all() {
+    for case in extended_range_fetch::all() {
         cases.push(Box::new(case));
     }
     cases.push(Box::new(texture_buffer_fills::streams()));
@@ -569,6 +583,8 @@ pub fn all() -> Vec<Box<dyn Case>> {
         cases.push(Box::new(case));
     }
     cases.extend(ycbcr_gathers::all());
+    cases.extend(ycbcr_plane_samples::all());
+    cases.extend(xr10_surface_planes::all());
     cases.extend(compute_threadgroups::all());
     cases.extend(buffer_blits::all());
     cases.extend(blit_encoder_commands::all());
@@ -624,14 +640,19 @@ pub fn all() -> Vec<Box<dyn Case>> {
     for case in shared_exponent_storage::all() {
         cases.push(Box::new(case));
     }
+    for case in shared_exponent_draws::all() {
+        cases.push(Box::new(case));
+    }
     cases.push(Box::new(srgb_storage_writes::SrgbStorageWrites));
     cases.push(Box::new(block_writes_only::BlockWritesOnlyWrites));
     cases.push(Box::new(sparse_status::SparseStatusPlain));
+    cases.push(Box::new(sparse_read_through::SparseReadThrough));
     cases.push(Box::new(
         srgb_storage_fragment_writes::SrgbStorageFragmentWrites,
     ));
     cases.extend(norm_storage_writes::NormStorageWrites::all());
     cases.extend(texel_swizzles::all());
+    cases.extend(texel_views::all());
     for case in swizzled_storage::all() {
         cases.push(Box::new(case));
     }
@@ -642,6 +663,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     }
     cases.extend(sampler_bind_clamps::all());
     cases.extend(sampler_crossings::boxed());
+    cases.extend(one_level_filters::all());
     cases.extend(render_chains::boxed());
     cases.extend(compute_render_chains::boxed());
     cases.extend(draw_state_changes::boxed());

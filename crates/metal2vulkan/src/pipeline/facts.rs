@@ -23,8 +23,6 @@ pub enum RuntimeFact {
     DispatchGrid,
     /// GPU-written indirect group counts.
     IndirectGroupCount,
-    /// Whether the slot is bound, for slots whose null-ness the shader observes.
-    ResourcePresence { slot: SlotRef },
     /// Rasterization sample count.
     SampleCount,
     /// View shape of the texture bound to the slot (cube-as-2D-array).
@@ -103,25 +101,6 @@ pub enum RuntimeFact {
     /// the choice declares no format), so the binder keys the slot's choice even where a formatless
     /// declaration would serve its format.
     StorageTextureNumericType { slot: SlotRef },
-    /// The function reads the texture bound to the slot (a texture or texture buffer) under the
-    /// in-shader read check and uses the texel's alpha: Metal's out-of-bounds read is the zero
-    /// texel with the pixel format's missing alpha read as 1 (MSL 4.1 sections 2.9.1 and 6.13),
-    /// so the shader takes that alpha from `SpecKey::OutOfBoundsAlpha`, which the binder sets from
-    /// the bound texture's pixel format.
-    OutOfBoundsAlpha { slot: SlotRef },
-    /// The function reads the mipmap level count of the storage texture bound to the slot
-    /// (`PushField::TextureLevels`): Metal's `get_num_mip_levels` on a `write` or `read_write`
-    /// texture, which a storage image cannot query (`OpImageQueryLevels` needs a sampled image),
-    /// and the bound of the slot's level views. The binder writes the bound texture's
-    /// `mipmapLevelCount`, and 0 where it binds a neutral.
-    StorageTextureLevels { slot: SlotRef },
-    /// The slot's binding is an array of single-level storage views: element `i` views level `i` of
-    /// the bound texture (all its layers), and every element past its last level the neutral of the
-    /// declared type. A storage access reaches its view's base level only, so a read, write, or
-    /// size query at a level other than the constant 0 indexes the array by the level. The array
-    /// holds as many elements as a texture of the slot's type can have levels on the device; the
-    /// binder refuses a texture with more.
-    StorageTextureLevelViews { slot: SlotRef },
     /// The function reads the instance count of the instance acceleration structure bound at the
     /// buffer slot (`get_instance_count()`, `PushField::InstanceCount`): no Vulkan instruction
     /// reads a structure's instance count, and the consumer that built the Metal structure knows
@@ -164,19 +143,6 @@ pub enum RuntimeFact {
     /// otherwise); a `Function` kernel is compiled under its pipeline's. Nothing on the device
     /// reads it.
     OpenClMode,
-    /// The kernel of OpenCL mode has a 1D image (an `image1d_t` or `image1d_array_t`, which the AIR
-    /// declares `texture1d` or `texture1d_array`) at the slot, which it reads as the 2D texture of
-    /// height 1, or the 2D array texture, Apple's OpenCL binds for it. A 1D or 1D array texture
-    /// bound there instead, which Apple's OpenCL never binds, joins the plan's variant
-    /// (`VariantKey::open_cl_lines`, `LoweringInputs::open_cl_lines`), under which the kernel
-    /// declares the slot as that 1D texture and reads it: each read, sample and size query answers
-    /// the 1D texture's values, of the layer an array access names, as a Radeon Pro 5300M (macOS
-    /// 26.7.1) answers. Any other texture bound there leaves the variant. Under the identity
-    /// domains a kernel states no such fact and has no such variant: it reads each 1D image as the
-    /// 2D texture, and the consumer refuses a 1D texture bound for it, whose read Metal does not
-    /// define (an M3 Max reads texel 0 at every coordinate, an Intel UHD Graphics 630 layer 0 of an
-    /// array).
-    OpenClLineTexture { slot: SlotRef },
     /// The kernel was compiled under `VariantKey::flat_grid` (`LoweringInputs::flat_grid`): it
     /// runs any grid in threadgroups of its own size, reading the grid from the 32-byte region
     /// record at its `PushField::ReplayRegionAddress`, which a preprocess writes beside the
@@ -198,18 +164,6 @@ pub enum RuntimeFact {
     /// buffer, at its tile, which `SpecKey::ImageblockWidth` and `SpecKey::ImageblockHeight` (the
     /// pass's tile size) place.
     TileThreadgroupMemory { index: u32 },
-    /// The function reads texture buffer slot `slot` (not as `ulong` texels), and applies the
-    /// bound texture buffer's swizzle to each read under the slot's `SpecKey::TextureSwizzle`
-    /// specialization: Metal returns each channel from the source the swizzle names, a missing
-    /// channel and an out-of-bounds texel included (Apple M4 and M3 Max). The binder specializes
-    /// it, and refuses a swizzled texture buffer at a slot whose stage reads texels without this
-    /// fact, as `ulong` ones (`Unsupported { feature: TextureSwizzle }`); a slot only queried or
-    /// written binds one. Under `LoweringInputs::swizzled_storage` the function states it too for a
-    /// storage slot it reads or writes texels of: it applies the bound texture's swizzle to each
-    /// read and undoes it on each write; and for an extended-range sampled slot of it, whose
-    /// decoded texels its reads, samples and gathers swizzle, and a packed normalized sampled slot
-    /// of it, whose converted texels they swizzle.
-    TextureSwizzle { slot: SlotRef },
     /// The tile function declares an explicit imageblock that stands alone (no implicit one
     /// beside it, and not aliased onto one), of `data_size` bytes (`air.imageblock_data_size`)
     /// whose layout aligns to `alignment` (`air.arg_type_align_size`). Its cells are the render
@@ -233,7 +187,9 @@ pub enum RuntimeFact {
     /// (`LoweringInputs::folded_groups`): it runs a threadgroup dispatch of its own threadgroup
     /// size whose group counts it reads from the 32-byte region record at its
     /// `PushField::ReplayRegionAddress`, which a preprocess writes beside the dispatch's group
-    /// counts, folded within the device's limits. Its plans state the variant.
+    /// counts, folded within the device's limits. Its plans state the variant. An object function,
+    /// always folded, reads its draw's group counts at its `PushField::GroupCountsAddress` instead,
+    /// and the rest of its region from its own `PushField::DispatchRegion`.
     FoldedGroups,
     /// The vertex or fragment function was compiled under `VariantKey::replay_bindings`
     /// (`LoweringInputs::replay_bindings`): every buffer it reads is in the slot table at its
@@ -314,11 +270,6 @@ pub enum RuntimeFact {
     /// word does not fit its workgroup memory; the binder refuses a draw that leaves a partial
     /// object threadgroup of that one (`NotImplemented(MeshShading)`).
     PartialObjectThreadgroups,
-    /// The function reads the texture bound to the slot through a sampler whose addressing may
-    /// read the border texel (Metal 4.1 `read(sampler s, ...)`): that texel is the border color in
-    /// the bound pixel format's channels, through the texture's swizzle, which the shader takes from
-    /// `SpecKey::BorderTexels`, which the binder sets from the bound texture.
-    BorderTexels { slot: SlotRef },
     /// The render pipeline was compiled under `VariantKey::region_viewports`, and its vertex
     /// function stores `ViewportIndex` as `DrawIndex` (`LoweringInputs::region_viewports`): each
     /// draw of a multi-draw renders through the viewport and scissor at its index, the runtime's
@@ -383,6 +334,14 @@ pub enum RuntimeFact {
     /// `max(minStorageBufferOffsetAlignment, 16)` through its last (`docs/API.md` section 5). A
     /// read outside the range then reads zero and a write there changes nothing.
     RobustStorageBuffers,
+    /// The vertex function was compiled under `VariantKey::depth_range_fold`
+    /// (`LoweringInputs::depth_range_fold`) and stores its position: it folds the draw's viewport
+    /// depth range, read from `PushField::DepthRangeFold`, into the position's z, and stores clip
+    /// space's z bounds (`0 <= z <= w`, of the z it was given) as its last two clip distances. The
+    /// consumer draws it with the viewport's depths `[0, 1]` and depth clamping enabled, so a
+    /// range past `[0, 1]` maps clip space as Metal maps it: `[[position]].z` reads
+    /// `znear + z * (zfar - znear)`, and the depth stored and tested is that clamped to `[0, 1]`.
+    DepthRangeFold,
 }
 
 impl RuntimeFact {
@@ -396,7 +355,6 @@ impl RuntimeFact {
             RuntimeFact::LocalSizeLimits => "LocalSizeLimits",
             RuntimeFact::DispatchGrid => "DispatchGrid",
             RuntimeFact::IndirectGroupCount => "IndirectGroupCount",
-            RuntimeFact::ResourcePresence { .. } => "ResourcePresence",
             RuntimeFact::SampleCount => "SampleCount",
             RuntimeFact::ImageViewShape { .. } => "ImageViewShape",
             RuntimeFact::VertexFetch { .. } => "VertexFetch",
@@ -414,9 +372,6 @@ impl RuntimeFact {
             RuntimeFact::TileFunction => "TileFunction",
             RuntimeFact::TileAttachmentFormat { .. } => "TileAttachmentFormat",
             RuntimeFact::StorageTextureNumericType { .. } => "StorageTextureNumericType",
-            RuntimeFact::OutOfBoundsAlpha { .. } => "OutOfBoundsAlpha",
-            RuntimeFact::StorageTextureLevels { .. } => "StorageTextureLevels",
-            RuntimeFact::StorageTextureLevelViews { .. } => "StorageTextureLevelViews",
             RuntimeFact::AccelerationStructureInstanceCount { .. } => {
                 "AccelerationStructureInstanceCount"
             }
@@ -425,11 +380,9 @@ impl RuntimeFact {
             RuntimeFact::AliasedImageblock { .. } => "AliasedImageblock",
             RuntimeFact::CallStackDepth { .. } => "CallStackDepth",
             RuntimeFact::OpenClMode => "OpenClMode",
-            RuntimeFact::OpenClLineTexture { .. } => "OpenClLineTexture",
             RuntimeFact::FlatGrid => "FlatGrid",
             RuntimeFact::CallThreadgroups => "CallThreadgroups",
             RuntimeFact::TileThreadgroupMemory { .. } => "TileThreadgroupMemory",
-            RuntimeFact::TextureSwizzle { .. } => "TextureSwizzle",
             RuntimeFact::TileImageblock { .. } => "TileImageblock",
             RuntimeFact::AmplificationDraws { .. } => "AmplificationDraws",
             RuntimeFact::FoldedGroups => "FoldedGroups",
@@ -445,7 +398,6 @@ impl RuntimeFact {
             RuntimeFact::QuadPrimitiveIds => "QuadPrimitiveIds",
             RuntimeFact::PrivateList => "PrivateList",
             RuntimeFact::PartialObjectThreadgroups => "PartialObjectThreadgroups",
-            RuntimeFact::BorderTexels { .. } => "BorderTexels",
             RuntimeFact::RegionViewports => "RegionViewports",
             RuntimeFact::PartialThreadgroups => "PartialThreadgroups",
             RuntimeFact::AddressAlignment { .. } => "AddressAlignment",
@@ -453,6 +405,7 @@ impl RuntimeFact {
             RuntimeFact::PrivateArena { .. } => "PrivateArena",
             RuntimeFact::StencilBitDraws => "StencilBitDraws",
             RuntimeFact::RobustStorageBuffers => "RobustStorageBuffers",
+            RuntimeFact::DepthRangeFold => "DepthRangeFold",
         }
     }
 }

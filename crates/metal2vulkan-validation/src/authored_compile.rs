@@ -9,8 +9,9 @@
 //! census closes that gap:
 //!
 //! - **The request.** A case is admitted and prepared by the executor's own device-free half
-//!   (`engine::prepare_compile`: its run's preparation, except that an object or mesh case, whose
-//!   mesh render pipeline the executor does not draw, is prepared to compile it), and the one
+//!   (`engine::prepare_compile`: its run's preparation, except that an object or mesh case whose
+//!   function declares threadgroup memory, whose state the runtime refuses at its creation, is
+//!   prepared to compile it), and the one
 //!   pipeline a run compiles before it reads device output, the case's own, comes from
 //!   `engine::case_compile`, compiled as the runtime compiles it: a kernel for its dispatch's
 //!   threadgroup size, a draw through no binding plan's variant. It compiles in a compile worker (the 20-s and 500-MiB per-attempt
@@ -98,7 +99,10 @@ mod tests;
 /// 10: a kernel case with stage inputs of a fixed stride compiles under its stage-input descriptor
 ///    (`PipelineRequest::Kernel::stage_input`), where it was refused as `kernel_stage_input`; one
 ///    of a dynamic stride is refused as `dynamic_stage_in_stride`.
-pub const AUTHORED_COMPILE_CENSUS_VERSION: u32 = 10;
+/// 11: a case that binds a texture of a format with no bicubic treatment at a slot its function
+///    samples through a bicubic constexpr sampler is refused as `bicubic_texels`, where it
+///    compiled.
+pub const AUTHORED_COMPILE_CENSUS_VERSION: u32 = 11;
 
 /// The expectation file's name under the corpus root (`validation/corpus`).
 pub const EXPECTATIONS: &str = "authored-compile.tsv";
@@ -352,7 +356,7 @@ pub struct Cost {
     pub elapsed: Duration,
     /// The slowest compile's time.
     pub slowest: Duration,
-    /// The largest sampled process-group RSS of a compile worker.
+    /// The largest sampled process-group memory of a compile worker.
     pub peak_resident_bytes: Option<u64>,
     /// The largest counting-allocator peak a compile worker reported.
     pub allocator_peak_bytes: Option<u64>,
@@ -474,7 +478,7 @@ pub const CASE_WORKER_ARG: &str = "--authored-compile-case-worker";
 /// runs [`compile_case`] over the corpus at `root`, reading private sources by the byte ranges the
 /// index at `index` records (`source::use_source_index`). The case's admission, its sources, its linked
 /// modules, its templates, and its compile inputs live in that child, under the 500-MiB ceiling
-/// (its process group's RSS and its counting allocator), and go with it; the census's process
+/// (its process group's memory and its counting allocator), and go with it; the census's process
 /// holds the committed cases and the cells, whatever the cases' sizes. The child's wall ceiling is
 /// a safety rail of [`CaseWorkers::deadline`]: each compile in it has its own 20-s ceiling.
 pub struct CaseWorkers {
@@ -1283,12 +1287,13 @@ pub struct Report {
     pub blessed: bool,
     pub written: bool,
     /// Of the cells compiled in this run: the slowest single compile, the slowest cell (its
-    /// compiles summed), and the largest worker RSS and allocator peak.
+    /// compiles summed), and the largest worker memory and allocator peak.
     pub slowest_compile: Option<Measure>,
     pub slowest_cell: Option<Measure>,
     pub peak_resident: Option<Measure>,
     pub peak_allocator: Option<Measure>,
-    /// Of the case workers this run spawned: the slowest, and the largest RSS and allocator peak.
+    /// Of the case workers this run spawned: the slowest, and the largest memory and allocator
+    /// peak.
     pub case_workers: usize,
     /// How the case workers found the private sources they read: by the index's byte ranges, or
     /// by parsing a whole shard (a source the index does not locate).

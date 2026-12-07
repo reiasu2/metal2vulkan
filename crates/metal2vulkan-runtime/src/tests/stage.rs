@@ -392,8 +392,8 @@ fn a_time_breach_of_an_old_format_is_dropped() {
 /// [`an_ended_breach_holds_to_its_helper_version_and_is_a_miss_below_it`] until
 /// `HELPER_VERSION` is bumped and the pair here is the new one.
 const HELPER_CODE: (u32, &str) = (
-    3,
-    "a510eba2c4f2385af064cdb9f35f90e0906845fa1452164d78002ac72402b8a2",
+    5,
+    "ee1277e59bab2470295baaa73b966acfb478f49ba359e9f3710a6adeb31050df",
 );
 
 /// The helper's own code as stage.rs holds it: `serve_stage` through `compile`, and

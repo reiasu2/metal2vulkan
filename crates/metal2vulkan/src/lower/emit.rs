@@ -258,6 +258,15 @@ enum Invariant {
     BlockLine(u32),
     /// A value of a buffer slot's address ([`SlotMemo`]).
     Slot(SlotMemo),
+    /// Value `part` of texture slot `texture`'s extended-range decode for a site of lanes `lanes`
+    /// (`width` of them) ([`EmitCx::extended_decode`]), made from its word in the function's first
+    /// block.
+    Extended {
+        texture: u32,
+        lanes: u32,
+        width: u8,
+        part: u8,
+    },
 }
 
 /// A value of a buffer slot's address under the identity domains, made once
@@ -661,6 +670,34 @@ impl<'a> EmitCx<'a> {
         Ok((before, limit))
     }
 
+    /// Texture slot `texture`'s extended-range decode for a site whose value is `width` lanes of
+    /// kind `lanes` (`lower::texture::extended_unorm::Decode`, as its `count` parts): `make`'s
+    /// values, made once in the function's first block from the slot's word, a push field
+    /// [`EmitCx::load_push_fields`] loads there, and constants, so they dominate every site and
+    /// each site of the binding adds its arithmetic and one select, no test of its own.
+    pub(crate) fn extended_decode(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        (texture, lanes, width, count): (u32, u32, u8, u8),
+        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<Vec<SValue>>,
+    ) -> BResult<Vec<SValue>> {
+        let key = |part: u8| Invariant::Extended {
+            texture,
+            lanes,
+            width,
+            part,
+        };
+        let recalled: Option<Vec<SValue>> = (0..count).map(|p| self.recall(fb, key(p))).collect();
+        if let Some(parts) = recalled {
+            return Ok(parts);
+        }
+        let made = fb.in_entry_block(|fb| make(self, fb))?;
+        for (part, &v) in (0u8..).zip(&made) {
+            self.remember_at_entry(fb, key(part), v);
+        }
+        Ok(made)
+    }
+
     /// Line `line` of the function's parameter block at device address `block`
     /// (`access::table::read_line`), read once where it dominates the open block:
     /// [`EmitCx::load_push_fields`] reads every spilled field in the function's first block, so
@@ -723,10 +760,26 @@ impl<'a> EmitCx<'a> {
                     self.fail("a merged draw's fragment slot table read before its entry")
                 }),
                 PushField::SlotGuestBase(slot) => access::replay_guest_base(self, fb, slot),
+                // A folded object function's counts are at their address, its region its own.
+                PushField::DispatchRegion
+                    if self.plan.dispatch.as_ref().is_some_and(|d| d.draw_pieces) =>
+                {
+                    access::object_region(self, fb)
+                }
                 PushField::DispatchRegion => access::replay_region(self, fb),
                 _ => Err(self.fail("a derived push field without its source")),
             };
         }
+        self.held_push_field(fb, field)
+    }
+
+    /// Push field `field` as the push block or the stage's `ArgumentTable` holds it, whatever the
+    /// function derives it from ([`EmitCx::derives`]).
+    pub(crate) fn held_push_field(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        field: PushField,
+    ) -> BResult<SValue> {
         let member = self.decl.push.iter().find(|m| m.field == field).copied();
         let (Some(member), Some(g)) = (member, self.decl.push_global) else {
             // A field the push block does not hold is in the stage's `ArgumentTable`, which the

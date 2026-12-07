@@ -5857,6 +5857,7 @@ pub enum Decoration {
     #[cfg(test)]
     FPFastMathMode = 40,
     NoContraction = 42,
+    InputAttachmentIndex = 43,
     PerPrimitiveEXT = 5271,
     NonUniform = 5300,
     AliasedPointer = 5356,
@@ -5928,8 +5929,6 @@ pub enum Scope {
 #[repr(u32)]
 pub enum GroupOperation {
     Reduce = 0,
-    InclusiveScan = 1,
-    ExclusiveScan = 2,
     ClusteredReduce = 3,
 }
 

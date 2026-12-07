@@ -100,7 +100,9 @@
 //! values Metal reads on its dynamic lanes, each arm the access with its value as `ConstOffset`,
 //! which reads what the `Offset` operand of that value reads; a fragment's implicit-level sample
 //! takes its derivatives before the switch (`PrecisionNote::GradFromBias`), and a function past
-//! [`OFFSET_ARMS_PER_FUNCTION`] arms is refused as without them.
+//! [`OFFSET_ARMS_PER_FUNCTION`] arms is refused as without them. A sample or an alpha gather of a
+//! function lowered for a texture held as its planes counts its arms twice: an `RGB10A8_2P_XR10`
+//! texture's alpha plane takes the access again with its operands, a switch of its own.
 //! Both operands are signed `int` vectors, as Metal's are (the builder admits no other: SPIRV-Cross
 //! would pass an unsigned one to MSL, which rejects it). A cube takes no offset in Metal or SPIR-V:
 //! a nonzero one there is `NotRepresentable(TexelOffset)`.
@@ -124,12 +126,14 @@
 //! [`bicubic`] refuses.
 
 pub mod bicubic;
+mod chroma;
 mod constexpr;
 mod emit;
 pub mod extended;
 pub mod face;
 pub mod level;
 pub mod linear;
+mod planes;
 pub mod position;
 pub mod routine;
 mod select;
@@ -153,7 +157,7 @@ use crate::error::{
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::FamilyStrategy;
-use crate::lower::texture::{ImageDecl, TexelClass, TexelForm};
+use crate::lower::texture::{ImageDecl, TexelClass, TexelConv, TexelForm};
 use crate::memory::handles::ENTRY_FIELD_WORDS;
 use crate::metal::sampler::SamplerUse;
 use crate::pipeline::interface::SamplerSlot;
@@ -204,15 +208,12 @@ impl FamilyStrategy for SamplerStrategy {
 }
 
 /// One combined image-sampler binding of the function, before its texture's numeric type is
-/// final: the texture slot index, the sampler, whether it samples with comparison, and whether it
-/// reads a pixel sampler's texel coordinates through the device's unnormalized sampler
-/// ([`PixelPosition::unnormalized`]).
+/// final: the texture slot index, the sampler, and whether it samples with comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BindingKey {
     pub texture: u32,
     pub sampler: SamplerRef,
     pub compare: bool,
-    pub unnormalized: bool,
 }
 
 /// One separate heap sampler use: heap group `group` sampled through `sampler`, with comparison or
@@ -251,9 +252,6 @@ pub struct ConstexprArray {
     pub first: u32,
     /// Each element's canonical state words (`SamplerRef::Constexpr`).
     pub samplers: Vec<[u64; 2]>,
-    /// Each element's sampler word (`metal::sampler::SamplerWord`), which a sampling reads where
-    /// the element's state decides what it does (`heap_raw::State::Table`).
-    pub words: Vec<u32>,
 }
 
 /// The SPIR-V words of one element of a constexpr sampler array's word selection
@@ -566,44 +564,21 @@ pub enum Pixel {
 pub enum PixelPosition {
     /// `x / N`: the device reads its texels and weights from the quotient in its own arithmetic
     /// (`PrecisionNote::PixelSamplerScaling`, `PrecisionNote::ArgumentPixelSamplerScaling`). A
-    /// linear filter's sample and a gather the device's unnormalized sampler does not take, and a
-    /// level query.
+    /// linear filter's sample, a gather, and a level query.
     Scaled,
     /// `(floor(x) + 0.5) / N`, the centre of the texel Metal's nearest filter reads at `x`: a
     /// sample through a sampler that filters nearest (or of an integer texture, which every filter
     /// reads nearest), whose device reads exactly that texel, plus any offset, under its own
     /// address mode and border.
     Texel,
-    /// A runtime sampler slot's sample: [`Texel`](Self::Texel) where the slot's
-    /// `NearestPixelSampler` specialization states a nearest pixel sampler of one isotropic level,
-    /// [`Scaled`](Self::Scaled) where its `SamplerState` word states another pixel sampler.
+    /// A runtime sampler slot's sample: [`Texel`](Self::Texel) where the slot's word states a
+    /// nearest pixel sampler of one isotropic level (`SamplerWord::nearest_pixel`),
+    /// [`Scaled`](Self::Scaled) where it states another pixel sampler.
     TexelBySpec,
     /// An argument buffer's sampler's sample: [`Texel`](Self::Texel) where the table entry's word
     /// states a nearest pixel sampler of one isotropic level (`SamplerWord::nearest_pixel`),
     /// [`Scaled`](Self::Scaled) where it states another pixel sampler.
     TexelByWord,
-    /// `x` itself, moved by any texel offset (`x + k` in the device's `float` add, exact wherever
-    /// it is a float), to the device's unnormalized sampler (`VkSamplerCreateInfo::
-    /// unnormalizedCoordinates`) at level 0 of a view of the texture's first level: the device's
-    /// own sampler reads its texel, footprint and weights from `x`. A sample or gather without
-    /// comparison through a constexpr pixel sampler that sampler reads as it is
-    /// (`metal::sampler::unnormalized_reads`), of a 1D or 2D texture that is no array
-    /// ([`BindingKey::unnormalized`]), but a nearest
-    /// sample with an offset ([`UnnormalizedTexel`](Self::UnnormalizedTexel)).
-    Unnormalized,
-    /// `floor(x) + 0.5 + k`, the centre of the texel Metal's nearest filter reads at `x` moved by
-    /// the sample's offset `k` (Metal adds it to the texel, where `x + k` in `float` may round
-    /// across the texel's edge), to the device's unnormalized sampler as at
-    /// [`Unnormalized`](Self::Unnormalized): a nearest sample with an offset (or any filter's of an
-    /// integer texture) that would otherwise take `x` itself.
-    UnnormalizedTexel,
-}
-
-impl PixelPosition {
-    /// Whether the device's unnormalized sampler takes the coordinate.
-    pub fn unnormalized(self) -> bool {
-        matches!(self, Self::Unnormalized | Self::UnnormalizedTexel)
-    }
 }
 
 /// A sampling operation on a combined image sampler, or on a heap element through a heap sampler.
@@ -628,17 +603,6 @@ pub struct Sampling {
     /// It reads a cube by a direction, whose ties between major axes the device is handed broken
     /// as Metal breaks them ([`face`]).
     pub cube: bool,
-    /// The slot is a packed normalized sampled slot of `LoweringInputs::swizzled_storage`, whose
-    /// view takes no swizzle: the sampling swizzles the texel its class converts under the slot's
-    /// `TextureSwizzle` specialization, a gather of a component gathering the component the
-    /// swizzle names, and sets the lanes Metal reads as constants after it ([`sampling_value`]).
-    pub swizzle: bool,
-    /// A slot's access that places a texel offset by Metal's rule on an axis that may repeat or
-    /// mirror (a bicubic filter's footprint): the rule reads the slot's `OffsetBaseAxes`
-    /// specialization's tests (`texture::OffsetBase`), which state where a view's parent's
-    /// base-level size, which Metal reads, is not a power of two where the bound view's is
-    /// (`position::offset_dropped`).
-    pub offset_base: bool,
     /// A fragment function's depth comparison whose reference the pipeline's private
     /// `fragmentDepthCompareClampMask` clamps (`LoweringInputs::depth_compare_clamp_mask`): the
     /// reference is clamped to `[0, 1]`, a NaN taken as 0, before every comparison
@@ -655,11 +619,6 @@ impl Sampling {
         let Source::Combined(key) = self.source else {
             return None;
         };
-        // A swizzled slot's sampling swizzles under its own slot's swizzle; an offset placed by a
-        // slot's `OffsetBaseAxes` is placed by its own slot's.
-        if self.swizzle || self.offset_base {
-            return None;
-        }
         let mut k = self.clone();
         k.source = Source::Combined(BindingKey {
             texture: 0,
@@ -727,21 +686,11 @@ impl Sampling {
                 SampleOp::QueryLevel { .. } => "sampler.heap.query_level",
             };
         }
-        // A constexpr pixel sampler's sample and gather of `x` itself through the device's
-        // unnormalized sampler, and its nearest sample at its texel's centre.
-        match (&self.op, self.pixel, self.position) {
-            (
-                SampleOp::Sample { .. },
-                Pixel::Always,
-                PixelPosition::Unnormalized | PixelPosition::UnnormalizedTexel,
-            ) => return "sampler.pixel_unnormalized",
-            (SampleOp::Gather { .. }, Pixel::Always, PixelPosition::Unnormalized) => {
-                return "sampler.pixel_unnormalized_gather"
-            }
-            (SampleOp::Sample { .. }, Pixel::Always, PixelPosition::Texel) => {
-                return "sampler.pixel_texel"
-            }
-            _ => {}
+        // A constexpr pixel sampler's nearest sample at its texel's centre.
+        if let (SampleOp::Sample { .. }, Pixel::Always, PixelPosition::Texel) =
+            (&self.op, self.pixel, self.position)
+        {
+            return "sampler.pixel_texel";
         }
         match &self.op {
             SampleOp::Sample {
@@ -803,16 +752,6 @@ impl Sampling {
     /// constants, a cube direction's broken ties, and
     /// a raw heap sample's decode.
     pub fn words(&self) -> u32 {
-        // A swizzled slot's sampling: its swizzle, and a gather's of each component.
-        match (self.swizzle, &self.op) {
-            (false, _) => self.plain_words(),
-            (true, SampleOp::Gather { .. }) => 4 * self.plain_words() + SWIZZLE_WORDS,
-            (true, _) => self.plain_words() + SWIZZLE_WORDS,
-        }
-    }
-
-    /// [`words`](Self::words) of the sampling without its slot's swizzle.
-    fn plain_words(&self) -> u32 {
         let (base, offset) = match &self.op {
             SampleOp::Sample {
                 lod: Lod::Implicit { reach, .. },
@@ -875,15 +814,10 @@ impl Sampling {
         };
         // A pixel coordinate's texel centre: the floor, the shift, and their constants; by a
         // runtime slot's specialization or an argument buffer's word, also the test and the
-        // selection. Unnormalized coordinates' offset: its conversion and the add.
+        // selection.
         let centre = match (self.pixel, self.position) {
             (Pixel::None, _) | (_, PixelPosition::Scaled) => 0,
-            (
-                _,
-                PixelPosition::Texel
-                | PixelPosition::Unnormalized
-                | PixelPosition::UnnormalizedTexel,
-            ) => 24,
+            (_, PixelPosition::Texel) => 24,
             (_, PixelPosition::TexelBySpec | PixelPosition::TexelByWord) => 24 + 32,
         };
         // An argument buffer's sampler reads its entry's word for each test of it: its pixel
@@ -894,30 +828,34 @@ impl Sampling {
             }
             _ => 0,
         };
-        // The slot's parent tests in Metal's offset rule, on each plane axis of the bicubic
-        // footprint that places the offset.
-        let parent = match self.offset_base {
-            true => u32::from(self.lanes) * position::PARENT_RULE_WORDS,
-            false => 0,
+        // A `float` colour texture's decode of an extended-range texture's codes.
+        let float = matches!(
+            self.texel.map(|f| f.conv),
+            Some(TexelConv::F16 | TexelConv::F32)
+        );
+        let coded = match &self.op {
+            SampleOp::Sample { dref: None, .. }
+            | SampleOp::PixelFetch { .. }
+            | SampleOp::Gather { dref: None, .. }
+                if float && !self.depth =>
+            {
+                crate::lower::texture::extended_unorm::ARM_WORDS
+            }
+            _ => 0,
         };
         base + wrap
             + heap
+            + coded
             + half
             + centre
             + word
-            + parent
             + if self.cube { face::TIE_WORDS } else { 0 }
             + match (self.pixel, self.position) {
                 (Pixel::None, _) => 0,
-                (_, p) if p.unnormalized() => 0,
                 _ => 48,
             }
     }
 }
-
-/// The estimated words of a swizzle of a sampled texel: the word's fields, their tests, and the
-/// selects of each lane's source (`extended`'s).
-const SWIZZLE_WORDS: u32 = extended::SWIZZLE_WORDS;
 
 /// A runtime sampler slot the function samples with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1076,8 +1014,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             .shape
             .ok_or_else(|| invariant("a sampled texture slot without a shape"))?;
         let texel = crate::lower::texture::image_class(s);
-        let sampler = CombinedSampler::new(key.sampler, key.compare, texel != TexelClass::Float)
-            .with_unnormalized(key.unnormalized);
+        let sampler = CombinedSampler::new(key.sampler, key.compare, texel != TexelClass::Float);
         if let SamplerRef::Constexpr(words) = key.sampler {
             constexpr_desc(words, sampler.sampler_use(), cx.profile)?;
         }
@@ -1104,11 +1041,6 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             x_channel: false,
         };
         let refused = || Unsupported::identity(IdentityCause::TextureState);
-        if key.unnormalized {
-            return Err(invariant(
-                "an identity sampling through the device's unnormalized sampler",
-            ));
-        }
         if let SamplerRef::Constexpr(_) = key.sampler {
             cx.push
                 .insert(crate::pipeline::sym::PushField::ConstexprSampler(sampler));

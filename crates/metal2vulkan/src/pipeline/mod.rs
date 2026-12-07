@@ -61,7 +61,8 @@
 //!
 //! **Mesh pipelines.** `Device::compile_mesh_pipeline` compiles a [`MeshPipelineDescriptor`]
 //! into a [`RenderPipeline`] whose stages are its object (`TASK_EXT`), mesh (`MESH_EXT`) and
-//! fragment stages, with no vertex input; its fragment function reads the mesh function's primitive
+//! fragment stages, with no vertex input, a pipeline without an object function drawing through a
+//! task stage link adds (`link::mesh::Launcher`); its fragment function reads the mesh function's primitive
 //! outputs per primitive (`LoweringInputs::primitive_varyings`). It draws mesh draws
 //! (`DrawCall::MeshThreadgroups` and its siblings), each with the specialization of its mesh
 //! threadgroup's size.
@@ -82,6 +83,7 @@ pub(crate) mod artifact;
 pub(crate) mod color_writes;
 pub(crate) mod compile;
 pub(crate) mod descriptor;
+pub(crate) mod extended_blend;
 pub(crate) mod facts;
 pub(crate) mod graphics;
 mod indirect_draws;
@@ -128,10 +130,14 @@ pub use interface::{
 pub use layout::{
     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
 };
-pub use link::{heap_sampler_capacity, heap_unused_while_pending};
+pub use link::{
+    heap_sampler_capacity, heap_unused_while_pending, in_place_word, INPUT_ATTACHMENT_SET,
+    IN_PLACE, IN_PLACE_COLORS, IN_PLACE_COLOR_SHIFT, SECOND_PLANE_SET,
+};
 pub use lower_inputs::{
-    AliasView, AmplificationDraws, ChannelWrite, ExtendedRangeColor, FactorLane, KernelVariant,
-    LoweringInputs, StorageImageChoice, StorageImageClass, VertexFetch, VertexFetchProjection,
+    AliasView, AmplificationDraws, ChannelWrite, ExtendedRangeColor, ExtendedUnormBlend,
+    ExtendedUnormColor, FactorLane, KernelVariant, LoweringInputs, StorageImageChoice,
+    StorageImageClass, VertexFetch, VertexFetchProjection,
 };
 pub use own::{
     own_draw, own_kernel, ExecutionCounts, OwnDrawModules, OwnKernel, SampleAspect, SampleBytes,

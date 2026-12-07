@@ -54,6 +54,42 @@ fn new_counters_read_zero_from_every_clone() {
     assert_eq!(clone.gauges(), Gauges::default());
 }
 
+/// Devices that report Vulkan's buffer device address capture and replay enable it for VM
+/// suspend/resume checkpointing, while devices without it leave the feature off.
+#[test]
+fn device_enables_capture_replay_when_reported() {
+    let mut device = super::floor::at_the_floor();
+    device
+        .features
+        .vulkan12
+        .buffer_device_address_capture_replay = ash::vk::TRUE;
+    let capabilities = crate::floor::decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(
+        capabilities
+            .features
+            .vulkan12
+            .buffer_device_address_capture_replay,
+        ash::vk::TRUE,
+        "device creation should enable bufferDeviceAddressCaptureReplay when supported"
+    );
+    assert!(capabilities.buffer_device_address_capture_replay);
+
+    device
+        .features
+        .vulkan12
+        .buffer_device_address_capture_replay = ash::vk::FALSE;
+    let capabilities = crate::floor::decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(
+        capabilities
+            .features
+            .vulkan12
+            .buffer_device_address_capture_replay,
+        ash::vk::FALSE,
+        "device creation should leave bufferDeviceAddressCaptureReplay off when unsupported"
+    );
+    assert!(!capabilities.buffer_device_address_capture_replay);
+}
+
 /// Every device of the cfg's kind the loader lists opens (CPU devices under `m2v_cpu_icd`, the
 /// others under `m2v_gpu`; the legs pick one with `VK_DRIVER_FILES` and `MESA_VK_DEVICE_SELECT`).
 /// Its queue family does graphics and compute, its memory types have the flags the floor asks of
@@ -471,6 +507,16 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
             unsafe { vk_instance.get_physical_device_features2(physical.raw(), &mut features) };
         }
         let barycentric = weights.fragment_shader_barycentric == vk::TRUE;
+        // So is the mesh stages' one, beside the core feature they take.
+        let mut stages = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default();
+        if lists(ash::ext::mesh_shader::NAME) {
+            features = features.push_next(&mut stages);
+        }
+        // SAFETY: as above; `stages` lives through the call.
+        unsafe { vk_instance.get_physical_device_features2(physical.raw(), &mut features) };
+        let multi_draw = features.features.multi_draw_indirect == vk::TRUE;
+        let mesh = stages.task_shader == vk::TRUE && stages.mesh_shader == vk::TRUE && multi_draw;
 
         let mut asked = vec![
             DeviceExtension::new(missing),
@@ -516,6 +562,10 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         // The indirect commands' pair, where device creation took it.
         if device.core().indirect.is_some() {
             expected.extend(floor::INDIRECT_COMMANDS);
+        }
+        // The mesh stages' one, where the device reports all three of their features.
+        if mesh {
+            expected.extend(floor::MESH_EXTENSIONS);
         }
         if maintenance && offered {
             expected.push(swapchain);

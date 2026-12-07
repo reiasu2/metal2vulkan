@@ -6,15 +6,18 @@ use crate::bound::{Descriptor, NULL};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::coherence::Range;
 use crate::command::{Building, CommandBuffer, Owed};
-use crate::counters::Metric;
+use crate::counters::{Gauge, Metric};
 use crate::device::Core;
-use crate::error::{Error, Gap, Limit, PartialThreadgroupsSite, Refusal, StageInKind};
+use crate::error::{
+    ChromaPairsGap, Error, Gap, Limit, PartialThreadgroupsSite, Refusal, StageInKind, TwoPlaneGap,
+};
 use crate::fence::Fence;
 use crate::floor;
 use crate::function_table::VisibleFunctionTable;
 use crate::hazard::{Access, Dependency};
 use crate::indirect::IndirectCommandBuffer;
 use crate::kept::{Handle, Lent, Uncounted};
+use crate::kernel_map::Chroma;
 use crate::memory::BlockId;
 use crate::over::{self, Reached, Span};
 use crate::pipeline::{
@@ -32,6 +35,7 @@ use metal2vulkan::pipeline::{
     grid_tile, nonuniform_region_bytes, region_bytes, Stage, DEEP_THREADGROUP, GRID_TILE_THREADS,
 };
 use std::ops::BitOr;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
 /// Metal's count of buffer argument table entries per stage.
@@ -279,6 +283,9 @@ pub struct ComputeCommandEncoder {
     /// The textures bound or declared that are over a buffer in an image of their own
     /// (`crate::over`).
     copied: u32,
+    /// The texture slots that hold a texture of `Memoryless` storage, bit `i` slot `i`: a
+    /// dispatch whose kernel uses one fails its command buffer, as plain Metal's does.
+    memoryless: u128,
     /// The sampler argument table.
     samplers: Vec<Option<Lent<SamplerState>>>,
     /// Threadgroup memory lengths by index, as set.
@@ -349,6 +356,11 @@ struct DispatchFacts {
     /// buffer slot at a multiple of 4 below its argument's alignment ([`check_alignments`]),
     /// found with the alignments.
     variant: Option<Arc<Compiled>>,
+    /// Where the kernel reads a 4:2:2 texture or one held in two planes, which the variant is
+    /// lowered for ([`Chroma`]): its slots bound to one, found with the alignments, and whether
+    /// it may reach one through a handle while one lives on the device, which each dispatch looks
+    /// at again.
+    chroma: Chroma,
 }
 
 /// Which of its state's modules a dispatch runs.
@@ -532,6 +544,7 @@ impl CommandBuffer {
             slots: vec![Slot::Empty; BUFFER_SLOTS as usize],
             textures: vec![None; TEXTURE_SLOTS as usize],
             copied: 0,
+            memoryless: 0,
             samplers: vec![None; SAMPLER_SLOTS as usize],
             threadgroup_lengths: Vec::new(),
             imageblock: [1, 1],
@@ -571,6 +584,7 @@ impl ComputeCommandEncoder {
         if self.pipeline.as_ref().is_some_and(|set| set.is(state)) {
             return Ok(());
         }
+        (self.command_buffer).bound(state.inner.tag.load(Relaxed), false);
         // SAFETY: the encoder holds the borrow, and it ends before its command buffer commits.
         self.pipeline = Some(unsafe { self.building().lend_pipeline(state) });
         self.last = None;
@@ -690,7 +704,10 @@ impl ComputeCommandEncoder {
     /// [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureWithoutIndex`]
     /// for a texture shaders reach through its views alone. A texture whose usage lacks what the
     /// kernel's access at the slot asks binds, as Metal's does, and the dispatch is
-    /// [`Refusal::TextureUsageAtSlot`].
+    /// [`Refusal::TextureUsageAtSlot`]. A texture of `Memoryless` storage binds, and a dispatch
+    /// whose kernel uses its slot answers `Ok`, records nothing and fails the command buffer with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's does.
     pub fn set_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error> {
         if index >= TEXTURE_SLOTS {
             return Err(Error::Refused(Refusal::TextureArgumentIndex { index }));
@@ -716,6 +733,11 @@ impl ComputeCommandEncoder {
         };
         let held = &mut self.textures[index as usize];
         self.copied = self.copied - over::copied(held.as_deref()) + over::copied(lent.as_deref());
+        let bit = 1u128 << index;
+        self.memoryless = match lent.as_deref().is_some_and(|t| t.memoryless()) {
+            true => self.memoryless | bit,
+            false => self.memoryless & !bit,
+        };
         *held = lent;
         self.changed();
         Ok(())
@@ -974,6 +996,11 @@ impl ComputeCommandEncoder {
     /// ([`use_heap`](Self::use_heap)): a kernel reaches them through an address outside its
     /// slots, which orders against every write since the last barrier.
     ///
+    /// A texture of `Memoryless` storage, of any usage, declares nothing, answers `Ok`, and fails
+    /// the command buffer with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's `useResource:` of one does.
+    ///
     /// Err: [`Refusal::OtherDevice`] for another device's resource.
     pub fn use_resource(
         &mut self,
@@ -999,6 +1026,11 @@ impl ComputeCommandEncoder {
             Resource::Texture(texture) => {
                 if !texture.is_of(building.device.core()) {
                     return Err(Error::Refused(Refusal::OtherDevice));
+                }
+                // A texture of `Memoryless` storage: plain Metal fails the command buffer.
+                if texture.memoryless() {
+                    building.invalid_resource();
+                    return Ok(());
                 }
                 // SAFETY: the encoder's declarations hold the borrow, and they end before its
                 // command buffer commits.
@@ -1238,6 +1270,25 @@ impl ComputeCommandEncoder {
         let inner = &state.compiled;
         let max = inner.whole.interface.max_total_threads;
         size_checked(&inner.whole.interface, size)?;
+        // A kernel that uses a texture slot holding a texture of `Memoryless` storage: plain
+        // Metal fails the command buffer, and the dispatch records nothing.
+        if self.memoryless != 0
+            && (inner.whole.interface.usages.iter())
+                .any(|&(slot, _)| self.memoryless >> slot & 1 == 1)
+        {
+            recording(&mut self.building).invalid_resource();
+            return Ok(());
+        }
+        // A kernel that may reach a 4:2:2 texture through a handle runs its content for one while
+        // one lives on the device, and so for a texture held in two planes: a change of either
+        // decides the content again.
+        let float_handles = inner.whole.interface.handle_float_images;
+        let handles = float_handles && self.core.counters.live(Gauge::ChromaTextures) > 0;
+        let plane_handles = float_handles && self.core.counters.live(Gauge::TwoPlaneTextures) > 0;
+        if (handles, plane_handles) != (self.facts.chroma.handles, self.facts.chroma.plane_handles)
+        {
+            self.facts.aligned = false;
+        }
         // Every module of a state is the same function, with the same arguments and alignments,
         // so the whole module answers this check and the next, once after each change; a buffer
         // bound at a multiple of 4 below its argument's alignment is the variant's below.
@@ -1318,25 +1369,59 @@ impl ComputeCommandEncoder {
                     return Err(element(slot, gap));
                 }
             }
+            // The texture slots bound to a 4:2:2 texture, or to one held in two planes, which only
+            // a content lowered for it reads as Metal's texels.
+            let (mut slots, mut planes) = (0u128, 0u128);
+            for &(slot, _) in &interface.textures {
+                if let Some(Some(t)) = self.textures.get(slot as usize) {
+                    slots |= u128::from(t.chroma_pairs()) << slot;
+                    planes |= u128::from(t.two_plane()) << slot;
+                }
+            }
+            let chroma = Chroma {
+                slots: [slots, 0],
+                handles,
+                planes: [planes, 0],
+                plane_handles,
+            };
+            self.facts.chroma = chroma;
             // The variant of those slots and of the buffers bound at a multiple of 4 below their
             // argument's alignment, which holds each to what its accesses need, as it checks. A
-            // kernel the consumer compiled has none: its own module refuses such a buffer.
-            self.facts.variant = match (first, words) {
-                (None, 0) => None,
-                (first, words) => match state.variant(first.map_or(0, |_| srgb), words) {
-                    Some(variant) => {
-                        let variant = variant?;
-                        check_alignments(&self.core, &self.slots, &variant.whole.interface, false)?;
-                        Some(variant)
-                    }
-                    None => {
-                        check_alignments(&self.core, &self.slots, interface, false)?;
-                        match first {
-                            Some((slot, gap)) => return Err(element(slot, gap)),
-                            None => None,
+            // kernel the consumer compiled has none: its own module refuses such a buffer, and a
+            // 4:2:2 texture it would read.
+            self.facts.variant = match (first, words, chroma.any()) {
+                (None, 0, false) => None,
+                (first, words, _) => {
+                    match state.variant(first.map_or(0, |_| srgb), words, chroma) {
+                        Some(variant) => {
+                            let variant = variant?;
+                            check_alignments(
+                                &self.core,
+                                &self.slots,
+                                &variant.whole.interface,
+                                false,
+                            )?;
+                            Some(variant)
+                        }
+                        None => {
+                            check_alignments(&self.core, &self.slots, interface, false)?;
+                            if chroma.four_two_two() {
+                                return Err(Error::Unsupported(Gap::ChromaPairsUse {
+                                    cause: ChromaPairsGap::CompiledFunction,
+                                }));
+                            }
+                            if chroma.two_plane() {
+                                return Err(Error::Unsupported(Gap::TwoPlaneUse {
+                                    cause: TwoPlaneGap::CompiledFunction,
+                                }));
+                            }
+                            match first {
+                                Some((slot, gap)) => return Err(element(slot, gap)),
+                                None => None,
+                            }
                         }
                     }
-                },
+                }
             };
             // A texture declared written with no storage element, which the kernel may reach
             // through its storage image beyond its slots.
@@ -1384,6 +1469,13 @@ impl ComputeCommandEncoder {
         if !inner.whole.interface.has_effects {
             recording(&mut self.building).count(Metric::DispatchesWithoutEffects);
             return Ok(());
+        }
+        // A dispatch of a content lowered for a 4:2:2 texture, or for one held in two planes.
+        if variant.is_some() && self.facts.chroma.four_two_two() {
+            recording(&mut self.building).count(Metric::ChromaLaunches);
+        }
+        if variant.is_some() && self.facts.chroma.two_plane() {
+            recording(&mut self.building).count(Metric::TwoPlaneLaunches);
         }
         // What a kernel reads of a stage-in region the encoder never set is not established.
         if inner.whole.interface.stage_in_region && self.stage_in_region.is_none() {
@@ -1609,7 +1701,7 @@ impl ComputeCommandEncoder {
                             first = false;
                             building.record_dispatch(
                                 core,
-                                vk_pipeline,
+                                (vk_pipeline, interface.planes),
                                 &mut self.parameters,
                                 &Launch::Direct(count),
                             )?;
@@ -1631,7 +1723,7 @@ impl ComputeCommandEncoder {
                     .fill(kernel, (bound, self.facts.nil, align), ids, regions);
                 recording(&mut self.building).record_dispatch(
                     core,
-                    vk_pipeline,
+                    (vk_pipeline, interface.planes),
                     &mut self.parameters,
                     &Launch::Indirect(buffer, offset),
                 )
@@ -2110,11 +2202,14 @@ impl Parameters {
                 | FieldValue::ControlPointIndices
                 | FieldValue::AlphaTestReference
                 | FieldValue::FetchedColor(_)
+                | FieldValue::FetchedPlane(_)
                 | FieldValue::RenderTargetArrayLength
                 | FieldValue::ViewportCount
+                | FieldValue::DepthRangeFold
                 | FieldValue::IndirectRange
                 | FieldValue::IndirectSequence
-                | FieldValue::IndirectBase => {}
+                | FieldValue::IndirectBase
+                | FieldValue::GroupCounts => {}
             }
         }
         self.block_address = (interface.block_len > 0).then_some(interface.block_address);
@@ -2133,6 +2228,12 @@ impl ComputeCommandEncoder {
     /// reads the words of its fields past the push window from.
     pub(crate) fn blocked(&self) -> &[u8] {
         &self.parameters.block
+    }
+
+    /// Whether the encoder holds the facts its last dispatch found for its next one: it does where
+    /// each setter since set the value it replaced, which `tests::push_window` reads.
+    pub(crate) fn facts_held(&self) -> bool {
+        self.facts.aligned
     }
 }
 
@@ -2435,12 +2536,14 @@ impl Building {
         wrote
     }
 
-    /// Binds `pipeline` where it is not bound, writes the parameters' ring block and its address,
-    /// pushes the window, and records the dispatch, on `core`, the recording's device.
+    /// Binds `pipeline` where it is not bound, and set 2 where `planes` (its layout's, the
+    /// second-plane array) and the command buffer has not, writes the parameters' ring block and
+    /// its address, pushes the window, and records the dispatch, on `core`, the recording's
+    /// device.
     fn record_dispatch(
         &mut self,
         core: &Core,
-        pipeline: vk::Pipeline,
+        (pipeline, planes): (vk::Pipeline, bool),
         parameters: &mut Parameters,
         launch: &Launch<'_>,
     ) -> Result<(), Error> {
@@ -2461,6 +2564,9 @@ impl Building {
         // which the command buffer keeps, or is the ring's.
         unsafe {
             self.bind_compute(core, command, pipeline);
+            if planes {
+                self.bind_planes(core, command, vk::PipelineBindPoint::COMPUTE)?;
+            }
             match parameters.views.is_empty() {
                 true => self.count(Metric::AddressDispatches),
                 false => self.bind_views(core, command, &parameters.views)?,

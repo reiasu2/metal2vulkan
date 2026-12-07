@@ -298,6 +298,11 @@ pub struct Access {
     /// The pointer may point into the constant blob (a load only): the blob, read under
     /// [`BLOB_ROOT`] in the switch-at-use, checked in the shader.
     pub blob: bool,
+    /// A speculative load (`InstKind::Load`'s `speculative`), which runs where the program did
+    /// not run it: under the identity domains with containment on, a slot it reaches by its
+    /// device address is checked against its buffer whatever the load's offset
+    /// ([`note_variable`], `emit::prepare`).
+    pub speculative: bool,
 }
 
 impl Access {
@@ -699,9 +704,10 @@ pub struct AccessPlan {
     /// the profile): a sub-word store there is one narrow store instead of two word atomics.
     pub psb_units: Units,
     /// Under the identity domains with containment on ([`identity_contained`]), the buffer slots
-    /// an access may reach at a byte offset that is not a translation-time constant
-    /// ([`note_variable`]): each reads its `PushField::SlotBounds`, and each of those accesses
-    /// whose emitted offset is not a constant is checked against its buffer (`emit::prepare`).
+    /// an access may reach at a byte offset that is not a translation-time constant, or a
+    /// speculative load reaches ([`Access::speculative`], [`note_variable`]): each reads its
+    /// `PushField::SlotBounds`, and each of those accesses whose emitted offset is not a constant,
+    /// and each speculative load, is checked against its buffer (`emit::prepare`).
     pub variable: BTreeSet<SlotRef>,
     /// Under the identity domains with containment on ([`identity_contained`]), the buffer slots
     /// a load, a copy's read or a pulled fetch may reach, at any offset ([`note_variable`]): a
@@ -811,57 +817,50 @@ pub struct AccessPlan {
     /// slot is a device-address slot, and a slot's Metal address is its root entry's `guest +
     /// bind_offset` ([`replay_guest_base`]), never a `SlotGuestBase` push field.
     pub replay: bool,
-    /// A heap read the shader checks observes its texel's alpha (`lower::texture`): the
-    /// handle-table search carries the alpha (`memory::handles::Lookup::Flagged`), so every heap
-    /// handle carries its entry's out-of-bounds-alpha flag beside its element.
+    /// A heap read the shader checks observes its texel's alpha (`lower::texture`): every heap
+    /// handle carries its texture's out-of-bounds-alpha flag beside its element
+    /// (`memory::handles::Lookup::Flagged`), from the resource ID's word
+    /// (`access::handle::emit_identity_handle`).
     pub heap_alpha: bool,
     /// Some visible-function table is read by its resource id ([`function_table`]): the function
     /// reads the stage's function-table directory, one more storage descriptor, whose search reads
     /// the ids as this states, and the stage's function-table snapshot, one more again.
     pub function_tables: Option<function_table::TableReads>,
-    /// A heap texture's float write the function makes tests its texel class's index
-    /// (`lower::texture::emit`): the handle-table search carries the index
-    /// (`memory::handles::Lookup::Flagged`), so every heap handle carries it beside its element.
-    pub heap_class_index: bool,
-    /// A heap storage access the function makes converts a member by its texel class and its
-    /// red-blue order (`lower::texture::heap_storage_conversions`): the handle-table search
-    /// carries the entry's `FLAG_RED_BLUE` too (`memory::handles::Lookup::Flagged`).
-    pub heap_red_blue: bool,
-    /// A heap storage read the function makes on a device that reads storage without a format by
-    /// the formats' own bits alone reads the null element where the handle carries the entry's
-    /// `FLAG_STORAGE_UNREADABLE` (`lower::texture::emit`): the handle-table search carries it
-    /// (`memory::handles::Lookup::Flagged`).
-    pub heap_unreadable: bool,
     /// A heap texture's read through a sampler may hand back its border texels
     /// (`lower::texture::Through`), which bits 0-11 of the texture's resource ID's word hold
     /// (`docs/RESOURCE-ID.md`), as they do a slot's: each heap handle carries its word's low bits
     /// (`lower::texture::HANDLE_WORD`), which the read takes them from.
     pub heap_border: bool,
+    /// A heap texture's `float` sample, gather or read of a sampled image maps an extended-range
+    /// texture's UNORM codes to Metal's values (`lower::texture::extended_unorm`), which the
+    /// texture's word decides: each heap handle carries its word's low bits
+    /// (`lower::texture::HANDLE_WORD`) and, where the word names such a format,
+    /// `extended_unorm::HANDLE_EXTENDED`.
+    pub heap_extended: bool,
+    /// With [`heap_extended`](Self::heap_extended), the function is lowered under
+    /// `LoweringInputs::chroma_handles`: each heap handle carries whether its texture is of a
+    /// 4:2:2 format (`lower::texture::chroma::HANDLE_CHROMA`), and each such access through a
+    /// handle decodes where it is.
+    pub heap_chroma: bool,
+    /// With [`heap_extended`](Self::heap_extended), the function is lowered under
+    /// `LoweringInputs::two_plane_handles`: each heap handle carries whether its texture is held in
+    /// two planes (`lower::texture::planes::HANDLE_PLANES`), with its format's shape and the
+    /// surface's range and matrix, and each such access through a handle reads Metal's texel where
+    /// it is.
+    pub heap_two_plane: bool,
     /// The relaxed atomic loads an exit of a loop holding them depends on ([`atomic::spin`]): each
     /// acquires its memory. Planned before any instruction is selected.
     pub spins: BTreeSet<InstId>,
 }
 
 impl AccessPlan {
-    /// Whether the handle-table search carries each heap handle's texel class index.
-    pub fn carries_class(&self) -> bool {
-        self.heap_class_index
-    }
-
-    /// What the function's handle-table search yields.
+    /// The form of the function's heap texture handles: flagged where they carry the
+    /// out-of-bounds alpha ([`heap_alpha`](Self::heap_alpha)).
     pub fn lookup(&self) -> crate::memory::handles::Lookup {
         use crate::memory::handles::Lookup;
-        let (alpha, class, red_blue) = (self.heap_alpha, self.carries_class(), self.heap_red_blue);
-        let unreadable = self.heap_unreadable;
-        if alpha || class || red_blue || unreadable {
-            Lookup::Flagged {
-                alpha,
-                class,
-                red_blue,
-                unreadable,
-            }
-        } else {
-            Lookup::Element
+        match self.heap_alpha {
+            true => Lookup::Flagged,
+            false => Lookup::Element,
         }
     }
 }
@@ -1040,7 +1039,8 @@ pub(crate) fn identity_contained(cx: &SelectCx<'_>) -> bool {
 /// ([`identity_contained`]), a slot an access may reach at another offset is checked
 /// ([`AccessPlan::variable`]) and reads its `PushField::SlotBounds`, and a read is noted at any
 /// offset ([`AccessPlan::read`]): which reads take `PushField::ZeroAddress` is known once the
-/// slots' forms are ([`place_zero_address`]). An access at a constant offset of a slot no other
+/// slots' forms are ([`place_zero_address`]). A speculative load ([`Access::speculative`]) is
+/// noted as at another offset, whatever its own. An access at a constant offset of a slot no other
 /// access reaches at another stays unchecked.
 pub(crate) fn note_variable(cx: &mut SelectCx<'_>, slot: SlotRef, fixed: bool, read: bool) {
     if !identity_contained(cx) {
@@ -1078,7 +1078,7 @@ fn place_zero_address(
         .any(|(plan, l)| matches!(l, Some(SlotLowering::Psb { .. })) && checked_read(&plan.slot));
     let pulled =
         (own.iter()).any(|(s, l)| matches!(l, SlotLowering::Psb { .. }) && checked_read(s));
-    match shared || pulled || cx.families.barrier.fence_word {
+    match shared || pulled || cx.families.barrier.fence_word || access.dynamic.derefs {
         true => cx.push.insert(PushField::ZeroAddress),
         false => cx.push.remove(&PushField::ZeroAddress),
     };
@@ -1391,8 +1391,10 @@ fn unwritten_slots(
 /// record a preprocess writes for its dispatch beside the group counts; and it runs no emulated
 /// simdgroups: its threads return early past the grid, which no workgroup barrier may follow. A
 /// folded variant reads its group counts and every grid builtin's region from the record a
-/// preprocess writes for its dispatch, whatever builtins it reads; its workgroups past Metal's last
-/// threadgroup return early as wholes, so it runs emulated simdgroups too.
+/// preprocess writes for its dispatch, whatever builtins it reads, and a folded object function
+/// its draw's counts at `GroupCountsAddress` and the rest of its region from its own
+/// `DispatchRegion` ([`object_region`]); its workgroups past Metal's last threadgroup return early
+/// as wholes, so it runs emulated simdgroups too.
 fn plan_replay(cx: &mut SelectCx<'_>, sources: &[SlotRef]) -> Result<(), Error> {
     // A replayed command is a compute dispatch with no stage-in region and no tile pass, or a
     // draw whose vertex function fetches no attribute in fixed function: its buffers are the
@@ -1427,8 +1429,15 @@ fn plan_replay(cx: &mut SelectCx<'_>, sources: &[SlotRef]) -> Result<(), Error> 
     if cx.inputs.flat_grid && cx.inputs.emulated_simdgroups {
         return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
     }
-    // A folded variant reads its group counts from the record whatever builtins it reads.
-    if cx.push.remove(&PushField::DispatchRegion) || cx.inputs.flat_grid || cx.inputs.folded_groups
+    // A folded object function reads its draw's group counts at their address and the rest of
+    // its region from its own field, whatever builtins it reads ([`object_region`]); a folded
+    // kernel, a flat variant and a replay variant read their region from a record.
+    if pieces {
+        cx.push.insert(PushField::DispatchRegion);
+        cx.push.insert(PushField::GroupCountsAddress);
+    } else if cx.push.remove(&PushField::DispatchRegion)
+        || cx.inputs.flat_grid
+        || cx.inputs.folded_groups
     {
         cx.push.insert(PushField::ReplayRegionAddress);
     }
@@ -1483,6 +1492,52 @@ pub fn replay_region(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResu
             ..crate::spirv::ir::MemAccess::default()
         },
     )
+}
+
+/// The `DispatchRegion` value (`array<uvec4, 2>`) of a folded object function's draw: its own
+/// field, as the draw pushed it (its threadgroup size `L`, and its threads per grid and partial
+/// flag where the draw states them), whose first `xyz`, a region base no folded function reads,
+/// holds the draw's three group counts, read at `GroupCountsAddress` (Metal's
+/// `MTLDispatchThreadgroupsIndirectArguments`, three `u32`s at a multiple of 4). Routed here by
+/// `EmitCx::push_field` for a folded object function's `DispatchRegion`.
+pub fn object_region(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+    let pushed = cx.held_push_field(fb, PushField::DispatchRegion)?;
+    let address = cx.push_field(fb, PushField::GroupCountsAddress)?;
+    let u32_ = fb.module().ty(SType::Int {
+        width: 32,
+        signed: false,
+    })?;
+    let mut words = Vec::with_capacity(4);
+    for at in 0..3u64 {
+        let at = match at {
+            0 => address,
+            at => {
+                let offset = crate::memory::roots::k64(fb, 4 * at)?;
+                fb.binary(crate::spirv::ir::BinOp::IAdd, address, offset)?
+            }
+        };
+        let place = fb.device_place(at, u32_)?;
+        let access = crate::spirv::ir::MemAccess {
+            aligned: Some(4),
+            ..crate::spirv::ir::MemAccess::default()
+        };
+        words.push(fb.load(place, access)?);
+    }
+    let first = fb.composite_extract(pushed, &[0])?;
+    words.push(fb.composite_extract(first, &[3])?);
+    let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
+    let first = fb.composite_construct(uvec4, &words)?;
+    let second = fb.composite_extract(pushed, &[1])?;
+    let two = fb.module().constant(Constant::Scalar {
+        ty: u32_,
+        bits: ConstBits(2),
+    })?;
+    let region = fb.module().ty(SType::Array {
+        elem: uvec4,
+        len: two,
+        stride: Some(16),
+    })?;
+    fb.composite_construct(region, &[first, second])
 }
 
 /// The Metal address of `slot` in a device-replay variant, in `SlotGuestBase`'s shape (a `uvec2`,
@@ -1790,19 +1845,20 @@ fn gep_offset_indexed(
     Ok((konst, terms))
 }
 
+/// The leaf access of a value of type `ty` at `ptr`, a store of `value` where it has one, aligned
+/// as `align` states; a speculative load where `speculative` ([`access_with_leaf`]).
 fn select_access(
     cx: &mut SelectCx<'_>,
-    ptr: Value,
-    value: Option<Value>,
-    ty: crate::air::ir::TypeId,
-    align: Option<crate::air::ir::Align>,
+    (ptr, value): (Value, Option<Value>),
+    (ty, align): (crate::air::ir::TypeId, Option<crate::air::ir::Align>),
+    speculative: bool,
     m: &mut Meter,
 ) -> Result<Access, Error> {
     let (targets, null, blob) = blob_roots(cx, ptr, value.is_some(), m)?;
     let align = align.map_or(1, |a| a.bytes());
     let proven = cx.memory.proven_align(cx.entry, ptr);
     let leaf = leaf::leaf_of(cx.entry, cx.profile, &cx.memory.layouts, ty, align, proven)?;
-    access_with_leaf(cx, ptr, value, leaf, targets, null, blob)
+    access_with_leaf(cx, (ptr, value), leaf, targets, (null, blob, speculative))
 }
 
 /// The candidate targets of static-root pointer `ptr` ([`buffer_roots`]), accessed as a write
@@ -1894,17 +1950,16 @@ fn note_units(
 }
 
 /// The leaf access `leaf` through static-root pointer `ptr` with candidate `targets` (from
-/// [`buffer_roots`]), placed by [`place_targets`].
+/// [`buffer_roots`]), placed by [`place_targets`]: a speculative load's as at an offset that is
+/// not a translation-time constant, so each slot it reaches is checked for it.
 fn access_with_leaf(
     cx: &mut SelectCx<'_>,
-    ptr: Value,
-    value: Option<Value>,
+    (ptr, value): (Value, Option<Value>),
     leaf: Leaf,
     targets: Vec<Target>,
-    null: bool,
-    blob: bool,
+    (null, blob, speculative): (bool, bool, bool),
 ) -> Result<Access, Error> {
-    let fixed = fixed_offset(cx, ptr);
+    let fixed = fixed_offset(cx, ptr) && !speculative;
     place_targets(
         cx,
         &targets,
@@ -1941,6 +1996,7 @@ fn access_with_leaf(
         coherence: None,
         volatile: false,
         blob,
+        speculative,
     })
 }
 
@@ -1984,7 +2040,7 @@ fn select_coherent(
         .layouts
         .abi_align(ty)
         .and_then(crate::air::ir::Align::from_bytes);
-    let mut a = select_access(cx, ptr, value, ty, align, m)?;
+    let mut a = select_access(cx, (ptr, value), (ty, align), false, m)?;
     a.coherence = Some(crate::lower::sync::memory_model::coherent_access(cx));
     a.volatile = c.volatile;
     Ok(match c.kind {
@@ -2074,9 +2130,14 @@ pub fn select(
             align,
             volatile: false,
             atomic: None,
+            speculative,
             ..
         } if !is_ptr_ty(cx, inst.ty) => Ok(AccessStrategy::Load(select_access(
-            cx, *ptr, None, inst.ty, *align, m,
+            cx,
+            (*ptr, None),
+            (inst.ty, *align),
+            *speculative,
+            m,
         )?)),
         InstKind::Store {
             val,
@@ -2093,10 +2154,9 @@ pub fn select(
             }
             Ok(AccessStrategy::Store(select_access(
                 cx,
-                *ptr,
-                Some(*val),
-                ty,
-                *align,
+                (*ptr, Some(*val)),
+                (ty, *align),
+                false,
                 m,
             )?))
         }

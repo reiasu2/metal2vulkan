@@ -35,7 +35,7 @@ use crate::pipeline::{
 };
 use crate::vk;
 
-/// Every committed profile as a device under the resident-table domains, by stem.
+/// Every committed profile as a device from `Device::from_queries`, by stem.
 fn devices() -> Vec<(String, Device)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../metal2vulkan-validation/profiles");
@@ -315,6 +315,8 @@ fn argb8_attachments_take_the_output_mask_and_blend_rotated() {
         d.alpha_to_coverage = true;
         match dev.compile_render_pipeline(&d, &Budget::standard()) {
             Err(Error::Unsupported(u)) => {
+                // The refusal names the attachment's pixel format.
+                assert_eq!(u.attachment_format, Some(PixelFormat::ARGB8Unorm), "{stem}");
                 assert_eq!(
                     (u.feature, u.needs),
                     (Feature::Format, Needs::NotImplemented)

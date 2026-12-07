@@ -248,7 +248,7 @@ pub fn reach(note: PrecisionNote) -> Reach {
     let families = |families: &[Family]| Reach::Families(Families::of(families));
     match note {
         N::F16FmaDoubleRounding | N::NativeFma => families(&[F::Fma]),
-        N::F16IntConvDoubleRounding | N::Fp8Value => families(&[F::FloatArithmetic]),
+        N::Fp8Value => families(&[F::FloatArithmetic]),
         N::NativeDivision => families(&[F::Division]),
         N::NativeDot => families(&[F::Dot]),
         N::NativeMix => families(&[F::Mix]),
@@ -283,7 +283,8 @@ pub fn reach(note: PrecisionNote) -> Reach {
         | N::DeviceSampleLevel
         | N::CappedLodBias
         | N::CompressedTexelDecode
-        | N::SwizzledOpaqueBlackBorder => families(&[F::Texture]),
+        | N::SwizzledOpaqueBlackBorder
+        | N::PlaneSampleConversion => families(&[F::Texture]),
         N::ReductionOrder
         | N::QuadsCountedBeforeDiscard
         | N::QuadsSplitByClipping
@@ -311,6 +312,9 @@ pub fn reach(note: PrecisionNote) -> Reach {
         | N::DeviceColorConversion
         | N::BlendedWriteRounding
         | N::RotatedBlendRounding
+        | N::ExtendedRangeBlend
+        | N::ExtendedRangeBlendWindow
+        | N::ExtendedRangeFetch
         | N::HalfOutputPrecision
         | N::HalfOutputFastMathBlend
         | N::DevicePointSize

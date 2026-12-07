@@ -67,7 +67,7 @@ use crate::encoder::{
 };
 use crate::error::{Error, Gap, IndirectCommandsKind, KernelInputKind, Refusal};
 use crate::hazard::Access;
-use crate::kernel_map::KernelKey;
+use crate::kernel_map::{Chroma, KernelKey};
 use crate::reaper::{Free, Job};
 use crate::ring::CHUNK;
 use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
@@ -86,9 +86,11 @@ use metal2vulkan::pipeline::{
     ComputePipeline, ComputePipelineDescriptor, DescriptorSetLayout, FunctionDescriptor,
     KernelVariant, LinkedFunctions, LoweringInputs, NumberedSampler, PrecisionNote, PushField,
     PushLoc, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
-    StageEntries, StageSource, TextureAccess, TextureSlot, GRID_TILE_THREADS,
+    StageEntries, StageSource, TextureAccess, TextureSlot, GRID_TILE_THREADS, INPUT_ATTACHMENT_SET,
+    IN_PLACE_COLORS, SECOND_PLANE_SET,
 };
 use metal2vulkan::Budget;
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -189,6 +191,8 @@ static CONTENTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct PipelineInner {
     /// What the state's content compiles to, shared with every state of that content.
     pub(crate) compiled: Arc<Compiled>,
+    /// Its tag ([`ComputePipelineState::set_tag`]), read as an encoder sets the state.
+    pub(crate) tag: AtomicU64,
     /// The samplers the state numbers and the indices the consumer gave them.
     pub(crate) numbered: Numbered,
     /// The descriptor of a state whose kernel is a function, and its content's key: what its
@@ -820,6 +824,16 @@ pub(crate) struct Interface {
     pub(crate) constexprs: Vec<(usize, CombinedSampler)>,
     /// Whether the kernel reads through an address that is not one of its bound slots.
     pub(crate) reads_unbound: bool,
+    /// Whether the kernel may read, sample or gather a `float` colour texture through a handle
+    /// (`PipelineInterface::handle_float_images`): while a 4:2:2 texture lives on the device, a
+    /// dispatch of it runs its content lowered under `LoweringInputs::chroma_handles`, and while
+    /// a texture with a second plane lives, its content lowered under
+    /// `LoweringInputs::two_plane_handles`.
+    pub(crate) handle_float_images: bool,
+    /// Whether the kernel reads set 2, the second-plane array ([`reads_second_planes`]): its
+    /// pipelines are made with the device's second layout, and a dispatch of it binds set 2 first
+    /// where its command buffer has not.
+    pub(crate) planes: bool,
     /// Whether the kernel writes through an address that is not one of its bound slots.
     pub(crate) writes_unbound: bool,
     /// Whether the kernel may reach a texture through its storage image through an address that
@@ -1060,6 +1074,11 @@ pub(crate) enum FieldValue {
     /// attachment's texture's second element: its view in the feedback layout, or of its image's
     /// shadow on a device without the attachment feedback loop (`crate::render_encoder`).
     FetchedColor(u32),
+    /// A `u32`: the index of set 2's element through which the fragment function reads the alpha
+    /// plane of `RGB10A8_2P_XR10` colour attachment `n` of the pass (`PushField::FetchedPlane`),
+    /// the attachment's texture's own index, whose element holds the plane in its home, the
+    /// feedback layout, on a device with the attachment feedback loop (`crate::render_encoder`).
+    FetchedPlane(u32),
     /// A `u32`: the layers the draw's pass renders (`renderTargetArrayLength`, at least 1), at or
     /// past which a vertex function's `[[render_target_array_index]]` stores `Layer` 0
     /// (`PushField::RenderTargetArrayLength`).
@@ -1072,6 +1091,10 @@ pub(crate) enum FieldValue {
     /// past which a vertex function's `[[viewport_array_index]]` stores `ViewportIndex` 0
     /// (`PushField::ViewportCount`).
     ViewportCount,
+    /// Two `f32`s: the near depth of the encoder's first viewport and its far depth less its
+    /// near, which a depth range twin's vertex function folds into its position
+    /// (`PushField::DepthRangeFold`, `crate::RenderPipelineState::folded`).
+    DepthRangeFold,
     /// A `u64`: the address of the execution range the vertex function of a state made for
     /// indirect command buffers tests its command against (`PushField::IndirectRange`): the
     /// ring's range of every command (`Ring::whole`) for a direct draw and an execution over a
@@ -1084,6 +1107,10 @@ pub(crate) enum FieldValue {
     /// A `u32`: the first command of the part of an execution the draw is
     /// (`PushField::IndirectBase`), 0 for a direct draw; an execution pushes each part's own.
     IndirectBase,
+    /// A `u64`: the address of a mesh draw's three threadgroup counts, Metal's
+    /// `MTLDispatchThreadgroupsIndirectArguments`, which a mesh render pipeline's object function,
+    /// or its launcher where it has none, reads (`PushField::GroupCountsAddress`).
+    GroupCounts,
 }
 
 /// A `VkPipeline`'s specialization: the threadgroup size, the threadgroup memory lengths in the
@@ -1209,11 +1236,12 @@ impl crate::Device {
             srgb: [0; 2],
             words: 0,
             arrays: 0,
+            chroma: Chroma::default(),
         };
         let compiled = match core.kernels.find(&key) {
             Some(compiled) => compiled,
             None => {
-                let compiled = Arc::new(Compiled::of(core, descriptor, (0, 0))?);
+                let compiled = Arc::new(Compiled::of(core, descriptor, (0, 0, Chroma::default()))?);
                 core.kernels.keep(key.clone(), compiled, &core.counters)
             }
         };
@@ -1223,6 +1251,7 @@ impl crate::Device {
         Ok(ComputePipelineState {
             inner: Arc::new(PipelineInner {
                 compiled,
+                tag: AtomicU64::new(0),
                 numbered,
                 source,
             }),
@@ -1230,16 +1259,33 @@ impl crate::Device {
     }
 }
 
+/// The texture slots of `stage` that `mask` names, bit `i` slot `i`: those a content lowers for
+/// a 4:2:2 texture (`LoweringInputs::chroma_pairs`) or one held in two planes
+/// (`LoweringInputs::two_plane_slots`).
+pub(crate) fn chroma_slots(stage: Stage, mask: u128) -> BTreeSet<SlotRef> {
+    (0..TEXTURE_SLOTS)
+        .filter(|&index| mask >> index & 1 == 1)
+        .map(|index| SlotRef {
+            stage,
+            class: SlotClass::Texture,
+            index,
+        })
+        .collect()
+}
+
 impl Compiled {
     /// The translation of `descriptor`, every variant lowered, with the `VkPipeline`s whose key
     /// the descriptor holds; a function kernel's under its texture slots of `srgb` (bit `i` slot
-    /// `i`) holding an 8-bit sRGB texture's UNORM twin (`LoweringInputs::srgb_storage`) and its
+    /// `i`) holding an 8-bit sRGB texture's UNORM twin (`LoweringInputs::srgb_storage`), its
     /// buffer slots of `words` bound at a multiple of 4 below their argument's alignment
-    /// (`LoweringInputs::word_bound_buffers`).
+    /// (`LoweringInputs::word_bound_buffers`), and the 4:2:2 textures `chroma` reaches
+    /// (`LoweringInputs::chroma_pairs` of its first slots, `LoweringInputs::chroma_handles`) and
+    /// those held in two planes (`LoweringInputs::two_plane_slots`,
+    /// `LoweringInputs::two_plane_handles`).
     fn of(
         core: &Arc<Core>,
         descriptor: &ComputePipelineDescriptor,
-        (srgb, words): (u128, u32),
+        (srgb, words, chroma): (u128, u32, Chroma),
     ) -> Result<Compiled, Error> {
         let core = Arc::clone(core);
         let budget = Budget::standard();
@@ -1272,6 +1318,10 @@ impl Compiled {
                         index,
                     })
                     .collect();
+                inputs.chroma_pairs = chroma_slots(Stage::Kernel, chroma.slots[0]);
+                inputs.chroma_handles = chroma.handles;
+                inputs.two_plane_slots = chroma_slots(Stage::Kernel, chroma.planes[0]);
+                inputs.two_plane_handles = chroma.plane_handles;
                 let plain = translating(&core, || {
                     translator.kernel_inputs_read(function, &inputs, &budget, entries)
                 })
@@ -1979,9 +2029,6 @@ pub(crate) fn interface(
                         .iter()
                         .position(|&numbered| numbered == NumberedSampler::Constexpr(words))
                         .ok_or(KernelInputKind::ConstexprSampler)?;
-                    if sampler.unnormalized {
-                        return Err(KernelInputKind::ConstexprSampler);
-                    }
                     constexprs.push((at, sampler));
                     FieldValue::ConstexprSampler(at)
                 }
@@ -2114,6 +2161,8 @@ pub(crate) fn interface(
         numbered,
         constexprs,
         reads_unbound: translated.reads_unbound_resources,
+        handle_float_images: translated.handle_float_images,
+        planes: reads_second_planes(&pipeline.layout.sets),
         writes_unbound: translated.writes_unbound_resources,
         unbound_storage: translated.unbound_storage_textures,
         has_effects: translated.writes_memory,
@@ -2187,7 +2236,14 @@ pub(crate) fn kernel_robustness(
 }
 
 /// Whether `set` of a pipeline's layout is the device's: set 1 the device's texture and sampler
-/// arrays (those of them its functions read), any other set empty.
+/// arrays (those of them its functions read), set 2 the second-plane array
+/// ([`SECOND_PLANE_SET`], `crate::arrays`), set 3 the input attachments, binding `c` colour `c`'s
+/// below [`IN_PLACE_COLORS`] ([`INPUT_ATTACHMENT_SET`]), any other set empty. A pipeline with set
+/// 2 is made with the device's second layout ([`reads_second_planes`], `Core::planes_layout`), and
+/// one with set 3 with its layout of the input attachments ([`reads_input_attachments`],
+/// `Core::inputs_layout`), which only a device without the attachment feedback loop holds: a
+/// content of a pipeline whose fragment function reads one is lowered only there
+/// (`VariantKey::input_attachments`).
 pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
     match set.set {
         1 => set.bindings.iter().all(|binding| {
@@ -2195,8 +2251,38 @@ pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
             binding.source == BindingSource::IdentityArray
                 && BINDINGS.contains(&(binding.binding, ty, binding.count))
         }),
+        SECOND_PLANE_SET => set.bindings.iter().all(|binding| {
+            let ty: vk::DescriptorType = binding.ty.into();
+            binding.source == BindingSource::IdentityArray
+                && (binding.binding, ty, binding.count)
+                    == (0, vk::DescriptorType::SAMPLED_IMAGE, crate::floor::TEXTURES)
+        }),
+        INPUT_ATTACHMENT_SET => set.bindings.iter().all(|binding| {
+            let ty: vk::DescriptorType = binding.ty.into();
+            binding.source == BindingSource::InputAttachment(binding.binding)
+                && binding.binding < IN_PLACE_COLORS
+                && (ty, binding.count) == (vk::DescriptorType::INPUT_ATTACHMENT, 1)
+        }),
         _ => set.bindings.is_empty(),
     }
+}
+
+/// Whether a pipeline of `sets` reads set 3, the input attachments, which only a fragment function
+/// lowered under `VariantKey::input_attachments` declares, where it reads a colour attachment at
+/// its own pixel (`StageInterface::in_place_colors`, `StageInterface::in_place_textures`): such a
+/// pipeline is made with the device's layout of them (`Core::inputs_layout`), and a draw of it
+/// binds its pass's set 3 first (`crate::render_pass`).
+pub(crate) fn reads_input_attachments(sets: &[DescriptorSetLayout]) -> bool {
+    (sets.iter()).any(|set| set.set == INPUT_ATTACHMENT_SET && !set.bindings.is_empty())
+}
+
+/// Whether a pipeline of `sets` reads set 2, the second-plane array, which only a function lowered
+/// for a texture of a format Metal holds in two planes declares (`LoweringInputs::two_plane_slots`,
+/// `LoweringInputs::two_plane_handles`): such a pipeline is made with the device's second layout
+/// (`Core::planes_layout`), and each command buffer binds set 2 before its first one
+/// (`Building::bind_planes`).
+pub(crate) fn reads_second_planes(sets: &[DescriptorSetLayout]) -> bool {
+    (sets.iter()).any(|set| set.set == SECOND_PLANE_SET && !set.bindings.is_empty())
 }
 
 /// The hazard table's access of a texture slot a function samples, reads, writes, or several.
@@ -2235,6 +2321,22 @@ pub(crate) fn access(used: AccessSet) -> Access {
 }
 
 impl ComputePipelineState {
+    /// No Metal counterpart: the consumer's tag for the state, which a lost device's fault report
+    /// names it by among the states a command buffer set
+    /// ([`RecentCommandBuffer`](crate::RecentCommandBuffer)), read as an encoder sets the state;
+    /// 0 until given. Metal's nearest is the state's `label`, a string its descriptor gives, which
+    /// names it to tools. A tag changes no behaviour: it is only reported. Clones share it.
+    pub fn set_tag(&self, tag: u64) {
+        self.inner.tag.store(tag, Relaxed);
+    }
+
+    /// No Metal counterpart: the tag [`ComputePipelineState::set_tag`] last gave the state, or any
+    /// of its clones, 0 until given. Metal's nearest is reading the state's `label`. A read
+    /// changes nothing.
+    pub fn tag(&self) -> u64 {
+        self.inner.tag.load(Relaxed)
+    }
+
     /// No Metal counterpart: makes the state's main `VkPipeline` on the calling thread, through
     /// the device's pipeline cache, once the state's creation has answered. Metal compiles a
     /// compute state whole when the state is made. Here the creation does everything up to the
@@ -2556,6 +2658,7 @@ impl ComputePipelineState {
         Ok(ComputePipelineState {
             inner: Arc::new(PipelineInner {
                 compiled: Arc::new(compiled),
+                tag: AtomicU64::new(0),
                 numbered: Numbered::default(),
                 source: None,
             }),
@@ -2582,34 +2685,50 @@ impl PipelineInner {
     /// holding an 8-bit sRGB texture's UNORM twin, each write there encoded in the shader
     /// (`LoweringInputs::srgb_storage`), and its buffer slots of `words` bound at a multiple of 4
     /// below their argument's alignment, each held to what its accesses need
-    /// (`LoweringInputs::word_bound_buffers`): the one the device's map of contents holds under
-    /// the state's key with both, else lowered now and kept there, so the map bounds how many
-    /// live. It numbers the state's samplers, as it lowers the same function. `None` for a kernel
-    /// the consumer compiled, which has no function to lower it from. A make, at the dispatch that
-    /// needs it, counts in [`Metrics::translations_at_encode`](crate::Metrics).
+    /// (`LoweringInputs::word_bound_buffers`), and its reads of the 4:2:2 textures `chroma`
+    /// reaches decoded (`LoweringInputs::chroma_pairs`, `LoweringInputs::chroma_handles`): the
+    /// one the device's map of contents holds under the state's key with them, else lowered now
+    /// and kept there, so the map bounds how many live. It numbers the state's samplers, as it
+    /// lowers the same function. `None` for a kernel the consumer compiled, which has no function
+    /// to lower it from. A make, at the dispatch that needs it, counts in
+    /// [`Metrics::translations_at_encode`](crate::Metrics), and one for `chroma`'s 4:2:2 textures
+    /// in [`Metrics::chroma_contents`](crate::Metrics) too, and for its textures held in two planes
+    /// in [`Metrics::two_plane_contents`](crate::Metrics).
     ///
     /// Err: the translator's errors of its lowering, as the state's creation reports them;
     /// [`Gap::KernelInput`] of a constexpr sampler where it samples one the state's module does
     /// not.
-    pub(crate) fn variant(&self, srgb: u128, words: u32) -> Option<Result<Arc<Compiled>, Error>> {
+    pub(crate) fn variant(
+        &self,
+        srgb: u128,
+        words: u32,
+        chroma: Chroma,
+    ) -> Option<Result<Arc<Compiled>, Error>> {
         let core = self.core();
         let (descriptor, key) = self.source.as_ref()?;
         let key = KernelKey {
             srgb: [srgb, 0],
             words: u64::from(words),
+            chroma,
             ..key.clone()
         };
         if let Some(compiled) = core.kernels.find(&key) {
             return Some(Ok(compiled));
         }
         let began = host_time();
+        if chroma.four_two_two() {
+            core.counters.count(Metric::ChromaContents);
+        }
+        if chroma.two_plane() {
+            core.counters.count(Metric::TwoPlaneContents);
+        }
         let made =
-            Compiled::of(core, descriptor, (srgb, words)).and_then(|compiled| {
-                match covers(&self.compiled.whole.interface, &compiled.whole.interface) {
+            Compiled::of(core, descriptor, (srgb, words, chroma)).and_then(
+                |compiled| match covers(&self.compiled.whole.interface, &compiled.whole.interface) {
                     true => Ok(core.kernels.keep(key, Arc::new(compiled), &core.counters)),
                     false => Err(gap(KernelInputKind::ConstexprSampler)),
-                }
-            });
+                },
+            );
         (core.counters).translation_at_encode(host_time().saturating_sub(began));
         Some(made)
     }
@@ -2836,6 +2955,11 @@ impl Kernel {
     ) -> Result<Kernel, KernelInputKind> {
         let window = core.translator.profile().push_window();
         let interface = interface(&pipeline, required_size, window)?;
+        // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
+        // makes such a texture.
+        if interface.planes && core.planes_layout.is_none() {
+            return Err(KernelInputKind::DescriptorSet);
+        }
         let stage = pipeline.stage;
         let heavy = Heavy::of(&stage);
         // The translator's entry points hold no NUL; one that did would name no entry point.
@@ -3046,6 +3170,7 @@ impl Kernel {
             entry: &self.entry,
             flags: self.interface.stage_flags,
             subgroup: self.interface.required_subgroup_size,
+            planes: self.interface.planes,
             ids,
             data,
         }
@@ -3092,7 +3217,7 @@ impl Kernel {
                 let mut info = vk::ComputePipelineCreateInfo::default()
                     .flags(flags)
                     .stage(stage)
-                    .layout(core.layout);
+                    .layout(core.pipeline_layout((self.interface.planes, false)));
                 let mut robustness = kernel_robustness(core);
                 if let Some(robustness) = &mut robustness {
                     info = info.push_next(robustness);

@@ -260,11 +260,6 @@ pub fn function_key(
         h.bytes(b"rotated-blends")
             .bytes(format!("{:?}", inputs.rotated_blends).as_bytes());
     }
-    // Appended only when set, as `signed_color_attachments`.
-    if !inputs.swizzled_storage.is_empty() {
-        h.bytes(b"swizzled-storage")
-            .bytes(format!("{:?}", inputs.swizzled_storage).as_bytes());
-    }
     // Appended only when set.
     if inputs.viewport_index_varying {
         h.bytes(b"viewport-index-varying");
@@ -403,18 +398,18 @@ pub fn function_key(
     if inputs.texture_write_rounding != crate::metal::TextureWriteRoundingMode::TowardZero {
         h.bytes(b"texture-write-rounding-nearest-even");
     }
-    // Appended only when set, as `signed_color_attachments`: a kernel whose 1D images are bound as Apple's
-    // OpenCL binds them keeps its key.
-    if !inputs.open_cl_lines.is_empty() {
-        h.bytes(b"open-cl-lines")
-            .bytes(format!("{:?}", inputs.open_cl_lines).as_bytes());
-    }
     // Appended only when set, in its derived `Debug` form (an ordered set of byte keys): a
     // fragment function whose vertex function writes no varying it interpolates the same at
     // every vertex keeps its key.
     if !inputs.uniform_varyings.is_empty() {
         h.bytes(b"uniform-varyings")
             .bytes(format!("{:?}", inputs.uniform_varyings).as_bytes());
+    }
+    // Appended only when set, as `uniform_varyings` (an ordered map of byte keys to counts): a
+    // vertex function whose fragment function reads none of its varyings wider keeps its key.
+    if !inputs.widened_varyings.is_empty() {
+        h.bytes(b"widened-varyings")
+            .bytes(format!("{:?}", inputs.widened_varyings).as_bytes());
     }
     // Appended only when set, as `uniform_varyings` (an ordered set of attribute indices): a
     // vertex function no per-instance attribute makes write a varying alike keeps its key.
@@ -432,6 +427,10 @@ pub fn function_key(
         h.bytes(b"region-viewports");
     }
     // Appended only when set.
+    if inputs.depth_range_fold {
+        h.bytes(b"depth-range-fold");
+    }
+    // Appended only when set.
     if inputs.push_base != 0 {
         h.bytes(b"push-base").u64(u64::from(inputs.push_base));
     }
@@ -446,6 +445,37 @@ pub fn function_key(
     if !inputs.arrayed_fetches.is_empty() {
         h.bytes(b"arrayed-fetches")
             .bytes(format!("{:?}", inputs.arrayed_fetches).as_bytes());
+    }
+    // Appended only when set, as `signed_color_attachments`: a fragment function that writes no
+    // `BGR10_XR` or `BGRA10_XR` attachment keeps its key.
+    if !inputs.extended_unorm_colors.is_empty() {
+        h.bytes(b"extended-unorm-colors")
+            .bytes(format!("{:?}", inputs.extended_unorm_colors).as_bytes());
+    }
+    // Appended only when set, as `signed_color_attachments`: a function bound to no 4:2:2
+    // texture keeps its key.
+    if !inputs.chroma_pairs.is_empty() {
+        h.bytes(b"chroma-pairs")
+            .bytes(format!("{:?}", inputs.chroma_pairs).as_bytes());
+    }
+    // Appended only when set.
+    if inputs.chroma_handles {
+        h.bytes(b"chroma-handles");
+    }
+    // Appended only when set: a function bound to no texture held as its planes keeps its key.
+    if !inputs.two_plane_slots.is_empty() {
+        h.bytes(b"two-plane-slots")
+            .bytes(format!("{:?}", inputs.two_plane_slots).as_bytes());
+    }
+    // Appended only when set.
+    if inputs.two_plane_handles {
+        h.bytes(b"two-plane-handles");
+    }
+    // Appended only when set, as `signed_color_attachments`: a fragment function whose render pass
+    // takes no input attachment keeps its key.
+    if !inputs.input_attachments.is_empty() {
+        h.bytes(b"input-attachments")
+            .bytes(format!("{:?}", inputs.input_attachments).as_bytes());
     }
     // Appended only when present, so a stage that links nothing keeps its key: the tag's length
     // prefix keeps the encoding unambiguous.

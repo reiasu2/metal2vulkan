@@ -702,10 +702,9 @@ fn a_constexpr_sampler_is_the_set_1_element_its_pushed_index_names() {
                 ],
                 "{stem}"
             );
-            let desc = (c.constexpr_sampler(p))
+            (c.constexpr_sampler(p))
                 .unwrap_or_else(|e| panic!("{stem}: {e}"))
                 .expect("a constexpr sampler");
-            assert!(!desc.unnormalized, "{stem}");
             // The scaled coordinate's static note.
             assert_eq!(
                 a.precision.contains(&PrecisionNote::PixelSamplerScaling),
@@ -1964,31 +1963,12 @@ fn textures_at_their_resource_ids(ab: bool) {
         let handles = match (ab, checked) {
             (false, _) => None,
             (true, false) => Some(Lookup::Element),
-            (true, true) => Some(Lookup::Flagged {
-                alpha: true,
-                class: false,
-                red_blue: false,
-                unreadable: false,
-            }),
+            (true, true) => Some(Lookup::Flagged),
         };
         let used = !plan.families.texture.heap.is_empty();
         assert_eq!(
             used.then(|| plan.families.access.lookup()),
             handles,
-            "{stem}"
-        );
-        assert!(
-            a.interface
-                .spec
-                .iter()
-                .all(|c| !matches!(c.key, SpecKey::Presence(_) | SpecKey::OutOfBoundsAlpha(_))),
-            "{stem}"
-        );
-        assert!(
-            !plan.facts.iter().any(|f| matches!(
-                f,
-                RuntimeFact::ResourcePresence { .. } | RuntimeFact::OutOfBoundsAlpha { .. }
-            )),
             "{stem}"
         );
         // Set 1 is the fixed pair of arrays; each class the kernel declares is a variable of its
@@ -2288,16 +2268,14 @@ fn ulong_texel(e: u32, n: u32) -> ([u32; 4], u64) {
 }
 
 /// A kernel's `sparse_sample`, `sparse_gather` and `sparse_read` of texture slots, each storing its
-/// colour and its `resident()` (`engine/a2_sparse_status`), compiles under the identity domains:
-/// every observed residency is the constant 0 word, resident (`lower::texture`'s status words), so
-/// the interface states no specialization constant but the dispatch's, and the module holds no
-/// `OpImageSparse*` instruction. It passes L3 on each profile.
+/// colour and its `resident()` (`engine/a2_sparse_status`), and one's `sparse_read` through four
+/// constexpr samplers (`engine/a2_sparse_read_through`), compile under the identity domains: every
+/// observed residency is the constant 0 word, resident (`lower::texture`'s status words), so the
+/// interface states no specialization constant but the dispatch's, and the module holds no
+/// `OpImageSparse*` instruction. Each passes L3 on each profile.
 #[test]
 fn a_sparse_access_of_a_texture_slot_is_resident() {
     use crate::spv::Op;
-    let Some(bc) = assemble("a2_sparse_status") else {
-        return;
-    };
     let mut profiles: Vec<(String, DeviceProfile)> = PROFILES
         .iter()
         .map(|stem| {
@@ -2317,18 +2295,23 @@ fn a_sparse_access_of_a_texture_slot_is_resident() {
         Op::ImageSparseTexelsResident,
         Op::ImageSparseRead,
     ];
-    for (stem, p) in &profiles {
-        let (a, _, _) =
-            compile_kept(&bc, "a2_sparse_status", p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
-        assert!(
-            (a.interface.spec.iter()).all(|c| dispatch_key(c.key)),
-            "{stem}: {:?}",
-            a.interface.spec
-        );
-        for op in sparse {
-            let n = super::engine_handles::count(&a, op as u16);
-            assert_eq!(n, 0, "{stem}: opcode {}", op as u32);
+    for fixture in ["a2_sparse_status", "a2_sparse_read_through"] {
+        let Some(bc) = assemble(fixture) else {
+            return;
+        };
+        for (stem, p) in &profiles {
+            let what = format!("{stem}: {fixture}");
+            let (a, _, _) = compile_kept(&bc, fixture, p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            assert!(
+                (a.interface.spec.iter()).all(|c| dispatch_key(c.key)),
+                "{what}: {:?}",
+                a.interface.spec
+            );
+            for op in sparse {
+                let n = super::engine_handles::count(&a, op as u16);
+                assert_eq!(n, 0, "{what}: opcode {}", op as u32);
+            }
         }
     }
 }
@@ -2576,11 +2559,6 @@ fn a_read_through_a_sampler_takes_its_border_texels_from_the_word() {
             "{stem}: {:?}",
             a.interface.spec
         );
-        assert!(
-            !(plan.facts.iter()).any(|f| matches!(f, RuntimeFact::BorderTexels { .. })),
-            "{stem}: {:?}",
-            plan.facts
-        );
         let linked = link(&[&a], &LinkInputs::standalone(), p).unwrap_or_else(|e| panic!("{e}"));
         let sampled: Vec<ResourceSlot> = (linked.table.bindings.iter())
             .filter(|(slot, _)| matches!(slot.kind, ResourceKind::Heap(HandleClass::Image(_))))
@@ -2743,11 +2721,6 @@ fn an_argument_buffer_textures_read_through_a_sampler_takes_its_border_texels_fr
                 (a.interface.spec.iter()).all(|c| dispatch_key(c.key)),
                 "{what}: {:?}",
                 a.interface.spec
-            );
-            assert!(
-                !(plan.facts.iter()).any(|f| matches!(f, RuntimeFact::BorderTexels { .. })),
-                "{what}: {:?}",
-                plan.facts
             );
             assert!(plan.families.access.heap_border, "{what}");
             let linked =

@@ -177,7 +177,9 @@ and the (name id, value) answer pairs.
   `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`, a heap's
   `newTextureWithDescriptor:offset:`, each taking a texture descriptor object (section 9). The
   linear form (Apple's SPI) makes what the first makes of a 2D descriptor, and also a 2D array,
-  whose slices Metal lays out itself; the player plays a 2D one as the first and refuses another.
+  whose slices Metal lays out itself; the player plays a 2D one as the first, and another as the
+  first of its descriptor, which the runtime answers with the typed gap of a texture over a buffer
+  other than 2D (section 10).
 - **The address map** is the ranges `[gpuAddress, gpuAddress + gpuLength)` of the live objects that
   answered them; `release` removes an object's range. A range that meets a live one in part (the
   program put a newer object in memory an older one still held, as a guest's own allocator in a
@@ -529,16 +531,44 @@ and the (name id, value) answer pairs.
 
 `command-replay play --stream FILE --out DIR --device-type cpu|gpu --shader-cache DIR
 [--blobs DIR] [--managed one-copy|two-copy]
-[--until-frame F] [--past-range yes|no] [--states-only yes|no] [--gpu-wait-timeout SECONDS]
-[--video-handle dma-buf|opaque-fd|opaque-win32] [--check-presents F,...] [--read-device-copies yes|no]` plays a stream (its first segment) on one device through the
-runtime, and writes `DIR/report.txt`, whose first line names the play's mode: `mode full: every
-call`, or with `--states-only yes`, `mode states-only: the device, library, function and pipeline
-state records and the presents alone (--states-only yes)`. A states-only play plays the device
+[--until-frame F] [--past-range yes|no] [--states-only yes|no] [--state-log FILE]
+[--state-threads N] [--state-keys KEY,...] [--state-digests yes|no] [--gpu-wait-timeout SECONDS]
+[--video-handle dma-buf|opaque-fd|opaque-win32] [--check-presents F,...] [--read-device-copies yes|no]
+[--prepass-width N] [--live-texture FORMAT] [--dump-command-buffers LIST --dump-dir DIR]` plays a
+stream (its first
+segment) on one device through the runtime, and writes `DIR/report.txt`, whose first line names
+the play's mode: `mode full: every call`, or with `--states-only yes`, `mode states-only: the
+device, library, function and pipeline state records and the presents alone (--states-only
+yes)`. A states-only play plays the device
 (`MTLCreateSystemDefaultDevice`, `m2v.deviceIdentity`), every library, function and dynamic
 library made, every render and compute pipeline state made, and every `m2v.present`, so its frames
 and its recording range end where a full play's do; it passes over every other call, runs no
 command and writes no memory, so its pipeline states are made as a full play makes them, cold, and
-it writes none of the matrix's judged metrics. `--video-handle`
+it writes none of the matrix's judged metrics. With `--state-log FILE`, each pipeline state's make
+is written as it happens, each line flushed to the standard output and to `FILE`: `M2V-STATE begin
+SEQ THREAD WHAT` before its first driver call, `M2V-STATE modules SEQ THREAD` once its shader
+modules are made and before its `VkPipeline` is, and `M2V-STATE end SEQ THREAD made in MS
+ms|refused ERROR|failed ERROR` after, so the last `begin` with no `end` names the make a crash
+ended. In a states-only play, `--state-threads N` (0 where it is not given) has `N` threads of the
+player's own make the states at once, through the device's one pipeline cache, and `--state-keys
+KEY,...` makes only the render states whose descriptor has one of those keys (each 64 hex digits,
+the translator's key, as a `begin` line names it) and passes over every other state, each on an
+`M2V-STATE pass WHAT` line; in a full play, `--state-keys` or more than 0 state threads is an
+`error` line and exit status 2.
+With `--state-digests yes` (no where it is not given), a render state's `modules` line ends in
+`digest HEX`, its content digest (`RenderPipelineState::content_digest`), which two builds share
+where they translate the state alike. `--prepass-width N` sets the threads of the player's own
+that stand in for a consumer's pre-pass, each preparing a compute dispatch ahead of its encoding
+(`ComputePipelineState::prepare_dispatch`) once its command buffer and its state are made, while
+the play goes on: 4 where it is not given, 0 for none; the report's `prepass width` line says how
+many ran. `--live-texture FORMAT` (an `MTLPixelFormat` name) holds one 2 by 2 2D texture of that
+format, shader-read usage and no index of its own (for a format the runtime holds as its planes,
+a 64 by 16 texture over a Shared buffer's two planes at the texture class's last index, as Metal
+makes one over a surface's planes), live from the device's start to its end; no
+recorded call reaches it, but contents the runtime chooses by what lives on the device run as they
+would beside it (a 4:2:2 texture's handles content, counted in the `chroma_contents` and
+`chroma_launches` metrics; a two-plane texture's, in `two_plane_contents` and
+`two_plane_launches`), so two plays with and without it measure that choice. `--video-handle`
 names the consumer's decoder route, the handle its video surfaces are made
 with (a dma-buf where it is not given; below), and the handle and multiples its exported surfaces
 are made with in place of the recorded ones (where it is not given, the recorded ones). Each wait on the device's work is bounded by `--gpu-wait-timeout` (10 seconds
@@ -567,9 +597,9 @@ and names them with a `shown ID frame F format P width W height H` line (`P` the
 pictures that differ there can be sized (below). The bytes are the program's picture: they stay
 on the host that played them. A present of nil checks nothing. The readback is the player's own work, in none of the
 counts, and its time is the frame's `read`, so a play timed for a verdict lists no frame and the
-digests come from a play of their own. `command-replay dump --stream FILE` prints the call
-records as text, and
-`command-replay shapes --stream FILE` each selector's argument shapes, with no data.
+digests come from a play of their own. `command-replay dump --stream FILE [--blobs DIR]` prints
+the call records as text, and
+`command-replay shapes --stream FILE [--blobs DIR]` each selector's argument shapes, with no data.
 `command-replay snippet video-surfaces --out DIR [--handle dma-buf|opaque-fd|opaque-win32]`
 writes `DIR/video-surfaces.0000.m2vr`, a synthetic stream of ours that holds nothing of any
 program's: one exported surface of a two-plane 4:2:0 picture (R8 and RG8 planes, 64 by 36 texels,
@@ -834,6 +864,32 @@ contract (below) where the surface is made, and each check matches where the sta
   - render pipeline states the runtime answers with a typed gap or the translator refuses
     (`skipped_render_states`), and compute pipeline states the same way
     (`skipped_compute_states`), whose dispatches are skipped (`skipped_dispatches`);
+  - texture makes the runtime answers with a typed gap, on a device, in a heap, over a buffer and
+    of a view (`skipped_textures`): each makes a skipped object, whose users are skipped as any
+    skipped object's are, and a `skipped textures KIND N, the first at frame F, call C` line counts
+    each gap (`KIND` the runtime's gap as Rust prints it for debugging). A make the recording's
+    run refused (its result 0: the program got nil, and no later call names it) is played as
+    well, and skips nothing: a typed gap is counted as refused there too
+    (`textures_refused_as_recorded`, a `textures refused as the recording's run refused them KIND
+    N, the first at frame F, call C` line), and a texture the runtime makes is dropped at once,
+    its index free again (`textures_dropped_where_recorded_refused`, a `textures made where the
+    recording's run refused them, dropped FORMAT N, the first at frame F, call C` line, `FORMAT`
+    its pixel format). A `textures made M, skipped S, refused as the recording's run refused R,
+    made where it refused them and dropped D` line adds them up. Any other error of the runtime's
+    on a texture make ends the play. Any other object the runtime makes where the recording's run
+    refused it (its result 0) is dropped the same way, its index free again, and a `made where
+    the recording's run refused them, dropped SELECTOR N, the first at frame F, call C` line
+    counts each selector; a texture over a surface's planes that reads across them, whose make
+    the recording's run refused, makes nothing and skips nothing, as does an indirect command
+    buffer the recording's run refused, which the player does not make yet (a `not made, as the
+    recording's run refused them, SELECTOR N, the first at frame F, call C` line counts them; one
+    the recording's run made ends the play), and a nil in a residency list
+    (`useResources:count:usage:` and its kin) uses nothing;
+  - a texture buffer the device makes (`newTextureWithDescriptor:` of
+    `MTLTextureTypeTextureBuffer`), which the runtime makes only over a buffer its consumer
+    places (`Buffer::new_texture`) and the player does not place yet: a skipped texture, counted
+    on a `skipped textures TextureBuffer of the device's own bytes N` line, or nothing where the
+    recording's run refused it;
   - parallel render encoders, and render encoders of a pass the runtime does not build
     (`skipped_encoders`): a pass whose setter records leave in it what the runtime's render pass
     descriptor does not hold (store action options, tile or imageblock sizes, or a skipped
@@ -905,7 +961,9 @@ contract (below) where the surface is made, and each check matches where the sta
   gives them. Where the runtime cannot make a texture the program made, the backend makes an
   ordinary texture of the same descriptor in its place, so that the IDs and addresses the program
   wrote name a live texture, and counts it: a texture over a buffer or a view the runtime answers
-  with a typed gap (`substituted_gap_textures`), and the report's
+  with a typed gap (`substituted_gap_textures`), but one the recording's run refused, which has
+  no substitute; where the runtime answers the ordinary texture's make with a typed gap too, the
+  texture is a skipped one (`skipped_textures`). The report's
   `substituted textures KIND N, the first #ID` line counts each kind (`KIND` the runtime's gap as
   Rust prints it for debugging, such as `TextureView { kind: TextureType }`; `ID` the first one's
   object). A substitute is the recording's artefact, never the
@@ -1333,8 +1391,9 @@ gauge is not 0 at device drop. Such a gauge, or a device that did not quiesce wi
 also writes `error teardown: WHAT`. The exit status is 0 for `ok`, 1 for a run that stopped or an `ok` followed
 by `error teardown`, 2 for a harness failure (a bad command line or an unreadable stream) and 3
 for `ids`, a run that played to the end. Each of `command-replay`'s subcommands takes the options
-its usage names and no other: an option it does not take is a bad command line, `--NAME is not an
-option of SUBCOMMAND`, and nothing runs.
+this section names for it, each once, and no other: an option it does not take is a bad command
+line, `--NAME is not an option of SUBCOMMAND`, and so is an option given twice, `--NAME is given
+twice`; either way nothing runs.
 
 With `--dump-command-buffers LIST --dump-dir DIR`, the player also writes, once each command
 buffer whose stream id `LIST` holds completed (a split command buffer's parts by their own ids),

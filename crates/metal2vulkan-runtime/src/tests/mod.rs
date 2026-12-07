@@ -17,6 +17,9 @@ mod border;
 mod buffer_accesses;
 mod cache;
 mod choice;
+mod chroma_makes;
+mod chroma_pairs;
+mod chroma_time;
 mod coherence;
 mod coherent_texels;
 pub(crate) mod command;
@@ -29,6 +32,7 @@ mod copy_over;
 mod cube_reads;
 mod cube_views;
 mod d3d11;
+mod d3d11_reads;
 mod deep_threadgroups;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_planes;
@@ -44,6 +48,7 @@ pub(crate) mod draw;
 mod event_values;
 mod export;
 mod exported_overs;
+mod extended_range;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod failed_waits;
 mod fault;
@@ -68,9 +73,11 @@ mod import;
 mod import_overs;
 mod import_time;
 mod imported_aliases;
+mod in_place_reads;
 mod in_place_views;
 mod indirect;
 mod interpolation;
+mod interpolation_exact;
 mod kept;
 mod kept_libraries;
 mod kernel_map;
@@ -78,6 +85,7 @@ mod kernel_variants;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod kernels;
 mod large;
+mod later_cells;
 mod layered;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod layouts;
@@ -91,8 +99,12 @@ mod make_parts;
 mod maker_yield;
 mod managed;
 mod memory;
+mod memoryless;
+mod mesh_draw;
+mod mesh_state;
 mod min_lod;
 mod mipmaps;
+mod mismatched_varyings;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod multisample_bytes;
 mod narrow;
@@ -144,6 +156,7 @@ mod reflection_answers;
 mod refusal_basis;
 mod releases_done;
 mod render;
+mod render_pass;
 mod resolve;
 mod restore_batch;
 mod restore_waits;
@@ -173,25 +186,31 @@ mod stored_slot_pointers;
 mod subgroup_sizes;
 mod submit_infos;
 mod surface;
+mod suspend;
 mod swizzle;
 mod take_split;
 mod texture;
 mod texture_accesses;
+mod texture_buffer_views;
 mod texture_buffer_words;
 mod texture_buffers;
 mod times;
 mod translate;
 mod translator_fields;
+mod two_plane_targets;
 mod unattached_colors;
 mod upload;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod validation;
 mod view;
+mod view_loop_reads;
 mod viewports;
 mod visibility;
 mod wg_lattice;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod whole_copy_in;
+mod word_targets;
+mod ycbcr_planes;
 
 /// This crate's directory: the test process's `CARGO_MANIFEST_DIR` where it holds the crate's
 /// sources (cargo and nextest set it for each test, and an archive run elsewhere remaps it to the

@@ -6,7 +6,8 @@
 //! signals, a dispatch of a kernel without effects that records nothing, 2,000 dispatches whose
 //! counts reach the device's counters only at their encoder's end, on a GPU the lock budget of
 //! dispatches (`crate::tests::locks`), a dispatch's instructions unchanged under a stage-in region
-//! its kernel does not read, and Metal's refusals.
+//! its kernel does not read, a dispatch of four textures and eight buffers within its instruction
+//! budget and, past a dispatch of one buffer, within its buffer form's bar, and Metal's refusals.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
@@ -50,6 +51,8 @@ pub(crate) mod on_device {
             numbered: Vec::new(),
             constexprs: Vec::new(),
             reads_unbound: false,
+            handle_float_images: false,
+            planes: false,
             writes_unbound: false,
             unbound_storage: false,
             has_effects: true,
@@ -298,6 +301,231 @@ pub(crate) mod on_device {
                 paid.abs_diff(plain) <= (plain / 50).max(16),
                 "{name}: a dispatch {plain} instructions, {paid} under a region it does not read"
             );
+        });
+    }
+
+    /// A kernel of `textures` textures (`texture2d<float, access::read>`, texture slots from 0)
+    /// and `buffers` buffers (buffer slots from 0, at least one): thread `gid` stores at word `gid`
+    /// of the last buffer the bits of texel (0, 0)'s red in each texture and word `gid` of the
+    /// other buffers, summed.
+    fn slots_kernel(textures: usize, buffers: usize) -> String {
+        let mut params = Vec::new();
+        let mut meta = Vec::new();
+        let mut body = String::from("  %w = zext i32 %gid to i64\n  %a0 = add i32 0, 0\n");
+        let mut declarations = String::new();
+        if textures > 0 {
+            body.push_str("  %s = tail call ptr addrspace(2) @air.get_read_sampler()\n");
+            declarations.push_str(
+                "declare ptr addrspace(2) @air.get_read_sampler()\n\
+                 declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)\n",
+            );
+        }
+        for k in 0..textures {
+            params.push(format!("ptr addrspace(1) %t{k}"));
+            meta.push(format!(
+                "!{} = !{{i32 {k}, !\"air.texture\", !\"air.location_index\", i32 {k}, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"texture2d<float, read>\", !\"air.arg_name\", !\"t{k}\"}}",
+                10 + k
+            ));
+            body.push_str(&format!(
+                "  %r{k} = tail call {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1) %t{k}, ptr addrspace(2) %s, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 1)\n  %x{k} = extractvalue {{ <4 x float>, i8 }} %r{k}, 0\n  %e{k} = extractelement <4 x float> %x{k}, i64 0\n  %f{k} = bitcast float %e{k} to i32\n  %a{} = add i32 %a{k}, %f{k}\n",
+                k + 1
+            ));
+        }
+        for k in 0..buffers {
+            let argument = textures + k;
+            params.push(format!(
+                "ptr addrspace(1) noundef \"air-buffer-no-alias\" %b{k}"
+            ));
+            let last = k + 1 == buffers;
+            let access = if last { "air.read_write" } else { "air.read" };
+            meta.push(format!(
+                "!{} = !{{i32 {argument}, !\"air.buffer\", !\"air.location_index\", i32 {k}, i32 1, !\"{access}\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"b{k}\"}}",
+                10 + argument
+            ));
+            if !last {
+                body.push_str(&format!(
+                    "  %p{k} = getelementptr inbounds i32, ptr addrspace(1) %b{k}, i64 %w\n  %v{k} = load i32, ptr addrspace(1) %p{k}, align 4\n  %a{} = add i32 %a{argument}, %v{k}\n",
+                    argument + 1
+                ));
+            }
+        }
+        let (gid, sum, out) = (textures + buffers, textures + buffers - 1, buffers - 1);
+        params.push("i32 noundef %gid".to_owned());
+        meta.push(format!(
+            "!{} = !{{i32 {gid}, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"gid\"}}",
+            10 + gid
+        ));
+        body.push_str(&format!(
+            "  %o = getelementptr inbounds i32, ptr addrspace(1) %b{out}, i64 %w\n  store i32 %a{sum}, ptr addrspace(1) %o, align 4\n  ret void\n"
+        ));
+        let args: Vec<String> = (10..=10 + gid).map(|k| format!("!{k}")).collect();
+        format!(
+            "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n\
+             target triple = \"air64_v28-apple-macosx26.0.0\"\n\n\
+             define void @slots({}) {{\n{body}}}\n\n{declarations}\n\
+             !air.kernel = !{{!0}}\n!air.version = !{{!1}}\n!air.language_version = !{{!2}}\n\
+             !0 = !{{ptr @slots, !3, !4}}\n!1 = !{{i32 2, i32 8, i32 0}}\n!2 = !{{!\"Metal\", i32 4, i32 0, i32 0}}\n!3 = !{{}}\n!4 = !{{{}}}\n{}\n",
+            params.join(", "),
+            args.join(", "),
+            meta.join("\n")
+        )
+    }
+
+    /// The most user-space instructions a dispatch of [`slots_kernel`]'s four textures and eight
+    /// buffers may retire on the encoding thread, its slots set once before the dispatches, on a
+    /// device opened without the validation layer, its count the runtime's and the driver's:
+    /// lavapipe's 73 450 (Mesa 26.2.6) plus a tenth (`copy_over`'s bound of a draw past kept
+    /// textures). In the test build lavapipe measures 73 445 on Mesa 26.2.6 and 73 625 on Mesa
+    /// 26.2.4, and the cards fewer: an RTX 5080 Laptop GPU 59 244, an RTX 2080 58 374, an Iris Xe
+    /// 57 456 and an RX 7900 XTX 56 457. It is the bar on the work every dispatch pays whatever
+    /// its slots, which the difference the next two hold cancels.
+    const DISPATCH_INSTRUCTIONS: u64 = 80_795;
+
+    /// The most user-space instructions a dispatch of four textures and eight buffers may retire
+    /// past a dispatch of one buffer, each with its slots set once, on a device that binds a
+    /// kernel's buffers (`DeviceProfile::binds_kernel_buffers`): the most measured in the test
+    /// build, the RTX 2080's 28 299 (58 374 less 30 075, NVIDIA 620.70.06), plus a tenth. The rest
+    /// of the form measured less: an RTX 5080 Laptop GPU 28 289 (59 244 less 30 955, NVIDIA
+    /// 615.71.09), an RX 7900 XTX 28 008 (56 457 less 28 449, RADV on Mesa 26.2.6) and an Iris Xe
+    /// 28 001 (57 456 less 29 455, ANV on Mesa 26.2.6).
+    const BOUND_SLOTS_INSTRUCTIONS: u64 = 31_128;
+
+    /// The same on a device that reaches a kernel's buffers at their addresses: the most measured
+    /// in the test build, lavapipe's 44 171 on Mesa 26.2.6 (73 445 less 29 274), plus a tenth.
+    /// Lavapipe on Mesa 26.2.4 measures 44 107 (73 625 less 29 518), each the same at 256-bit and
+    /// 128-bit vectors.
+    const ADDRESS_SLOTS_INSTRUCTIONS: u64 = 48_588;
+
+    /// The user-space instructions a dispatch retires on the encoding thread, 512 dispatches in
+    /// one encoder after its slots are set once, of a kernel of four textures and eight buffers and
+    /// of a kernel of one buffer, on the same device in the same run: the first at most
+    /// [`DISPATCH_INSTRUCTIONS`], and the first past the second at most the bar of the device's
+    /// form, [`BOUND_SLOTS_INSTRUCTIONS`] where it binds a kernel's buffers and
+    /// [`ADDRESS_SLOTS_INSTRUCTIONS`] where it reaches them at their addresses. A dispatch after
+    /// no change records the dispatch alone; the checks of the bound buffers' alignments and of
+    /// each texture's usage against its slot's access run once after a change, so work grown at
+    /// every dispatch for each slot shows in the difference, which the driver's cost of a dispatch
+    /// of any slots leaves out. The one-buffer kernel takes none of the four textures, so the
+    /// difference holds the textures' work too, which a reference of the same four would cancel.
+    /// Printed per dispatch, and held, where the kernel offers the counter (Linux).
+    ///
+    /// The three bars are counts of the test build, at opt-level 0 on the dated nightly
+    /// `rust-toolchain.toml` pins, so they guard growth in the work's structure, not the product's
+    /// cost: a release build of the same test on lavapipe (Mesa 26.2.4) retires 3 126 for the
+    /// twelve slots and 1 703 for the one buffer, 1 423 past it (about 129 a slot). A toolchain
+    /// bump measures the bars again, on lavapipe and on a card of the bound form, in the commit
+    /// that moves the pin.
+    #[test]
+    fn every_device_dispatches_twelve_slots_within_the_instruction_budget() {
+        use crate::{
+            ComputePipelineDescriptor, FunctionDescriptor, IndexClass, Instance, Library,
+            StageSource, Texture,
+        };
+        use metal2vulkan_devtools::instructions::InstructionCounter;
+        use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+        const DISPATCHES: u32 = 512;
+        // Four textures and eight buffers, then one buffer.
+        let mut libraries = Vec::new();
+        for (textures, buffers) in [(4, 8), (0, 1)] {
+            match llvm_assemble_text(&slots_kernel(textures, buffers)) {
+                Ok(bitcode) => libraries.push((
+                    textures,
+                    buffers,
+                    Library::from_air(&bitcode).expect("the library"),
+                )),
+                Err(AssembleError::Missing(why)) => {
+                    eprintln!("SKIPPED: {why}");
+                    return;
+                }
+                Err(error) => panic!("{textures} textures and {buffers} buffers: {error:?}"),
+            }
+        }
+        let test = "compute_twelve_slots_instructions";
+        let instance = (Instance::new(&[]))
+            .unwrap_or_else(|error| panic!("{test}: an instance at the floor: {error}"));
+        for (name, physical) in crate::tests::devices_of_the_cfgs_kind(&instance) {
+            let tool = crate::tests::validation::validation_tool(&instance, &name, physical.raw());
+            assert!(tool.is_none(), "{test}: {name} lists {tool:?} active");
+        }
+        crate::tests::command::on_device::on_each_device(test, &instance, |name, _, device| {
+            let Ok(mut counter) = InstructionCounter::new() else {
+                println!("{name}: no instruction counter here");
+                return;
+            };
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 4))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let block = (device.take_block(MemoryClass::Shared, 8 * 256))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let buffers: Vec<Buffer> = (0..8)
+                .map(|k| (device.new_buffer(block.id, k * 256, 256, Some(0))).expect("a buffer"))
+                .collect();
+            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 1, 1);
+            d.usage = TextureUsage::SHADER_READ;
+            let textures: Vec<Texture> = (1..=4)
+                .map(|index| (device.new_texture(&d, Some(index))).expect("a texture"))
+                .collect();
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut per_dispatch = Vec::new();
+            for (texture_count, buffer_count, library) in &libraries {
+                let function = library.function("slots").expect("the kernel");
+                let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                    FunctionDescriptor::new(function),
+                ));
+                let state = device
+                    .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer
+                    .compute_command_encoder(DispatchType::Concurrent)
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                for (slot, texture) in (0..).zip(&textures[..*texture_count]) {
+                    (encoder.set_texture(Some(texture), slot)).expect("a texture");
+                }
+                for (slot, buffer) in (0..).zip(&buffers[..*buffer_count]) {
+                    (encoder.set_buffer(Some(buffer), 0, slot)).expect("a buffer");
+                }
+                let dispatch = |encoder: &mut ComputeCommandEncoder| {
+                    (encoder.dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1]))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"))
+                };
+                // One dispatch first, so the counted ones find their facts made.
+                dispatch(&mut encoder);
+                let ((), counted) = (counter.measure(|| {
+                    for _ in 0..DISPATCHES {
+                        dispatch(&mut encoder);
+                    }
+                }))
+                .expect("a count");
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                per_dispatch.push(counted / u64::from(DISPATCHES));
+            }
+            let [twelve, one] = per_dispatch[..] else {
+                unreachable!("two arms");
+            };
+            let (form, bar) = if device.translator().profile().binds_kernel_buffers() {
+                ("bound", BOUND_SLOTS_INSTRUCTIONS)
+            } else {
+                ("address", ADDRESS_SLOTS_INSTRUCTIONS)
+            };
+            let more = twelve.saturating_sub(one);
+            println!(
+                "{name}: user-space instructions a dispatch, its slots set once: {twelve} of four \
+                 textures and eight buffers (the budget {DISPATCH_INSTRUCTIONS}), {one} of one \
+                 buffer, {more} more for the eleven slots in the {form} form (the bar {bar})"
+            );
+            assert!(
+                more <= bar,
+                "{name}: a dispatch of twelve slots {more} instructions past one of one buffer, \
+                 over the {form} form's {bar}"
+            );
+            assert!(
+                twelve <= DISPATCH_INSTRUCTIONS,
+                "{name}: a dispatch {twelve} instructions, over {DISPATCH_INSTRUCTIONS}"
+            );
+            drop((queue, textures, buffers));
+            (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
         });
     }
 
@@ -816,6 +1044,45 @@ pub(crate) mod on_device {
             let once: Vec<u32> = (0..WORDS as u32).map(|x| x * 2 + 1).collect();
             assert_eq!(words(&x), once, "{name}: the step of x");
             assert_eq!(words(&y), once, "{name}: the step of y");
+        });
+    }
+
+    /// A dispatch that writes no resource after a dispatch that read through an address outside
+    /// its resources takes no barrier in a serial encoder: the read cannot have been of anything
+    /// it writes. Its interface reads its one buffer (the step kernel's words stand in, as for the
+    /// unbound reader: the interface alone decides the barrier), so only the segment's end is a
+    /// barrier, and no dispatch barrier counts in any source.
+    #[test]
+    fn every_device_takes_no_barrier_for_a_read_only_dispatch_after_an_unbound_read() {
+        each_device("compute_unbound_read_then_read", |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let fields = || vec![region(), address(0, Place::Push(32))];
+            let mut wild = interface(vec![(0, Access::ReadWrite)], fields(), 40);
+            wild.reads_unbound = true;
+            let wild = (ComputePipelineState::for_test(&device, &kernels::STEP, wild))
+                .expect("the step kernel, reading outside its resources");
+            let reader = interface(vec![(0, Access::Read)], fields(), 40);
+            let reader = (ComputePipelineState::for_test(&device, &kernels::STEP, reader))
+                .expect("the step kernel, reading its buffer");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let [x, y] = std::array::from_fn(|_| arena.buffer());
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            dispatch(&mut encoder, &wild, &[&y]);
+            dispatch(&mut encoder, &reader, &[&x]);
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = device.counters().metrics();
+            assert_eq!(
+                sources(&after, &before),
+                [0; 9],
+                "{name}: the dispatch barriers between the unbound read and the read after it"
+            );
+            let barriers = after.barriers - before.barriers;
+            assert_eq!(barriers, 1, "{name}: the segment's end alone");
         });
     }
 

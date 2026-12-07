@@ -96,6 +96,7 @@ fn kernel(func: FuncId, params: Vec<ParamBinding>) -> EntryPoint {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }
 }
 
@@ -131,7 +132,6 @@ fn request() -> SpecRequest {
     SpecRequest {
         call_stack_depth: 1,
         open_cl_mode: false,
-        open_cl_lines: BTreeSet::new(),
         entry: "k".into(),
         constants: BTreeMap::new(),
     }
@@ -621,6 +621,7 @@ fn phi_kernel(dead: bool) -> (Module, AirAbi) {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     );
     k.br(join);
@@ -1082,6 +1083,7 @@ fn a_function_pointer_kept_in_a_thread_s_memory_is_its_word() {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         call_through(k, fp, arg(1))
@@ -1208,6 +1210,7 @@ fn a_loaded_pointer_no_function_can_answer_is_a_dynamic_call() {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         call_through(k, fp, arg(1))
@@ -1241,6 +1244,7 @@ fn constant_chosen_kernel() -> (Module, AirAbi, GlobalId) {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     );
     let is = k.push(
@@ -1501,6 +1505,7 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         )
     };

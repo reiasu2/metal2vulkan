@@ -177,6 +177,17 @@ pub struct StageIo {
     /// stage compiled for another map than the pipeline's (`NeedsInput(ColorWrites)`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub extended_range_colors: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedRangeColor>,
+    /// The `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10` attachments the fragment function writes a
+    /// `float` or `half` output to through output variables of dual-source index 0, or reads
+    /// through the element pushed for them (`PushField::FetchedColor`), whose texel the read
+    /// decodes (`LoweringInputs::extended_unorm_colors`), by color index: each output variable
+    /// there is declared as four 32-bit `float` components and holds the codes' fractions the
+    /// device stores ([`StageIo::declared_type`]; the variable's `ty` stays the Metal output's),
+    /// and link gives the attachment the UNORM image's format, Metal's mask on its channels and
+    /// the blend whose source the function corrected, and refuses a stage compiled for another map
+    /// than the pipeline's (`NeedsInput(ColorWrites)`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extended_unorm_colors: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
     /// The word attachments the fragment function writes a `float` or `half` output to through
     /// output variables of dual-source index 0 (`LoweringInputs::word_colors`), by color index:
     /// each output variable there is declared as the word's unsigned integer and holds the word
@@ -332,6 +343,20 @@ pub struct StageIo {
     /// Empty for every other function.
     #[cfg_attr(feature = "serde", serde(default))]
     pub zero_indices: Vec<StageBuiltin>,
+    /// The vertex or mesh function's module states `agx.allow_mismatched_component_counts` as 1
+    /// (`EntryPoint::mismatched_component_counts` of the AIR crate's `abi`), under which Metal
+    /// makes a render pipeline whose fragment function reads one of the function's user
+    /// varyings at another component count than the function writes (measured for a vertex
+    /// function). Behind a vertex function link places a narrower input at its output, which
+    /// Vulkan matches under `maintenance4` (`pipeline::link`'s varyings); a render pipeline's
+    /// compile declares the output a wider input reads at the input's count
+    /// (`LoweringInputs::widened_varyings`), and link answers a wider one behind a vertex
+    /// function compiled without that, or either behind a mesh function,
+    /// `Unsupported{UnmatchedVarying, NotImplemented}`; the same mismatch behind a function
+    /// without it is Metal's link error, `NotRepresentable`. Either names its cause
+    /// `VaryingCause::ComponentCount`. False for every other function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mismatched_component_counts: bool,
 }
 
 /// The samplers a fragment function makes depth comparisons through ([`StageIo::depth_compares`]),
@@ -490,8 +515,8 @@ impl StageIo {
 
     /// The type variable `v` is declared with: its `ty`, but for a color output of dual-source
     /// index 0 to an attachment among `extended_range_colors` the raw texel's, the raw format's
-    /// unsigned 32-bit components, and to one among `word_colors` the word's, one unsigned 32-bit
-    /// component.
+    /// unsigned 32-bit components, to one among `extended_unorm_colors` four 32-bit `float`
+    /// components, and to one among `word_colors` the word's, one unsigned 32-bit component.
     pub(crate) fn declared_type(&self, v: &IoVariable) -> IoType {
         let IoRole::Color {
             attachment,
@@ -504,6 +529,13 @@ impl StageIo {
             return IoType {
                 numeric: IoNumeric::Uint,
                 components: 1,
+                source_bits: 32,
+            };
+        }
+        if self.extended_unorm_colors.contains_key(&attachment) {
+            return IoType {
+                numeric: IoNumeric::Float,
+                components: 4,
                 source_bits: 32,
             };
         }

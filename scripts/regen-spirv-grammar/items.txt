@@ -105,7 +105,7 @@ enum Decoration
 values SpecId Block ColMajor ArrayStride MatrixStride BuiltIn NoPerspective Flat Patch Centroid
 values Sample Invariant Aliased Volatile Coherent NonWritable Location Component Index Binding
 values DescriptorSet Offset NoContraction PerPrimitiveEXT NonUniform
-values AliasedPointer
+values AliasedPointer InputAttachmentIndex
 test-values FPFastMathMode
 
 enum BuiltIn
@@ -123,7 +123,7 @@ enum Scope
 values Device Workgroup Subgroup Invocation
 
 enum GroupOperation
-values Reduce InclusiveScan ExclusiveScan ClusteredReduce
+values Reduce ClusteredReduce
 
 enum FPFastMathMode test
 values NOT_NAN NOT_INF NSZ ALLOW_RECIP ALLOW_REASSOC ALLOW_CONTRACT

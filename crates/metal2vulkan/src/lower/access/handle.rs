@@ -1140,7 +1140,11 @@ fn lookup(
                 return Err(refuse(AccessCause::ConstantAddress));
             }
             IdLoad::Static(super::access_with_leaf(
-                cx, ptr, None, leaf, targets, null, false,
+                cx,
+                (ptr, None),
+                leaf,
+                targets,
+                (null, false, false),
             )?)
         }
     };
@@ -1231,9 +1235,13 @@ pub fn emit(
 /// below the set-1 image arrays' length (`pipeline::link::IDENTITY_TEXTURES`, a power of two), the
 /// element of those arrays (0, nil, the null descriptor), with the word's missing-alpha bit
 /// (`TextureWord::OUT_OF_BOUNDS_ALPHA_ONE`) moved to `HANDLE_ALPHA_ONE` where the function's
-/// handles carry it (`memory::handles::Lookup::Flagged`'s `alpha`), and the word's low bits
+/// handles carry it (`memory::handles::Lookup::Flagged`), and the word's low bits
 /// above the index where the function reads an argument buffer's texture through a sampler, whose
-/// border texels they hold (`AccessPlan::heap_border`), or reaches an argument buffer's texture
+/// border texels they hold (`AccessPlan::heap_border`), or samples, gathers or reads an argument
+/// buffer's texture as a `float` sampled image, with `lower::texture::extended_unorm`'s
+/// `HANDLE_EXTENDED` where the word names a format held as UNORM codes, and
+/// `lower::texture::planes::HANDLE_PLANES` beside it for `RGB10A8_2P_XR10`
+/// (`AccessPlan::heap_extended`), or reaches an argument buffer's texture
 /// buffer held as words and its stage's `SpecKey::TexelBufferWords` holds
 /// (`lower::texture::HANDLE_WORD`). The program writes the ID, so
 /// the mask keeps any value it holds inside the arrays: a bad ID reads the element at its masked
@@ -1250,7 +1258,7 @@ fn emit_identity_handle(
     let index = fb.binary(BinOp::BitwiseAnd, low, mask)?;
     let h = match cx.plan.families.access.lookup() {
         handles::Lookup::Element => index,
-        handles::Lookup::Flagged { alpha: true, .. } => {
+        handles::Lookup::Flagged => {
             let word = fb.composite_extract(id, &[1])?;
             let shift = handles::HANDLE_ALPHA_ONE.trailing_zeros()
                 - TextureWord::OUT_OF_BOUNDS_ALPHA_ONE.trailing_zeros();
@@ -1264,10 +1272,11 @@ fn emit_identity_handle(
             return Err(cx.fail(format!("an identity handle of the {other:?} form")));
         }
     };
-    // Where the function reads an argument buffer's texture through a sampler, or reaches an
-    // argument buffer's texture buffer held as words, the word's low bits, which the heap accesses
-    // mask off.
-    let border = cx.plan.families.access.heap_border;
+    // Where the function reads an argument buffer's texture through a sampler, samples, gathers or
+    // reads one as a `float` sampled image, or reaches an argument buffer's texture buffer held as
+    // words, the word's low bits, which the heap accesses mask off.
+    let extended = cx.plan.families.access.heap_extended;
+    let border = cx.plan.families.access.heap_border || extended;
     let h = match border || cx.plan.families.texture.words.heap {
         true => {
             use crate::lower::texture::{HANDLE_WORD, HANDLE_WORD_SHIFT};
@@ -1286,6 +1295,26 @@ fn emit_identity_handle(
                 }
             };
             fb.binary(BinOp::BitwiseOr, h, carried)?
+        }
+        false => h,
+    };
+    // Where the function maps an argument buffer's extended-range texture's codes, whether the
+    // word names such a format, and `RGB10A8_2P_XR10`'s plane mark beside it
+    // (`lower::texture::extended_unorm::handle_marks`).
+    let h = match extended {
+        true => {
+            use crate::metal::resource_word::TextureWord;
+            let word = fb.composite_extract(id, &[1])?;
+            let shift = k32(fb, TextureWord::PIXEL_FORMAT_SHIFT)?;
+            let format = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
+            let marks = crate::lower::texture::extended_unorm::handle_marks(fb, format)?;
+            let h = fb.binary(BinOp::BitwiseOr, h, marks)?;
+            // And, under `LoweringInputs::chroma_handles`, a 4:2:2 texture's marks in place of
+            // the word's low bits (`lower::texture::chroma`), and under
+            // `LoweringInputs::two_plane_handles` a texture held as its planes' marks, range and
+            // matrix (`lower::texture::planes`).
+            let h = crate::lower::texture::chroma::marked(cx, fb, word, h)?;
+            crate::lower::texture::planes::marked(cx, fb, word, h)?
         }
         false => h,
     };

@@ -80,10 +80,8 @@ impl Case {
                 continue;
             };
             let class = class(&p, self.buffer);
-            // A read takes the border texels from the texture's resource ID's word, with no fact,
-            // through a constexpr sampler and a runtime one alike.
-            let fact = RuntimeFact::BorderTexels { slot: TEXTURE };
-            assert!(!plan.facts.contains(&fact), "{stem}: {}", self.entry);
+            // A read takes the border texels from the texture's resource ID's word, through a
+            // constexpr sampler and a runtime one alike.
             for (bits, alpha, texture) in formats {
                 let img = image(self.texel, self.shape, robust(class, alpha));
                 let p_rows: Vec<[u32; 4]> = self.rows.iter().map(|(r, _)| *r).collect();
@@ -92,17 +90,13 @@ impl Case {
                 if let Some(w) = self.word {
                     ids.insert(SAMPLER, identity_harness::resource_id(0, w));
                 }
-                let mut res = resources(
+                let res = resources(
                     &plan,
                     &p_rows,
                     self.rows.len() * self.out.len(),
                     self.shape.2,
                     &ids,
                 );
-                res.spec
-                    .insert(SpecKey::OutOfBoundsAlpha(TEXTURE), u64::from(alpha != 0));
-                res.spec
-                    .insert(SpecKey::BorderTexels(TEXTURE), u64::from(bits));
                 let images = bound(&plan, &img);
                 let (bufs, _) = run_both(&m, &res, &images, self.rows.len() as u32, &stem);
                 let want: Vec<u8> = self
@@ -697,6 +691,53 @@ fn a_clamp_to_edge_read_clamps_its_coordinate_into_the_texture() {
         ],
     };
     assert_eq!(buffer.check(&bc), [Class::Shader]);
+}
+
+/// Metal 4.1's `sparse_read(sampler s, ...)` through a clamp-to-edge sampler
+/// ([`SPARSE_EDGE_READS`]'s `sparse_edge`, its status word observed) reads the texel the same read
+/// with its status word unused (`edge_plain`) reads, and its residency is resident at every row:
+/// inside the texture, outside it, and at a level past its last, where the texel is zero in every
+/// lane. That is the constant resident word (`lower::texture`'s status words), as the M3 Max answers
+/// over a texture that is not sparse (the conformance case `sparse-read-through`).
+#[test]
+fn a_sparse_read_through_a_clamp_to_edge_sampler_reads_its_texel_resident() {
+    let Some(bc) = assemble_text("sparse_edge_reads", SPARSE_EDGE_READS) else {
+        return;
+    };
+    let rows = vec![
+        ([1, 2, 0, 0], at(0, [1, 2, 0])),
+        ([int(-1), 2, 0, 0], at(0, [0, 2, 0])),
+        ([5, int(-3), 0, 0], at(0, [3, 0, 0])),
+        ([int(i32::MIN), 7, 0, 0], at(0, [0, 3, 0])),
+        ([5, 5, 1, 0], at(0, [3, 3, 0])),
+        ([0, 0, 2, 0], Want::Zero),
+        ([1, 1, MAX, 0], Want::Zero),
+    ];
+    for (entry, out) in [("sparse_edge", Out::ResidentOne), ("edge_plain", Out::Vec4)] {
+        let case = Case {
+            entry,
+            texel: Texel::Float,
+            shape: PLANE,
+            buffer: false,
+            out,
+            word: None,
+            rows: rows.clone(),
+        };
+        assert_eq!(case.check(&bc), ALL, "{entry}");
+    }
+    // It links and passes `spirv-val` where it translates.
+    let mut validated = 0;
+    for (stem, p) in profiles() {
+        match compile(&bc, "sparse_edge", &p) {
+            Ok(a) => {
+                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: sparse_edge: {e}"));
+                validated += 1;
+            }
+            Err(Error::NeedsInput(_)) => {}
+            Err(e) => panic!("{stem}: sparse_edge: {e}"),
+        }
+    }
+    assert!(validated > 0);
 }
 
 /// Every read through a sampler translates, links and passes `spirv-val` where it translates:

@@ -152,6 +152,7 @@ fn entry(module: Module, func: FuncId, roles: Vec<ParamRole>) -> Entry {
             outputs: Vec::new(),
             name: DiagName::new("k"),
             user_annotation: None,
+            mismatched_component_counts: false,
         },
         absent_handles: Vec::new(),
         structs: Vec::new(),
@@ -170,7 +171,6 @@ fn entry(module: Module, func: FuncId, roles: Vec<ParamRole>) -> Entry {
         lockstep: Default::default(),
         call_stack: None,
         unmeasured_speculation: false,
-        open_cl_1d_images: Default::default(),
         module,
     }
 }
@@ -188,6 +188,7 @@ fn load(fb: &mut FunctionBuilder<'_>, ty: TypeId, ptr: Value) -> Value {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     )
 }

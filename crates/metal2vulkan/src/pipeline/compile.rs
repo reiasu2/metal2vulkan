@@ -60,7 +60,7 @@ use crate::pipeline::descriptor::{
 };
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{SlotInterface, StageInterface};
-use crate::pipeline::sym::{SlotClass, SlotRef, Stage, VaryingKey};
+use crate::pipeline::sym::{SlotClass, VaryingKey};
 use crate::reflection;
 use crate::spirv::ir::TypedModule;
 
@@ -94,12 +94,16 @@ pub enum InputsFrom<'a> {
     /// and whether the pipeline state is made for indirect command buffers
     /// (`supportIndirectCommandBuffers`): a vertex function then pulls every attribute it reads
     /// and tests its command against the execution range (`LoweringInputs::indirect_range`).
+    /// Last, the varyings the pipeline's fragment function reads wider than the entry writes them
+    /// ([`widened_varyings`], `LoweringInputs::widened_varyings`); [`NO_WIDENED_VARYINGS`] for
+    /// none.
     Vertex(
         Option<&'a VertexDescriptor>,
         &'a VariantKey,
         u32,
         bool,
         bool,
+        &'a BTreeMap<VaryingKey, u8>,
     ),
     /// The fragment stage of this render pipeline under a variant key: the key's fragment-stage
     /// inputs, the attachments among the pipeline's color attachments that the specialized entry
@@ -132,6 +136,10 @@ pub enum InputsFrom<'a> {
 /// ([`InputsFrom::Fragment`]). Also no varying written the same at every vertex of a primitive:
 /// a mesh render pipeline's.
 pub(crate) static NO_PRIMITIVE_VARYINGS: BTreeSet<VaryingKey> = BTreeSet::new();
+
+/// No varying widened: a vertex stage's whose fragment function reads none wider
+/// ([`InputsFrom::Vertex`]).
+pub(crate) static NO_WIDENED_VARYINGS: BTreeMap<VaryingKey, u8> = BTreeMap::new();
 
 /// The pipeline state a fragment stage compiles under ([`InputsFrom::Fragment`]): its render
 /// pipeline's, or its mesh render pipeline's, which has no call stack depth of its own (Metal's
@@ -229,19 +237,6 @@ impl<'a> InputsFrom<'a> {
         match self {
             InputsFrom::Given(i) => i.open_cl_mode,
             InputsFrom::Vertex(..) | InputsFrom::Fragment(..) => false,
-        }
-    }
-
-    /// The kernel's texture slots of OpenCL mode's 1D images bound to a 1D texture
-    /// (`LoweringInputs::open_cl_lines`): the given inputs'; a render pipeline's stage has none.
-    fn open_cl_lines(&self) -> &'a BTreeSet<SlotRef> {
-        static NONE: BTreeSet<SlotRef> = BTreeSet::new();
-        match self {
-            InputsFrom::Given(i) => {
-                let given: &'a LowerInputs = i;
-                &given.open_cl_lines
-            }
-            InputsFrom::Vertex(..) | InputsFrom::Fragment(..) => &NONE,
         }
     }
 }
@@ -589,7 +584,7 @@ pub fn stage_inputs(
     m: &mut Meter,
 ) -> Result<StageInputs, Error> {
     guarded(|| {
-        let open_cl = (inputs.open_cl_mode(), inputs.open_cl_lines());
+        let open_cl = inputs.open_cl_mode();
         let specialized = entries.specialized(fd, inputs.call_stack_depth(), open_cl, m)?;
         color_inputs_attached(&specialized.spec, inputs)?;
         let spec = &specialized.spec;
@@ -712,9 +707,8 @@ fn bound_entry<'a>(
             "the entry's function is not in its module",
         ))
     })?;
-    // The reflection states each 1D image as the 2D texture Apple's OpenCL binds for it, whatever
-    // a variant binds.
-    let (ep, _) = air::canon::opencl::entry(ep.clone(), first, &BTreeSet::new())?;
+    // The reflection states each 1D image as the 2D texture Apple's OpenCL binds for it.
+    let ep = air::canon::opencl::entry(ep.clone(), first)?;
     Ok(std::borrow::Cow::Owned(ep))
 }
 
@@ -1005,8 +999,6 @@ struct StageEntry {
     depth: u32,
     /// Specialized as the kernel of a compute pipeline of OpenCL mode.
     open_cl_mode: bool,
-    /// With it, the slots of its 1D images bound to a 1D texture (`LoweringInputs::open_cl_lines`).
-    open_cl_lines: BTreeSet<SlotRef>,
     /// What specializing it charged, which every ask that finds it is charged; the byte bound
     /// counts the bytes it holds.
     spent: Spent,
@@ -1149,9 +1141,8 @@ impl StageEntries {
     }
 
     /// The entry of stage `fd`, its calls nesting `depth` deep through visible functions (0 is
-    /// taken as 1, Metal's default), as the kernel of a pipeline of OpenCL mode where `open_cl`
-    /// says so, its 1D images bound to a 1D texture at the slots it names, specialized as a
-    /// compile specializes it before lowering
+    /// taken as 1, Metal's default), as the kernel of a pipeline of OpenCL mode where
+    /// `open_cl_mode` says so, specialized as a compile specializes it before lowering
     /// (its constants bound, its linked functions resolved, its calls inlined, SCCP run), with
     /// what a compile takes beside it (The AIR hash, the entry name, what its code read before, so
     /// a compile of the stage reads it too, [`specialize_one`]): the one made before, charged to
@@ -1161,15 +1152,14 @@ impl StageEntries {
         &self,
         fd: &FunctionDescriptor,
         depth: u32,
-        (open_cl_mode, open_cl_lines): (bool, &BTreeSet<SlotRef>),
+        open_cl_mode: bool,
         m: &mut Meter,
     ) -> Result<Arc<Specialized>, Error> {
         let depth = depth.max(1);
         // The library's table states it without decoding (`Function::info`).
         let air_hash = fd.function.info().air_hash;
         let lock = || self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let open_cl = (open_cl_mode, open_cl_lines);
-        let found = lock().take(&air_hash, fd, depth, open_cl);
+        let found = lock().take(&air_hash, fd, depth, open_cl_mode);
         if let Some((specialized, spent)) = found {
             m.spend(spent)?;
             return Ok(specialized);
@@ -1177,7 +1167,6 @@ impl StageEntries {
         let mut inputs = LowerInputs::new();
         inputs.max_call_stack_depth = call_stack_input(depth);
         inputs.open_cl_mode = open_cl_mode;
-        inputs.open_cl_lines = open_cl_lines.clone();
         let (specialized, spent) = m.measured(|m| {
             with_request_shared(
                 &fd.function,
@@ -1192,7 +1181,7 @@ impl StageEntries {
         let mut kept = lock();
         // Another caller may have specialized the same stage meanwhile: its entry is this one, so
         // the two share one.
-        if let Some((theirs, _)) = kept.take(&air_hash, fd, depth, open_cl) {
+        if let Some((theirs, _)) = kept.take(&air_hash, fd, depth, open_cl_mode) {
             return Ok(theirs);
         }
         kept.made += 1;
@@ -1202,7 +1191,6 @@ impl StageEntries {
             function: fd.clone(),
             depth,
             open_cl_mode,
-            open_cl_lines: inputs.open_cl_lines,
             spent,
             specialized: Arc::clone(&specialized),
             ordered: None,
@@ -1221,7 +1209,7 @@ impl StageEntries {
         &self,
         fd: &FunctionDescriptor,
         depth: u32,
-        open_cl: (bool, &BTreeSet<SlotRef>),
+        open_cl: bool,
         m: &mut Meter,
     ) -> Result<Arc<Specialized>, Error> {
         let depth = depth.max(1);
@@ -1268,7 +1256,7 @@ impl Kept {
         air_hash: &Hash256,
         fd: &FunctionDescriptor,
         depth: u32,
-        open_cl: (bool, &BTreeSet<SlotRef>),
+        open_cl: bool,
     ) -> Option<(Arc<Specialized>, Spent)> {
         let entry = self.used(air_hash, fd, depth, open_cl)?;
         let found = (Arc::clone(&entry.specialized), entry.spent);
@@ -1284,12 +1272,11 @@ impl Kept {
         air_hash: &Hash256,
         fd: &FunctionDescriptor,
         depth: u32,
-        (open_cl_mode, open_cl_lines): (bool, &BTreeSet<SlotRef>),
+        open_cl_mode: bool,
     ) -> Option<&mut StageEntry> {
         let at = self.entries.iter().position(|e| {
             e.depth == depth
                 && e.open_cl_mode == open_cl_mode
-                && e.open_cl_lines == *open_cl_lines
                 && e.air_hash == *air_hash
                 && e.function == *fd
         })?;
@@ -1306,7 +1293,7 @@ impl Kept {
         air_hash: &Hash256,
         fd: &FunctionDescriptor,
         depth: u32,
-        open_cl: (bool, &BTreeSet<SlotRef>),
+        open_cl: bool,
     ) -> Option<(Arc<Specialized>, Spent, Spent)> {
         let entry = self.used(air_hash, fd, depth, open_cl)?;
         let order = entry.ordered.as_ref()?;
@@ -1324,7 +1311,7 @@ impl Kept {
         air_hash: &Hash256,
         fd: &FunctionDescriptor,
         depth: u32,
-        open_cl: (bool, &BTreeSet<SlotRef>),
+        open_cl: bool,
         (spent, ordered): (Spent, Arc<Specialized>),
     ) {
         let Some(entry) = self.used(air_hash, fd, depth, open_cl) else {
@@ -1402,7 +1389,7 @@ pub(crate) fn stage_entry<T>(
 ) -> Result<T, Error> {
     guarded(|| {
         // A render or mesh pipeline's stage, never a kernel of OpenCL mode.
-        let specialized = entries.specialized(fd, depth, (false, &BTreeSet::new()), m)?;
+        let specialized = entries.specialized(fd, depth, false, m)?;
         f(&specialized.spec, m)
     })
 }
@@ -1641,7 +1628,7 @@ pub(crate) fn reads_primitive_id_varying(
     use crate::pipeline::descriptor::StageSource;
     Ok(match fragment {
         Some(StageSource::Function(fd)) => entries
-            .specialized(fd, depth, (false, &BTreeSet::new()), m)?
+            .specialized(fd, depth, false, m)?
             .spec
             .ep
             .params
@@ -1662,6 +1649,90 @@ pub(crate) fn reads_primitive_id_varying(
         }
         None => false,
     })
+}
+
+/// A user varying's AIR scalar type and lane count: a scalar's own, or a vector's element and
+/// length.
+type VaryingShape = (air::ir::Type, u32);
+
+/// The shape of type `ty` of `spec`'s module ([`VaryingShape`]); `None` for a type that is no
+/// scalar or vector.
+fn varying_shape(spec: &air::Entry, ty: air::ir::TypeId) -> Option<VaryingShape> {
+    let types = spec.module.types();
+    match types.get(ty)? {
+        air::ir::Type::Vector { elem, len } => Some((types.get(*elem)?.clone(), *len)),
+        t @ (air::ir::Type::Int(_)
+        | air::ir::Type::Half
+        | air::ir::Type::BFloat
+        | air::ir::Type::Float
+        | air::ir::Type::Double) => Some((t.clone(), 1)),
+        _ => None,
+    }
+}
+
+/// The user varyings vertex function `spec` writes, by key, with their shapes.
+fn written_shapes(spec: &air::Entry) -> BTreeMap<VaryingKey, VaryingShape> {
+    let types = spec.module.types();
+    let ret = match spec.module.func(spec.func).and_then(|f| types.get(f.ty)) {
+        Some(air::ir::Type::Function { ret, .. }) => *ret,
+        _ => return BTreeMap::new(),
+    };
+    let fields: &[air::ir::TypeId] = match types.get(ret) {
+        Some(air::ir::Type::Struct { fields, .. }) => fields,
+        _ => std::slice::from_ref(&ret),
+    };
+    (spec.ep.outputs.iter())
+        .filter_map(|o| match &o.role {
+            OutputRole::VertexOutput(k) => {
+                let ty = *fields.get(o.field as usize)?;
+                Some((VaryingKey::user(&k.0), varying_shape(spec, ty)?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The user varyings fragment function `spec` reads, by key, with their shapes.
+fn read_shapes(spec: &air::Entry) -> BTreeMap<VaryingKey, VaryingShape> {
+    let types = spec.module.types();
+    let params: &[air::ir::TypeId] = match spec.module.func(spec.func).and_then(|f| types.get(f.ty))
+    {
+        Some(air::ir::Type::Function { params, .. }) => params,
+        _ => &[],
+    };
+    (spec.ep.params.iter())
+        .filter_map(|p| match &p.role {
+            ParamRole::FragmentInput(v) => {
+                let ty = *params.get(p.param as usize)?;
+                Some((VaryingKey::user(&v.key.0), varying_shape(spec, ty)?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The varyings vertex function `vertex` writes at fewer lanes than fragment function `fragment`
+/// reads them, of the same scalar type, each with the lanes `fragment` reads
+/// (`LoweringInputs::widened_varyings`): decided from the two entries' types alone, and only
+/// where `vertex`'s module states `agx.allow_mismatched_component_counts` as 1, under which Metal
+/// makes that pipeline (measured). Empty for any other pair.
+pub(crate) fn widened_varyings(
+    vertex: &air::Entry,
+    fragment: &air::Entry,
+) -> BTreeMap<VaryingKey, u8> {
+    if !vertex.ep.mismatched_component_counts {
+        return BTreeMap::new();
+    }
+    let reads = read_shapes(fragment);
+    written_shapes(vertex)
+        .into_iter()
+        .filter_map(|(key, (elem, lanes))| match reads.get(&key) {
+            Some((read, n)) if *read == elem && *n > lanes => {
+                Some((key, u8::try_from(*n).ok().filter(|&n| n <= 4)?))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Run `g` on the compile request of function `f`. A visible function is not a stage: it is
@@ -2169,7 +2240,6 @@ pub(crate) fn spec_request(
         constants: constant_values(&decoded.abi, consts)?,
         call_stack_depth: 1,
         open_cl_mode: false,
-        open_cl_lines: BTreeSet::new(),
     })
 }
 
@@ -2271,7 +2341,7 @@ pub(crate) fn kernel_inputs_read(
             return Ok(inputs.clone());
         };
         let depth = inputs.max_call_stack_depth.unwrap_or(1);
-        let open_cl = (inputs.open_cl_mode, &inputs.open_cl_lines);
+        let open_cl = inputs.open_cl_mode;
         let specialized = entries.specialized(fd, depth, open_cl, m)?;
         let read = stage_in_attributes(&specialized.spec);
         let mut out = inputs.clone();
@@ -2421,8 +2491,17 @@ pub(crate) fn fragment_inputs(
         d.color_attachments,
         d.texture_write_rounding_mode,
     );
+    out.extended_unorm_colors =
+        crate::pipeline::color_writes::extended_unorm_colors(d.color_attachments);
     out.word_colors =
         crate::pipeline::color_writes::word_colors(d.color_attachments, d.alpha_to_coverage, p);
+    if v.input_attachments {
+        out.input_attachments = crate::pipeline::color_writes::input_attachments(
+            d.color_attachments,
+            d.alpha_to_coverage,
+            p,
+        );
+    }
     out.rotated_colors = crate::pipeline::color_writes::rotated_colors(d.color_attachments, p);
     out.alpha_in_red_colors =
         crate::pipeline::color_writes::alpha_in_red_colors(d.color_attachments, p);
@@ -2500,13 +2579,13 @@ fn instanced_attributes(
 /// The caller's inputs `i` for the specialized entry `spec`, its object payload kept only where it
 /// widens an object or mesh function's payload arena (`LoweringInputs::object_payload`): any other
 /// function, and one whose own arena holds it, compiles as without it. OpenCL mode is kept for a
-/// kernel alone (`LoweringInputs::open_cl_mode`).
+/// kernel alone (`LoweringInputs::open_cl_mode`). An object function is always folded
+/// (`LoweringInputs::folded_groups`): its draws run any object grid Metal runs in pieces within the
+/// task stage's limits (`bind::mesh_arguments`), its one grid form.
 fn given_inputs(spec: &air::Entry, i: &LowerInputs) -> LowerInputs {
     let mut out = i.clone();
+    out.folded_groups = i.folded_groups || matches!(spec.ep.stage, AbiStage::Object { .. });
     out.open_cl_mode = i.open_cl_mode && matches!(spec.ep.stage, AbiStage::Kernel { .. });
-    if !out.open_cl_mode {
-        out.open_cl_lines = BTreeSet::new();
-    }
     out.object_payload = i.object_payload.filter(|&bytes| {
         matches!(
             spec.ep.stage,
@@ -2527,7 +2606,7 @@ fn lower_inputs(
     match inputs {
         InputsFrom::Given(i) => Ok(given_inputs(spec, i)),
         // A post-tessellation vertex function pulls every attribute it reads.
-        InputsFrom::Vertex(desc, variant, depth, primitive_id, indirect)
+        InputsFrom::Vertex(desc, variant, depth, primitive_id, indirect, widened)
             if matches!(spec.ep.stage, AbiStage::Vertex { patch: Some(_) }) =>
         {
             let attributes = crate::lower::tessellation::attributes_read(spec);
@@ -2541,9 +2620,10 @@ fn lower_inputs(
             // A state made for indirect command buffers tests each evaluation's command against
             // the execution range, as a plain vertex function tests its vertex's.
             out.indirect_range = indirect;
+            out.widened_varyings = widened.clone();
             Ok(key::canonical_inputs(&out))
         }
-        InputsFrom::Vertex(desc, variant, depth, primitive_id, indirect) => {
+        InputsFrom::Vertex(desc, variant, depth, primitive_id, indirect, widened) => {
             let attributes = declared_attributes(spec);
             // The primitive ID's de-indexed form, the private list form and a state made for
             // indirect command buffers pull every attribute, whatever the caller's projection
@@ -2564,6 +2644,7 @@ fn lower_inputs(
             out.primitive_id_varying = primitive_id && primitive_id_varying_on(p);
             out.indirect_range = indirect;
             out.instanced_attributes = instanced_attributes(spec, &out, desc, m)?;
+            out.widened_varyings = widened.clone();
             Ok(key::canonical_inputs(&out))
         }
         InputsFrom::Fragment(d, variant, written, primitive, varyings, uniform) => {
@@ -2653,7 +2734,7 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
     // The creation's entry of this stage: the same request's, made by a check or key of the
     // creation, else made there now.
     if let Shared::Entry(entries, fd) = r.shared {
-        let open_cl = (r.inputs.open_cl_mode(), r.inputs.open_cl_lines());
+        let open_cl = r.inputs.open_cl_mode();
         let kept = entries.specialized(fd, r.inputs.call_stack_depth(), open_cl, m)?;
         return Ok(Specialized::clone(&kept));
     }
@@ -2666,11 +2747,6 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
     // pipeline's OpenCL mode.
     req.call_stack_depth = r.inputs.call_stack_depth();
     req.open_cl_mode = r.inputs.open_cl_mode();
-    // And a kernel's 1D images bound to a 1D texture, by texture index, which stay 1D.
-    req.open_cl_lines = (r.inputs.open_cl_lines().iter())
-        .filter(|s| s.stage == Stage::Kernel && s.class == SlotClass::Texture)
-        .map(|s| s.index)
-        .collect();
     // Only a module that declares function constants needs them; specialization selects the
     // entry the same way.
     let before = if reflection::specialization_decides_reads(&decoded.abi) {
@@ -2711,7 +2787,7 @@ fn decoded_module(r: &Request<'_>, m: &mut Meter) -> Result<air::Decoded, Error>
 /// read one ordered entry.
 fn ordered_entry(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, Error> {
     if let Shared::Entry(entries, fd) = r.shared {
-        let open_cl = (r.inputs.open_cl_mode(), r.inputs.open_cl_lines());
+        let open_cl = r.inputs.open_cl_mode();
         let depth = r.inputs.call_stack_depth();
         let kept = entries.ordered(fd, depth, open_cl, m)?;
         return Ok(Specialized::clone(&kept));
@@ -2958,6 +3034,7 @@ fn lower_bounded<K>(
             held,
         },
         entry_weight,
+        own_pixel,
     ) = stage_bound::emit(r, p, bounds, m)?;
     let function_tables = spec.function_tables.clone();
     let reaches_command_buffers = spec.may_encode_indirect_commands();
@@ -2987,9 +3064,9 @@ fn lower_bounded<K>(
     if writes_memory && plan.facts.contains(&RuntimeFact::StencilBitDraws) {
         return Err(crate::lower::stage_io::stencil_export_refused());
     }
-    // A fragment function's texture slots read only at the fragment's own pixel.
-    let own_pixel_textures =
-        crate::spirv::requirements::own_pixel_textures(&module, &plan.push.fields, m)?;
+    // A fragment function's texture slots read only at the fragment's own pixel, as the module
+    // emitted without in-place reads proved them (`stage_bound::emit`).
+    let own_pixel_textures = own_pixel.unwrap_or_default();
     // A `half` rounded through `OpQuantizeToF16` (`QuantizeForm::Device`): the module records the
     // native note on every profile, a result below the smallest normal half the device's.
     let mut precision = plan.precision.clone();
@@ -3080,10 +3157,8 @@ fn lower_bounded<K>(
         ..crate::spirv::verify::verify(&module, p, m)?
     };
     let kept = keep(&module);
-    let mut symbols =
+    let symbols =
         crate::pipeline::link::contract::stage_symbols(&module, &plan.families.stage_io.interface)?;
-    // The bits of each specialization constant the module never reads.
-    crate::spirv::spec_bits::mark_unread(&module, &mut symbols.spec, m)?;
     // The serializer's id tables live while it writes.
     let ids = crate::spirv::serialize::id_table_bytes(&module);
     m.charge(ids)?;
@@ -3330,6 +3405,9 @@ fn stage_interface(
         unbound_storage_textures: unbound.storage_textures,
         numbered_samplers,
         own_pixel_textures,
+        in_place_colors: (plan.families.fragment.in_place_colors.keys().copied()).collect(),
+        in_place_textures: (plan.families.texture.in_place.keys().copied()).collect(),
         private_bytes: plan.private_bytes,
+        handle_float_images: plan.families.access.heap_extended,
     }
 }

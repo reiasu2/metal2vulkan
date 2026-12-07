@@ -136,6 +136,7 @@ fn entry(
             outputs: Vec::new(),
             name: DiagName::new("k"),
             user_annotation: None,
+            mismatched_component_counts: false,
         },
         absent_handles: Vec::new(),
         structs,
@@ -154,7 +155,6 @@ fn entry(
         lockstep: Default::default(),
         call_stack: None,
         unmeasured_speculation: false,
-        open_cl_1d_images: Default::default(),
         module,
     }
 }
@@ -172,6 +172,7 @@ fn load(fb: &mut FunctionBuilder<'_>, ty: TypeId, ptr: Value) -> Value {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     )
 }
@@ -740,7 +741,6 @@ fn pooled_cells(stem: &str) -> Option<Entry> {
     let req = crate::air::SpecRequest {
         call_stack_depth: 1,
         open_cl_mode: false,
-        open_cl_lines: Default::default(),
         entry: stem.to_owned(),
         constants: Default::default(),
     };
@@ -1384,6 +1384,7 @@ fn an_argument_buffer_texture_member_seeds_a_dynamic_handle() {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         let _ = fb.push(ptr, InstKind::Freeze(t));
@@ -1612,7 +1613,6 @@ fn every_public_fixture_analyzes_without_an_internal_error() {
             let req = crate::air::SpecRequest {
                 call_stack_depth: 1,
                 open_cl_mode: false,
-                open_cl_lines: Default::default(),
                 entry: name.clone(),
                 constants: Default::default(),
             };
@@ -1659,7 +1659,6 @@ fn hand_checked_fixtures() {
         let req = crate::air::SpecRequest {
             call_stack_depth: 1,
             open_cl_mode: false,
-            open_cl_lines: Default::default(),
             entry: stem.to_owned(),
             constants: Default::default(),
         };
@@ -1732,6 +1731,7 @@ fn a_texture_array_parameter_is_a_pointer_to_its_handles() {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         let _ = fb.push(tex, InstKind::Freeze(t));
@@ -1797,6 +1797,7 @@ fn a_handle_array_load_laid_out_before_its_gep_is_not_dynamic() {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         let _ = fb.push(tex, InstKind::Freeze(t));
@@ -2027,6 +2028,7 @@ fn heap_chain_kernel(n: usize) -> (Entry, Value) {
                     volatile: false,
                     atomic: None,
                     range: None,
+                    speculative: false,
                 },
             )
         };

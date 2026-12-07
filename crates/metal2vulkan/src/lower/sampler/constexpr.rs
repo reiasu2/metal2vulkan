@@ -11,10 +11,9 @@
 //! with a texel depends on the bound pixel format, which an immutable `VK_FILTER_CUBIC_EXT` sampler
 //! cannot follow (and no committed profile has `VK_EXT_filter_cubic`); a gather through a bicubic
 //! sampler ignores the filter, so the `VkSampler` of a bicubic sampler has nearest filters and its
-//! address modes. Pixel coordinates are a sampler property on the Vulkan side only where a binding
-//! reads them through the device's unnormalized sampler (`SamplerUse::unnormalized`, a linear
-//! sample's); elsewhere the shader hands a pixel coordinate over the texture's size to a normalized
-//! `VkSampler` (`lower::sampler`'s pixel coordinates).
+//! address modes. A constexpr sampler's `VkSampler` is normalized whatever its coordinates: the
+//! shader hands a pixel coordinate over the texture's size to it (`lower::sampler`'s pixel
+//! coordinates).
 
 use crate::air::abi::{
     AddressMode, BorderColor, CompareFunction, Coordinates, Filter, MipFilter, Reduction,
@@ -172,9 +171,10 @@ pub fn address_modes(words: [u64; 2]) -> Option<[SamplerAddressMode; 3]> {
     ])
 }
 
-/// The word of constexpr sampler `words` (`metal::sampler::SamplerWord`): the word a runtime
-/// sampler of the same state holds, of its `MTLSamplerDescriptor`.
-pub(crate) fn sampler_word(words: [u64; 2]) -> Result<crate::metal::sampler::SamplerWord, Error> {
+/// The runtime sampler word (`metal::sampler::SamplerWord`) of constexpr sampler words `words`:
+/// the word Metal's runtime descriptor of the same state would carry, which a 4:2:2 texture's
+/// decode reads as it reads a runtime sampler's (`super::chroma`).
+pub(super) fn word(words: [u64; 2]) -> Result<crate::metal::sampler::SamplerWord, Error> {
     Ok(crate::metal::sampler::SamplerWord::of(&descriptor(
         &state_of(words)?,
     )?))
@@ -240,11 +240,7 @@ pub fn constexpr_desc(
 ) -> Result<vk::SamplerDesc, Error> {
     let s = state_of(words)?;
     let mut desc = crate::metal::sampler::vk_sampler(&descriptor(&s)?, use_, profile)?;
-    // A sampler that reads texel coordinates reads level 0 by one filter: a bias selects nothing.
-    let bias = match use_.unnormalized {
-        true => 0.0,
-        false => s.lod_bias.to_f32(),
-    };
+    let bias = s.lod_bias.to_f32();
     if bias.is_nan() {
         return Err(Unsupported::not_representable(Feature::SamplerLodBias).into());
     }

@@ -50,7 +50,11 @@ them over this crate's items:
   the consumer's own objects, the device it made the resource on and the heap it placed it in;
   `heapOffset` is where the consumer's own placement put the resource, and `isAliasable` is what
   the consumer's own record of `makeAliasable` holds. A resource's `storageMode` is this crate's:
-  a texture's descriptor states it, and a buffer's is its block's class.
+  a texture's descriptor states it, and a buffer's is its block's class. A memoryless texture
+  takes none of its heap: plain Metal answers its `heapOffset` 0, wherever a placement heap was
+  asked to put it, past the heap's end too, its `isAliasable` NO in an automatic heap and YES in
+  a placement one, its `allocatedSize` 0, and leaves the heap's `usedSize` as it was (an Apple
+  M3 Max, macOS 27.0.1, probe `memoryless_load_heap.m` in the conformance crate).
 
 ## Instance and device
 
@@ -219,11 +223,13 @@ four histograms of each command buffer's stages, in 23 power-of-two buckets from
 2^22 us (about 4.19 s) or more, filled from the times the command buffer already reports: commit
 to scheduled (`commit_to_scheduled`, counted as it is scheduled), scheduled to GPU start, the GPU
 run, and GPU end to the host time its handlers begin (counted as it retires, for one that
-completes with GPU times), each beside its spans' sum in nanoseconds (`commit_to_scheduled_nanos`
-and the three like it); of scheduled to GPU start, the part under the GPU spans of other command
-buffers retired before it, the runtime's own included (`scheduled_to_gpu_start_behind_nanos`); GPU
-end to handlers split at the completion thread's six steps, for all and for those of 1,024 us or
-more (`gpu_end_to_handler_steps_nanos`, `gpu_end_to_handler_tail` and its steps); the clock
+completes with GPU times, but not one with nothing for the GPU whose submission is a Managed
+buffer's copy-in, which is the runtime's own GPU run), each beside its spans' sum in nanoseconds
+(`commit_to_scheduled_nanos` and the three like it); of scheduled to GPU start, the part under the
+GPU spans of other command buffers retired before it, the runtime's own included
+(`scheduled_to_gpu_start_behind_nanos`); GPU end to handlers split at the completion thread's six
+steps, for all and for those of 1,024 us or more (`gpu_end_to_handler_steps_nanos`,
+`gpu_end_to_handler_tail` and its steps); the clock
 calibrations and their calls' time (`calibrations`, `calibration_nanos`); the segments the submit thread held for an event's value that neither
 the host had set nor a submitted signal promised, by the length of each hold (`event_holds`, in
 the same buckets); the groups a queue held without room that went once a completion left room
@@ -254,7 +260,11 @@ for the bound ones and those that kept the set written last (`buffer_sets_writte
 multisample texture's samples, each the runtime's own draw or dispatch (`sample_copies`, Blit
 encoders below); the render pipeline states made whose fragment module interpolates an input at
 a sample (`sample_interpolating_states`), counted where a state's compiled content is made, once
-a content, from the translator's pipeline;
+a content, from the translator's pipeline; the executions of indirect command buffers' commands,
+each `execute_commands_in_buffer` or `execute_commands_in_buffer_with_range` call that answered
+`Ok` (`indirect_executions`), and the commands their ranges named, a range the CPU gives by its
+length and a range a buffer holds by the indirect command buffer's size, the most it runs
+(`indirect_execution_commands`), the same for a frame that executes the same ranges;
 `gauges()` are live counts per kind of resource, every one zero after teardown, and
 `handles_out`, 1 while a handle of the device is out (Teardown). They are relaxed atomics, always
 on. What an encoder's commands count arrives when the encoder ends.
@@ -558,6 +568,21 @@ left it. Vulkan reads an indirect dispatch's arguments only at a multiple of 4 o
 indexed draw's indices only at a multiple of their size; a dispatch or draw whose arguments or
 indices start at a byte that misses that multiple is refused (`Refusal::ArgumentPlace`, in the
 known gaps below).
+
+### Replaying a block's address
+
+A device address a guest holds outlives nothing on a Mac: Metal gives no way to ask for a
+buffer's `gpuAddress` again in a later process. Nor does rt: it takes no block of the pool again
+at its device address in a later process, and device creation does not enable Vulkan's
+`bufferDeviceAddressCaptureReplay` (the known gaps of memory blocks below say why).
+
+- `Device::wait_idle(timeout)` is the wait before a consumer reads its blocks out: true once
+  every command buffer committed is no longer in flight and every upload recorded has completed
+  on the GPU, waited on the runtime's own completion with nothing stopped; false where the
+  timeout passed first, a command buffer still held (on an event's value, or for room in its
+  queue) or running. It is refused in a scheduled handler, and in a completed handler or a
+  listener while work is in flight; it answers the loss on a lost device, and `Error::Quiesced`
+  after a quiesce.
 
 ### The consumer's mappings
 
@@ -889,7 +914,10 @@ wrote, are what the image holds after it (the save runs on the GPU after the sub
 queue touches. Metal's make touches no bytes, and a CPU write to a Shared buffer that no pending GPU
 command uses is defined; a save and write-back at a later submission would let one thread's commit
 revert another thread's write. The make waits for the GPU work already submitted, so it is refused
-in a scheduled handler, which runs on the submit thread (`Refusal::InScheduledHandler`). The two
+in a scheduled handler, which runs on the submit thread (`Refusal::InScheduledHandler`). Its wait
+for the batch returns only once the batch completed or the device is lost: a `vkWaitSemaphores` that
+fails for want of memory or with `VK_ERROR_UNKNOWN` leaves the batch pending, so the call is made
+again, and no write-back runs after the make returns, with an error or without. The two
 copies count in `Metrics::over_copies_host_memory_restore` (`OverCause::HostMemoryRestore`, a cause
 of their own, so that `over_copies_host_memory` counts a copied texture's copies at its uses alone),
 each of the bytes bound under the image (and in `over_copies`, `over_copies_imported` and
@@ -1219,14 +1247,16 @@ the descriptor's width and height, on a dedicated import of its handle, counted 
 as Direct3D 11 copies any texture of default usage; sampled for `D3D11_BIND_SHADER_RESOURCE`,
 rendered for `D3D11_BIND_RENDER_TARGET`, storage for `D3D11_BIND_UNORDERED_ACCESS`; each where
 the descriptor's format holds it and the import query
-(`vkGetPhysicalDeviceImageFormatProperties2`) offers it. Vulkan states no rule for an image over
+(`vkGetPhysicalDeviceImageFormatProperties2`) offers it: the handle importable and among the
+image's compatible handle types (`VUID-VkImageCreateInfo-pNext-00990`). Vulkan states no rule for an image over
 memory another API made with other parameters: its rule for an import of Vulkan's own export is
 the same image (`VUID-VkMemoryDedicatedAllocateInfo-image-01876`), and its memory aliasing
 promises a consistent reading to images of the same creation parameters. A texture whose uses
 ask more (`ShaderWrite` on a texture made without `D3D11_BIND_UNORDERED_ACCESS`) is
-`Gap::SurfaceUsage`. The one usage beside them is the attachment feedback loop's, which Direct3D
-11's description has no counterpart for: taken where the descriptor's texture is a render target
-a draw may read in its own pass. The image is mutable where it lists more than its own format, and
+`Gap::SurfaceUsage`. So the image never takes the attachment feedback loop's usage, which Direct3D
+11's description has no counterpart for: a draw that reads a plane as an attachment of its own
+pass reads it through a copy into the plane's shadow on every device, with the loop or without it
+(Known gaps of render encoders). The image is mutable where it lists more than its own format, and
 it lists at most two more, the two places it asks beyond the texture Direct3D 11 made: the
 descriptor's format where it differs (a chroma plane of `R16Uint` under an `RG8Unorm` texture, the
 same bytes per texel in Metal's same view class), and the descriptor's sRGB sibling, which a guest
@@ -1634,15 +1664,15 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   texture over any import), all 13,613 such copies (228.6 MiB) were of textures over imported
   memory, 1.05 copies and 16 KB a frame on average over 13,005 frames and 78 copies in the worst
   one; no texture over a block of the runtime's own was copied.
-- On the NVIDIA cards we measured in Thunderbolt enclosures, freeing host-visible memory takes
-  about 1.1 ms per MiB and holds any submit of the same process for its length; on an internal
-  NVIDIA card the same free takes about 0.5 ms per 16 MiB. rt frees one idle allocation at a time,
-  at its idle age, whatever the queues are doing. `Metrics::allocations_freed` counts the frees,
-  `Metrics::submissions_during_frees` the submit calls that met one of the block-maker thread's
-  frees, and `Metrics::submit_call_nanos_during_frees` their time.
-- NVIDIA's Linux driver holds a submit made while another thread is inside `vkAllocateMemory` or
-  `vkFreeMemory` until that call returns, device-local memory included, and calls made back to back
-  hold it through all of them. So as each of its allocations and frees returns, the block-maker
+- A driver may hold a submit of the process for the length of a free (the NVIDIA rows below). rt
+  frees one idle allocation at a time, at its idle age, whatever the queues are doing.
+  `Metrics::allocations_freed` counts the frees, `Metrics::submissions_during_frees` the submit
+  calls that met one of the block-maker thread's frees, and
+  `Metrics::submit_call_nanos_during_frees` their time.
+- On the NVIDIA cards measured (an RTX 3090 under NVIDIA's Linux driver 620.70.06, and an RTX 2080),
+  the driver holds a submit made while another thread is inside `vkAllocateMemory` or `vkFreeMemory`
+  until that call returns, device-local memory included, and calls made back to back hold it through
+  all of them. So as each of its allocations and frees returns, the block-maker
   thread marks the `vkQueueSubmit2` calls of rt's inside the driver then, and starts its next one
   only once all of them have returned; with none left inside it goes straight on, and what it made
   is handed on as its call returns. A submit waits out at most one of its calls, the one it met. Its
@@ -1758,24 +1788,69 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   except the 780M's first in a process. `Metrics::long_take_zero_writes` counts the zeroing of takes
   past the 16 MiB unit. The runtime does not use `VK_EXT_zero_initialize_device_memory`: under RADV
   (Mesa 26.2.6) an RX 7900 XTX's memory allocated with its flag read other processes' bytes.
+- rt takes no block of the pool again at its device address in a later process (Replaying a
+  block's address), and no allocation carries a capture-replay flag. A replay needs
+  `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` on every allocation a guest's buffer
+  lies in, and a texture over a buffer is a linear image bound over that buffer's memory. On an
+  RTX 2080 (NVIDIA 620.70.06), where a linear image and a buffer are bound over the same range of
+  memory allocated with that flag, and the range is written through the buffer, a copy out of the
+  image reads bytes other than the buffer holds. In a standalone Vulkan program (a 64x64
+  `R8G8B8A8_UNORM` linear image, row pitch 256, its range filled through a buffer that spans the
+  allocation) that happened in 27 of 9,600 iterations: the image's read held the fill only in bytes
+  64 to 127 of each 256-byte row of the pages it got wrong, while the buffer's read of the range
+  held it in every iteration. Without the flag it happened in none of 9,600, and with the flag but
+  no buffer bound over the image's range while the image lives, in none of 28,800. In whole runs
+  of the conformance replay on that card, the case fresh-texture-over-buffer-private read other
+  bytes in none of 6 with the device feature `bufferDeviceAddressCaptureReplay` enabled and no flag
+  on any allocation, in 4 of 6 with the memory's flag on every allocation of the pool, and in 4 of
+  6 with `VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` on their buffers as well. With the
+  flags the case also read other bytes on an RTX 3090 (NVIDIA 620.70.06), and not on an RTX 5080
+  (NVIDIA 615.71.09).
 
 ## Set 1 and index grants
 
 Shaders reach textures and samplers by index (`docs/RESOURCE-ID.md`). Every pipeline takes set 1,
 one descriptor set the device makes at creation, of seven arrays whose element `i` is the object
-whose `gpuResourceID` holds index `i`: 65,536 sampled textures (binding 0), 65,536 storage
-textures and then 65,536 level elements (binding 1), 8,000 samplers of each use, plain, depth comparison and integer texture
-(bindings 2, 3 and 4), and 65,536 uniform and 65,536 storage texel buffers, the texture buffers
-(bindings 5 and 6). A texture's index is the same element of both texture arrays: one with a
-storage view takes both, any other the sampled one alone, and its storage element stays null. A
-texture buffer's index is the same element of both texel-buffer arrays: the uniform one where
-shaders read it, the storage one where they write it, the other null; its texture elements stay
-null, as a texture's texel-buffer elements do. Every binding is partially bound, updated after bind and
-updated while unused elements are pending, so an object's element is written once, as it is
-made, with no lock, and never rewritten for layouts.
+whose `gpuResourceID` holds index `i`: 65,536 sampled textures and then 65,536 second elements
+(binding 0), 65,536 storage textures and then 65,536 level elements (binding 1), 8,000 samplers of
+each use, plain, depth comparison and integer texture (bindings 2, 3 and 4), and 65,536 uniform and
+65,536 storage texel buffers, the texture buffers (bindings 5 and 6). A texture's index is the same element of both
+texture arrays: one with a storage view takes both, any other the sampled one alone, and its storage
+element stays null. A texture buffer's index is the same element of both texel-buffer arrays: the
+uniform one where shaders read it, the storage one where they write it, the other null; its texture
+elements stay null, as a texture's texel-buffer elements do. Every binding is partially bound,
+updated after bind and updated while unused elements are pending, so an object's element is written
+once, as it is made, with no lock, and never rewritten for layouts.
 
-- Where the device reads attachments (Floor, Attachment reads), binding 0 holds 131,072
-  elements: element `i + 65,536` is texture `i`'s second element, which a draw pushes in place of
+Set 2 is the second-plane array, on a device whose update-after-bind limits hold it beside set 1
+(`DeviceProfile::second_planes`: 262,144 sampled images a stage and a set, with the per-stage
+resources and the descriptors in all pools that go with them; the floor holds 196,608): binding 0,
+65,536 sampled images whose element `i` is the second plane of texture `i` where Metal holds its
+format in two planes, a null descriptor elsewhere. The device makes its layout and no set of it.
+The first texture with a second plane makes its pool and its one set, every element null, which
+stay until the device drops (`Gauges::second_plane_sets`, 0 until then), so a device on which no
+such texture lives holds no descriptor of it, and only a pipeline whose functions read a second
+plane takes set 2 in its layout. Set 2's pool and set take, measured as their growth (the medians
+of three makes, `VK_EXT_memory_budget` heap usage for the device and the process's resident bytes
+for the host): on an RX 7900 XTX and a Radeon 780M (RADV, Mesa 26.2.6), 2,097,152 device bytes (32
+a descriptor) and no host growth; on an RX 550 (RADV, Mesa 26.2.6), 4,194,304 device bytes (64 a
+descriptor) and no host growth; on an RTX 3090 (NVIDIA 620.70.06), neither device bytes the budget
+counts nor host growth; on an Iris Xe (RPL-P, ANV, Mesa 26.2.6), no device bytes and 8,323,072
+host bytes; on llvmpipe (Mesa 26.2.6, LLVM 23.1.4), whose device memory is the host's and whose
+budget's heap usage is the whole system's, 4,194,304 host bytes. A device
+below those limits, or one that does not support set 2's layout, has no set 2 and makes no
+texture of a format held in two planes. A pipeline that reads set 2 is made with the device's
+second pipeline layout, sets 0, 1 and 2 under the one layout's push range, and a command buffer
+binds set 2 once at each bind point, before its first draw or dispatch of such a pipeline. Such a
+pipeline is a state's content lowered for the textures held in two planes it reaches
+(`LoweringInputs::two_plane_slots` and `two_plane_handles`), made at the first draw or dispatch
+that binds one at a slot its functions read, or, while one lives (`Gauges::two_plane_textures`),
+that may reach one through a handle (`Metrics::two_plane_contents`,
+`Metrics::two_plane_launches`); a function compiled outside the runtime that would read one is
+`Gap::TwoPlaneUse` of `CompiledFunction`.
+
+- Binding 0's elements 65,536 to 131,071 are second elements: element `i + 65,536` is texture
+  `i`'s second element, which a draw pushes in place of
   the texture's own index while it reads an attachment of its pass through the texture. Through
   the attachment feedback loop it is the texture's view in the feedback layout, written with
   element `i` for a texture whose image a pass may move there (a colour render target not in place
@@ -1884,7 +1959,7 @@ made, with no lock, and never rewritten for layouts.
   the usage. `TextureUsage` with no bits is Metal's unknown usage: shader read and write, render
   target and pixel-format view.
 - The image's usage is the descriptor's plus transfer source and destination, and, for a colour
-  render target where the device reads attachments, sampled, with the feedback usage where it has
+  render target, sampled, with the feedback usage where it has
   the attachment feedback loop (Render encoders). Its home layout is general where it has a storage
   element, shader-read-only where shaders only read it, and the attachment layout where only render
   passes use it. Its elements of set 1 are written before the call returns, with that layout, and
@@ -1900,7 +1975,10 @@ made, with no lock, and never rewritten for layouts.
   first): its sRGB sibling whatever its usage, as Metal views a texture as its sibling without
   `PixelFormatView` usage, and with that usage every uncompressed colour format of the same bytes
   a texel. A texture of no such format is not mutable. A view of another format takes the image's
-  usage that its format's features hold (`VkImageViewUsageCreateInfo`). A texture made for shader
+  usage that its format's features hold (`VkImageViewUsageCreateInfo`), and a pass's attachment
+  view of it the attachment usages of those, with, where the image has the feedback usage, the
+  feedback and sampled usages, which Vulkan asks of an attachment in the feedback layout
+  (`VUID-VkRenderingAttachmentInfo-imageView-10780`). A texture made for shader
   writes whose own format the device does not store, where a format it lists does (an 8-bit sRGB
   texture and its unorm sibling), takes the storage usage for those views
   (`VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`), where the device's image format query makes that image
@@ -1926,15 +2004,47 @@ made, with no lock, and never rewritten for layouts.
 - A format is made where the translator's format table maps it for the usage on the device
   (`vk_format`) to the format itself or to one whose view gives Metal's values (a swizzled or
   rotated view, alpha held in red, an RGBX format, a depth or stencil aspect of a combined
-  format), and the device's image format query takes the image. Elsewhere it is
-  `Gap::TextureFormat`: the shaders of the identity domains read a texture through its view alone,
-  so a format whose texels the shader converts (extended range, bfloat, YCbCr, decoded,
+  format), and the device's image format query takes the image. `BGR10_XR` and `BGRA10_XR` are
+  made in the UNORM format of their bits (`A2R10G10B10_UNORM_PACK32`, `R16G16B16A16_UNORM`) for
+  shader reads, whose codes every identity function's `float` sample, gather and read maps to
+  Metal's values where the texture's word names them, and for rendering: a fragment function
+  writes the codes Metal stores, a pass clears to them and resolves them, and a blend whose source
+  the function can correct is Vulkan's blend of the codes (docs/API.md). `RGB10A8_2P_XR10` is
+  rendered and read as `BGR10_XR`'s image, its two top bits zeros as Metal stores them, beside an
+  `R8_UNORM` alpha plane of its own, made for a 2D texture that shaders read or a pass renders, in
+  memory of the runtime's own (over a surface's two planes, a texture of its own, below) or, in a
+  heap, past the texture's image in the range the size and alignment
+  answer holds (`Device::heap_texture_size_and_align`), zeroed where the texture's image is. A pass
+  renders the plane as a colour attachment of its own past its last
+  (`metal::format::second_plane_attachments`, as the pipeline places it), loaded, stored and
+  cleared as its attachment is, the clear the alpha's byte, and a blend's alpha equation blends
+  there natively; a pass without such an attachment has none. Shaders read the plane through set
+  2 (below): a function the runtime lowers for the texture (`LoweringInputs::two_plane_slots`,
+  `two_plane_handles`) reads, samples and fetches its alpha from the plane, with the site's own
+  coordinate and operands, its byte over 255, and its red, green and blue as `BGR10_XR`'s; a
+  texture of the format is 2D, else `Gap::TextureFormat`, and one that shaders read is
+  unswizzled, else `Gap::TwoPlaneUse` of `TwoPlaneGap::Swizzle`. On a device whose format query
+  lacks that format for the usage the texture is `Gap::TextureFormat`, and one made for shader writes has no storage element (below). Elsewhere it is `Gap::TextureFormat`: the shaders of the
+  identity domains read a texture through its view alone, so another format whose texels the
+  shader converts (the
+  extended-range `_sRGB` formats, the two-plane one's among them, the padded 10-bit ones, bfloat, YCbCr, decoded,
   copies-only, 24-bit depth held as 32-bit float) is not made. Past the query's extent, layers or
   sample counts it is `Limit::TextureSize` or `Limit::TextureSamples`.
 - Refused as Metal refuses each descriptor (`Refusal::TextureZeroExtent`,
   `TextureExtentForType`, `TextureCubeNotSquare`, `TextureArrayLength`, `TextureLevelCount`,
-  `TextureSampleCount`, `TextureSwizzleWithWrites`). Memoryless storage
-  (`Gap::MemorylessTexture`) is not built. A texture buffer's descriptor is
+  `TextureSampleCount`, `TextureSwizzleWithWrites`). A texture of `Memoryless` storage is made
+  as a Private one is, an image in device memory of its own (Known gaps of textures), and in a
+  heap of either class it is such an image too, at any offset, past the heap's end included, in
+  the heap's use and aliasing nothing there, as plain Metal makes one taking none of its heap
+  (`MTLHeap.h` lets a heap of any mode make one; probe `memoryless_load_heap.m` in the
+  conformance crate). Metal fails a command buffer that blits it (a copy into or out of it, of any
+  size, and mipmaps of more than one level), that draws or dispatches a function using a texture
+  slot it is bound at, or whose encoder uses it as a resource: the call answers `Ok` and records
+  nothing, and the command buffer ends in `CommandBufferError::InvalidResource` (probes
+  `memoryless_uses.m`, `memoryless_more.m` and `memoryless_bind.m` in the conformance crate, an
+  Apple M3 Max, macOS 27.0.1). A render pass that resolves into it runs, resolving into its
+  image, and fails its command buffer the same way, as Metal's (the header of probe
+  `memoryless_late_store_action.m`). Metal makes no view of it (`Refusal::MemorylessView`). A texture buffer's descriptor is
   `Refusal::TextureBufferNotOverBuffer` at every make but `Buffer::new_texture` and the heap's
   (`Device::new_heap_texture`, `Device::new_heap_texture_for_views`), which make texture buffers
   (below). A cube array texture's image
@@ -2293,7 +2403,9 @@ made, with no lock, and never rewritten for layouts.
   stops them: an empty range of levels or slices, or one past the parent's
   (`Refusal::TextureViewRange`), a slice count the view's type does not take
   (`Refusal::TextureViewSlices`), and another pixel format of a texture made without
-  `PixelFormatView` usage (`Refusal::TextureViewFormat`). A view of another format of a texture
+  `PixelFormatView` usage (`Refusal::TextureViewFormat`). Every view of a texture of `Memoryless`
+  storage is `Refusal::MemorylessView`, as plain Metal answers nil for each (probe
+  `memoryless_uses.m`). A view of another format of a texture
   without `PixelFormatView` usage that the image's own Vulkan format holds, its component mapping
   alone another (an `A8Unorm` view of an `R8Unorm` texture, both `R8_UNORM`), which Metal's
   validation stops, is made, as plain Metal makes it; one that needs another Vulkan format stays
@@ -2362,12 +2474,191 @@ made, with no lock, and never rewritten for layouts.
 
 ### Known gaps of textures
 
-- A texture buffer with a swizzle other than each channel's own is `Gap::TextureBufferSwizzle`:
-  Metal applies it to the reads, and neither a buffer view nor a `gpuResourceID` carries one.
-- A view of a texture buffer (`newTextureViewWithPixelFormat:` and its kin) is `Gap::TextureView`
-  of `TextureViewKind::TextureBuffer`, and a blit copy of one is `Gap::TextureCopy` between
-  textures and `Gap::TextureBytes` with a buffer: no copy reads a buffer view, and none is built
-  as the buffer copy it would be.
+- A texture of `Memoryless` storage holds device memory, a Private texture's image, where
+  Metal's on an Apple GPU holds none: Metal keeps its contents in tile memory for its render
+  pass. No device the tests run on offers a lazily allocated memory type (lavapipe, the RX 550,
+  the RX 7900 XTX, the Radeon 780M, the Iris Xe and the RTX 3090), and the runtime ends and
+  begins a rendering again inside a render encoder, so the attachment is stored at every end of a
+  rendering, as every attachment is, and its contents last the whole encoder, as Metal's do. Each
+  memoryless texture alive holds its image's bytes. At 1920 x 1080, one sample and `RenderTarget`
+  usage, `RG16Float` and `BGRA8Unorm` take 7.9 MiB (lavapipe) to 8.5 MiB (the RX 7900 XTX),
+  `RGBA16Float` 15.8 MiB (lavapipe) to 16.9 MiB (the RTX 3090), and `Depth32Float_Stencil8`
+  10.7 MiB (the RX 550) to 16.9 MiB (the RTX 3090); at 3840 x 2160 about four times as much
+  (test `memoryless`, `every_device_holds_a_memoryless_texture_in_a_private_texture_s_bytes`).
+  A `Load` of one reads what it last held, where Metal's contents are undefined
+  (`MTLResource.h`: they do not persist) and an Apple M3 Max reads zeros, in a later render
+  encoder and in its first (probe `memoryless_load_heap.m`). A command buffer that uses one as
+  Metal fails it for (Textures above) runs the rest of its work: Metal documents nothing of what a
+  failed command buffer ran.
+- Every `float` or `half` sample, gather and read of a sampled colour image maps its lanes as
+  `BGR10_XR` and `BGRA10_XR` codes and selects the mapped lanes where its texture's word names one
+  of them (docs/API.md), with no branch: on a texture of any other format the read pays the map's
+  arithmetic and the select, and a read the device's robustness bounds pays its in-range test.
+  In the compute harness's GPU time, against the form that branched on the word, alternated in one
+  run (medians of 4 rounds' p50s), `sampling`, `constexpr_sampling` and `texture_read` took +0.3%,
+  +2.7% and +0.8% on an RX 7900 XTX (RADV, Mesa 26.2.6, Linux), +0.5%, +1.3% and -0.2% on an
+  Iris Xe (ANV, Mesa 26.2.6, Linux), and +0.1%, +0.8% and 0.0% on an RTX 3090 (NVIDIA 620.70.06,
+  Linux).
+  These were measured before a sample's difference `w - 384` was kept uncontracted, which costs
+  a device that would fuse it into the product before it one operation a sample.
+- A function with many `float` samples pays that map at each: one guest fragment function of 318
+  of them is first created, with every driver cache off, in 23 s on KosmicKrisp (Mesa 26.3.1, an
+  Apple M3 Max, macOS 27.0.1; two runs) and 9.2 s on ANV (Mesa 26.2.6, an Iris Xe, Linux), where
+  the same function without the map took 14 to 18 s and 4.0 s. Both are past
+  the 5 s creation ceiling the corpus tools check, as the function was without the map.
+- A sample of a `BGR10_XR` or `BGRA10_XR` texture past its edge through a sampler's
+  `ClampToBorderColor` or `ClampToZero` reads the device's border colour as a code (opaque white
+  as `1.2529`, `BGRA10_XR`'s `1.2549`; black as `-0.7529`) where Metal reads 0 or 1, and a linear
+  sample across the edge blends toward it. A sample of a `BGRA10_XR` texel whose fields'
+  low 6 bits, which Metal neither reads nor writes, hold ones (bytes a CPU copy or a blit wrote)
+  filters them in, within `63/64` of a code step (`1 / 510`) of Metal's.
+- A blended `BGR10_XR` or `BGRA10_XR` attachment blends its codes in the device's precision,
+  rounding to the field at every draw, where Metal's tile blends `half` values through the pass:
+  a channel stores Metal's code or one beside it a draw, and a `BGRA10_XR` field's six low bits
+  hold the fraction (`PrecisionNote::ExtendedRangeBlend`, docs/API.md). Where the blend's corrected
+  source term can leave the code range (an addition with a negative source; premultiplied
+  source-over with a source below `-0.7529` times its alpha), Vulkan clamps it, and a channel
+  stores a code up to 386 from Metal's (`PrecisionNote::ExtendedRangeBlendWindow`). Trigger: a
+  kept stream or a walk in which a pipeline carrying `ExtendedRangeBlendWindow` blends an
+  extended-range target and a picture differs from Metal's; the exact form, an ordered read of
+  the attachment where the device has the pixel interlock, then goes back to the planner. A blend
+  whose factors read the destination's colour, `BGRA10_XR`'s destination alpha, the blend colour
+  or a second output of the function's own, or a reverse subtraction, is refused
+  (`NotImplemented(Format)`); a blend whose destination factor reads the source's colour or alpha
+  reads it from a second output, which needs dual-source blending at attachment 0.
+- An `RGB10A8_2P_XR10` attachment's colour plane blends as `BGR10_XR`'s, reading the source's
+  alpha from the first output (Vulkan takes no dual-source factor past colour attachment 0), and
+  its alpha plane blends its byte in the device's precision, rounded at every draw
+  (`PrecisionNote::ExtendedRangeBlend`). Refused, at the attachment, on every device: a blend
+  whose colour terms read the destination alpha, which the other plane holds (a factor of it, or
+  the saturated source alpha), the source's colour as a destination factor, the destination or
+  blend colour, a second output, or a reverse subtraction (`NotImplemented(Format)` naming
+  `FormatCause::TwoPlaneBlend`); a pipeline of more than one raster sample
+  (`FormatCause::TwoPlaneSamples`: the alpha plane is an image of one sample, and Metal's
+  multisampled two-plane target is unmeasured); and one whose planes pass the device's
+  `maxColorAttachments` (`InterfaceComponents`, naming the limit). A view of such a texture in the
+  format reads and renders the texture's alpha plane of its own levels and slices, nothing copied;
+  one that shaders read or a pass renders in another format, or of a texture whose image holds no
+  alpha plane (a surface plane's), is `Gap::TextureView` of `SecondPlane`, as it would read one
+  plane of the two, and one that shaders read through a swizzle other than each channel from
+  itself is `Gap::TwoPlaneUse` of `Swizzle`, as such a texture's own is; an attachment of the
+  format whose texture holds no plane that renders is `Gap::RenderPass` of `SecondPlane`.
+  Trigger: a guest's walk or kept stream that meets one.
+- A fragment function's read (`[[color(n)]]`) of a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10`
+  attachment decodes the code the image holds, where Metal's tile holds the `half` each draw or
+  clear of the pass wrote and rounds it to a code only at the store: a function that reads and
+  rewrites the attachment many times in one pass rounds to a code at each draw, where Metal rounds
+  once at the store. After one draw or clear a channel reads within half a code (`1 / 1020`) of
+  Metal's, a NaN colour channel reads 0 where Metal reads `-0.7529`, and a negative zero reads
+  `+0`; a loaded code reads Metal's value (`PrecisionNote::ExtendedRangeFetch`, docs/API.md). A
+  read of an `RGB10A8_2P_XR10` attachment whose function may use the input's alpha lane reads it
+  from the attachment's alpha plane, within `1 / 510 + 2^-11` of Metal's (half a byte step and
+  the roundings to `half`), under the same note. On a device with the attachment
+  feedback loop, every `RGB10A8_2P_XR10` render target's alpha plane is at home in the feedback
+  layout, read or not, and its pass renders it there; RADV keeps an image in that layout
+  uncompressed (no DCC), so a pass that renders such a plane may cost more there than one in the
+  attachment layout. A device without the loop refuses that read at creation (needing
+  `VkFeature::AttachmentFeedbackLoopLayout`, at the attachment), and a draw whose plane the
+  device's image format query did not make in that layout is `Gap::Draw` of
+  `FetchedAttachment`. Trigger for the refusal: a guest's walk or kept stream on such a device
+  that meets it.
+- The runtime makes no texture of a padded 10-bit format (`R10Unorm_X6`, `RG10Unorm_X12`, their
+  `_sRGB` twins, `RGB10A2Unorm_sRGB`), a bfloat format or an extended-range `_sRGB` twin
+  (`BGR10_XR_sRGB`, `BGRA10_XR_sRGB`, `RGB10A8_2P_XR10_sRGB`) (`Gap::TextureFormat`, above), and
+  the translator refuses a fragment function's read (`[[color(n)]]`) of an attachment of one on
+  every device (`NotImplemented(Format)` naming `FormatCause::ExtendedRangeRead`). Metal's read of
+  the padded formats is measured (the conformance ledger's eleven `padded-fetch-*` rows), with no
+  lane until a guest meets it; Metal's read of the bfloat formats and the `_sRGB` twins is
+  unmeasured.
+- A single-sample colour render target of a format that has a word layout
+  (`metal::format::WordAttachment::layout`: `RGB9E5Float`, the packed 16-bit `B5G6R5Unorm`,
+  `A1BGR5Unorm`, `ABGR4Unorm`, `BGRA4Unorm` and `BGR5A1Unorm`, and the 8-bit sRGB `R8Unorm_sRGB`
+  and `RG8Unorm_sRGB`), on a device that samples the format's own Vulkan format, offers no colour
+  attachment of it and renders the word's unsigned integer format (`WordAttachment::of`), renders
+  through a view of its word. Its image is of the word's format (`R32_UINT`, `R16_UINT` or
+  `R8_UINT`, of the same compatibility class), which holds every usage the image takes, made with
+  `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and listing the texture's own format, whose views (sampled,
+  storage) take only the usage that format holds; a pass's attachment of it is a view of the word,
+  into which the translator's pipeline writes Metal's word and a `Clear` writes the word of
+  Metal's clear. Copies move its bytes, the two formats' texels being the same size. On such a
+  device every single-sample texture of the format whose usage has `RenderTarget` (Metal's
+  unknown usage among them) is made so, sampled or not, and the mutable flag's cost on its
+  sampled reads, against an image of its own format without the flag, is unmeasured. An `R8Unorm_sRGB` clear stores the 8-bit codes of the sRGB transfer of each channel in
+  `f64`, where Metal's clear encodes through its twelve-bit table: the two may store different
+  codes, unmeasured (`PrecisionNote::DeviceColorConversion`, which
+  `RenderPassDescriptor::precision_notes` announces for a pass that clears such a target). On such a device these stay refused, each by its typed cause:
+  - a multisampled texture of such a format, and so its resolve: `Gap::TextureFormat` (the
+    device's image of a format without the colour attachment feature takes one sample alone);
+  - `BlitCommandEncoder::generate_mipmaps` of such a target: `Gap::MipmapFilter`, as a blit
+    filters the image's own format, an unsigned integer one (no committed profile offers a blit
+    into a format it renders through its word either);
+  - an 8-bit sRGB texture on a device that does not sample its own Vulkan format, which holds it
+    in no other format (`R8G8_SRGB` on every NVIDIA venue and on the Iris Xe under ANV; `R8_SRGB`
+    and `R8G8_SRGB` on lavapipe and on the UHD 630 under Intel's Windows driver):
+    `Gap::TextureFormat` of `TextureFormatCause::FormatQuery`, and as `WordAttachment::of` then
+    serves it with no word, a render pipeline into it is the translator's refusal of the device's
+    lack of the format;
+  - an `R8Unorm_sRGB` view of an `R8Unorm` render target the device renders in its own format:
+    `Gap::TextureView` of `PixelFormat`, as its image lists no format its attachment would not
+    render (`Gap::TextureFormat` where the device holds no `R8_SRGB` image);
+  - a render pipeline that blends into a word attachment, but with factors one and zero, added,
+    writes some of its channels, or covers by its alpha at attachment 0: the translator's refusal
+    of the device's lack of the format (`Error::Translation`, `Unsupported` of `Format`);
+  - a fragment function's read (`[[color(n)]]`) of a word attachment: the translator's
+    `NotImplemented(Format)`;
+  - a shader write of such a texture where the device does not store its own format:
+    `Gap::StorageElement` (below); no storage view is made of the word;
+  - an imported, exported or surface plane of such a format that would render through its word,
+    which no plane's image lists: `Gap::TextureFormat`.
+  Trigger: a guest's walk or kept stream on such a device that meets one of them.
+- Every `float` or `half` sample, gather and read under the identity domains runs the
+  extended-range decode's test for `RGB10A8_2P_XR10`: four instructions at a texture slot, once a
+  binding in the function's first block, and five at each heap element's site. On a recorded
+  stream of 1,050 frames with no `RGB10A8_2P_XR10` texture or pipeline, its GPU time against the
+  same tree without it, alternated, two runs each: +0.31% on the Radeon 780M, -0.02% on the
+  RX 7900 XTX and +1.91% on the RTX 3090, whose two runs with the test lie 1.0% apart.
+- A copy between a buffer and an `RGB10A8_2P_XR10` texture moves its 4-byte colour words, laid out
+  as documented Metal lays a region's rows. Metal describes the format at 2 bytes a texel
+  (`Device::pixel_format_info`, and the rows of `Device::texture_level_info`), so a layout of
+  Metal's own takes an offset or a row stride of no whole word, or rows closer together than the
+  region's words are long, which then overlap: that layout is `Gap::TwoPlaneUse` of `TexelPitch`
+  (one Vulkan copy region takes no row stride below its width). Metal's own copies and
+  `replaceRegion:` of a Shared texture of the format, alone or in a heap, at a width that is no
+  multiple of 4 move other words than the region's, texels of the texture outside the region among
+  them (the conformance cases `two-plane-row-blits`, `two-plane-announced-row-blits` and
+  `two-plane-heap-blits`, an Apple M3 Max; docs/API.md, accepted differences); that is not
+  emulated, and the runtime's words are the region's as written. Trigger: a guest's walk or kept
+  stream that copies such a texture.
+- A dispatch or draw encoded while no texture with a second plane lives on the device
+  (`Gauges::two_plane_textures` 0) runs its functions' content lowered without the planes
+  (`LoweringInputs::two_plane_handles` off), so a texture of a two-plane YCbCr format held as its
+  planes or of `RGB10A8_2P_XR10`, made after that work was encoded and reached by it through a
+  handle (a heap's texture under `useHeap:`, its resource ID written into an argument buffer
+  before the commit), is read through its first plane alone, the image at its element of set 1,
+  as the device reads that image, where Metal reads both planes: an `RGB10A8_2P_XR10` texture's
+  alpha reads 1, its color plane's. Nothing past a set is indexed: that content's layout holds sets 0 and 1,
+  and the handle's element lies in set 1's arrays; the validation layer reports nothing
+  (`every_device_reads_a_two_plane_texture_made_after_its_dispatch_without_its_plane`). A texture
+  bound at a slot is bound when the work is encoded, so a slot meets no such edge. Trigger: a
+  guest's walk or kept stream that makes such a texture after encoding the work that reads it.
+- A texture buffer made with a swizzle, or a view of one made with one, whose swizzle changes its
+  format's read is `Gap::TextureBufferSwizzle`, which names the swizzle: Metal applies a texture
+  buffer's swizzle to every read, past its width included, a view's in place of its parent's, and
+  neither a buffer view nor a `gpuResourceID` carries one. A swizzle that leaves the read
+  unchanged is built on both, as the texture buffer's own read: each channel from itself, or from
+  a source that reads the same constant where the format lacks the channel
+  (`metal::format::swizzle_reads_unchanged`; for `R32Sint`, red from red, green and blue each
+  from zero, green or blue, alpha from one or alpha; for a format of four channels, the identity
+  alone). A swizzle that changes the read would take the shader's texture-buffer read applying
+  it, carried in the resource ID's word, at every such read on every device, or a second shader
+  form; neither is built.
+- A view of a texture buffer (`newTextureViewWithPixelFormat:` and its kin) of its own pixel
+  format as a texture buffer is a second texture buffer over the same bytes, in the form the
+  texture buffer holds them, with its own buffer view and index and nothing copied. One in
+  another pixel format or texture type is `Gap::TextureView` of `TextureViewKind::TextureBuffer`:
+  its texels are read through a buffer view of the texture buffer's own format, and another
+  format would be a buffer view over the same bytes in that format's own form (its own view or
+  words), which is not built.
 - A texture buffer's answer, a heap's size and alignment of one included, follows the format's
   texel-buffer features, so devices differ by that query, not by form: `BGRA4Unorm`
   (`A4R4G4B4_UNORM_PACK16`), which has no word layout, is one on the Iris Xe's ANV, whose buffer
@@ -2408,6 +2699,13 @@ made, with no lock, and never rewritten for layouts.
   view to take: the translator refuses, on a device that holds some format as words, a function
   that reads an sRGB texture buffer's codes or writes fewer than four lanes; MSL reaches
   neither.
+- A draw or dispatch whose function reaches a texture buffer through an argument buffer runs the
+  words twin where a texture buffer held as words lives on the device when the draw or dispatch is
+  recorded (`Gauges::word_texture_buffers`). On a device that holds some format as words, a texture
+  buffer held as words that is made after such a draw or dispatch is recorded and before it runs,
+  and that the draw or dispatch reaches through an argument buffer made resident by `use_heap` or
+  by a residency set, is accessed by the plain pipeline, which takes its `R32_UINT` view as the
+  format's own: the values it reads and writes are not Metal's.
 - `replace_region` and `get_bytes` of a texture without named bytes go through the staging region:
   a copy Metal does not make, counted in `Metrics::bytes_copied`.
 - A blit copy between textures of a compressed region of whole blocks that ends inside one
@@ -2723,13 +3021,91 @@ made, with no lock, and never rewritten for layouts.
 - A drawable's texture (see "Presenting") has no view of another pixel format
   (`Gap::TextureView`), and a draw that reads it as an attachment of its own pass is `Gap::Draw`
   of `AttachmentRead`: the swapchain's image lists no other format and has no feedback usage.
-- A texture of Metal's 4:2:2 chroma-pair formats, `GBGR422` and `BGRG422`, is
-  `Gap::TextureFormat` at every make and at `heap_texture_size_and_align`. Vulkan's 4:2:2 formats
-  (`G8B8G8R8_422_UNORM`, `B8G8R8G8_422_UNORM`) are viewed only through a sampler Y′CbCr
-  conversion, whose chroma reconstruction is the implementation's, so the translator's format
-  table holds these two as a decoded `RGBA8Unorm` twin, which is not a form the runtime makes (a
-  format held otherwise than through its view, above). The conformance cases `chroma_pairs` and
-  `heap-sizes-422` record the refusal on every venue (`known-gaps-rt.tsv`).
+- A texture of Metal's 4:2:2 chroma-pair formats, `GBGR422` and `BGRG422`, is held as its bytes,
+  an `R8G8_UNORM` image at its full width, since Vulkan's 4:2:2 formats (`G8B8G8R8_422_UNORM`,
+  `B8G8R8G8_422_UNORM`) are viewed only through a sampler Y′CbCr conversion, whose chroma
+  reconstruction is the implementation's. Only a function lowered for the texture reads its texels
+  as Metal's (`LoweringInputs::chroma_pairs`, `LoweringInputs::chroma_handles`): a draw or
+  dispatch that binds one at a texture slot its functions read, or that runs a function that may
+  reach a `float` colour texture through a handle while one lives on the device
+  (`Gauges::chroma_textures`), runs the state's content lowered for it. That content is made at
+  the first such draw or dispatch, a translation and its pipelines' compiles on the encoding thread
+  (`Metrics::chroma_contents`, within `Metrics::translations_at_encode`), kept in the device's map
+  of contents, and run by every such draw or dispatch (`Metrics::chroma_launches`); a state never
+  used with such a texture makes none, and its own module is the one it was. The content's make
+  is the translator's bounded lowering, as a state's is; on an RTX 3090 it took 4.7 ms.
+- The first draw or dispatch that binds a 4:2:2 texture at a state's slot makes that state's
+  content and waits for it, where Metal makes none. On a Radeon 780M (RADV, Mesa 26.2.6), with the
+  driver's shader cache empty and then warm, a fragment content that decodes 40 sample sites in
+  line took 251 to 256 ms cold and 0.4 ms warm to create, after a 94 to 97 ms translation, where
+  the state's own pipeline took 78 to 83 ms cold; one sample site took 4.0 ms cold and 0.1 ms
+  warm. A camera preview's first open on that card, with the driver's shader cache empty, held
+  its frames for about a second (989 ms at the 99th percentile): its content, whose fragment
+  decodes 41 sample sites in line, took 111 ms to translate and its pipeline 870 ms to create. A
+  second open in the same session waited for nothing, as the device keeps the content.
+- The content's read, nearest sample and gather of the texture are Metal's values exactly. A
+  decoded texel reads its own pair and the pair beside it, four fetches, and the two taps of a
+  footprint row share six, so a linear sample or a gather reads twelve texels where the device's
+  own access reads four, and a bicubic sample sixty-four. A sample through a constexpr sampler
+  holds its filter's decode alone; through any other sampler it holds the linear and the nearest
+  decode behind a branch on the sampler's filter, sixteen fetches. A linear sample through such a
+  sampler at each texel of a 1920 by 1080 frame took about 91 µs of an RTX 3090's time, 1.12 times
+  the 81 µs of the same kernel over an `RGBA8Unorm` texture of that size. Every tap is clamped to
+  the edge, whatever the sampler's address modes: Metal's `MTLPixelFormat.h` says of both formats
+  "When sampling, ClampToEdge is the only usable wrap mode". In a content lowered for handles,
+  each read, sample and gather through a handle tests whether its texture is such a texture; a
+  state whose functions reach textures through handles makes that content at its first draw or
+  dispatch while one lives on the device; in a consumer's session in which a camera preview opened,
+  0 such makes were seen. A linear or bicubic sample carries
+  `PrecisionNote::BicubicFilterArithmetic`, which the texture states as its static note
+  (`Texture::precision_note`). Shader-write and render-target usage, a swizzle, and a function
+  compiled outside the runtime that would read such a texture are `Gap::ChromaPairsUse`; a type
+  other than 2D, an odd width, more than one level and a view are `Refusal::ChromaPairs`, as Metal
+  refuses them. A copy between a buffer and such a texture of more than one row whose buffer rows
+  lie closer together than the region's rows are long, which Metal takes, is `Gap::ChromaPairsUse`
+  of `CloseRows`: one Vulkan copy region takes no row stride below its width, and one region a
+  row, each at its row's own buffer offset, would build it with no extra copy.
+- A texture of a two-plane YCbCr format held as its planes (`Buffer::new_ycbcr_texture`:
+  `YCBCR10_420_2P`, `RGB8_420_2P`, `RGB8_444_2P` and `YCBCR8_444_2P`) is two images over its
+  surface's bytes, its luma plane at its index's element of set 1 and its chroma plane at the same
+  element of set 2, each the image `Buffer::new_texture` makes of the plane's own format
+  (`R16Unorm` and `RG16Unorm`, or `R8Unorm` and `RG8Unorm`) at the plane's start and pitch: in
+  place where the device's linear image lies there, and otherwise that plane's counted copy
+  (`Metrics::over_copies`, of its cause). Only a function lowered for the texture reads its texels
+  as Metal's (`LoweringInputs::two_plane_slots`, `two_plane_handles`, made as the set 2 paragraph
+  above says): a read, a pixel fetch and a nearest sample are Metal's texel exactly, under each
+  format's own addressing; a linear sample is the device's sample of each plane converted or taken
+  as it is, under `PrecisionNote::PlaneSampleConversion`; a gather is Metal's texel at each of its
+  footprint's four texels, exactly; a bicubic sample is refused (`Feature::TwoPlaneBicubic`), as is,
+  by `Gap::YCbCrPlanes`, a device whose limits hold no set 2, shader-write and render-target usage,
+  a swizzle, a view and a copy of its bytes.
+- A texture of `RGB10A8_2P_XR10` over a `b3a8` surface's two planes (`Buffer::new_ycbcr_texture`)
+  is the format's own image over the first plane, its colour words, and an `R8Unorm` texture over
+  the second, its alpha bytes, whose view with its byte in every lane is the texture's element of
+  set 2. Each is the image `Buffer::new_texture` makes at its plane's start and pitch: in place
+  where the device's linear image lies there, and otherwise that plane's counted copy
+  (`Metrics::over_copies`, of its cause), an image of the runtime's that the submissions copy the
+  surface's bytes into and back, copies Metal does not make. A pass renders both planes as two
+  colour attachments. A device whose linear tiling renders neither `A2R10G10B10_UNORM_PACK32` nor
+  `R8_UNORM` (NVIDIA's 620.70.06 on the RTX 2080 and the RTX 3090, which offers only
+  `VK_NV_linear_color_attachment`'s linear rendering) copies both planes of a texture made with
+  `RenderTarget` usage for `LinearFeatures`: the RTX 2080 counted 10 copies for an 8 x 8 texture
+  that a kernel read, a pass cleared and a draw blended into, where the RX 7900 XTX lays both
+  planes in place and copies nothing. A view of such a texture that shaders read or a pass
+  renders is `Gap::TextureView` of `SecondPlane`, and `ShaderWrite` usage is
+  `Gap::TextureOverBuffer`.
+- A two-plane surface whose rows are not at the device's linear pitch is copied: the 3840 x 2160
+  `444f` surface of `YCBCR8_444_2P` a consumer's walk met, rows 4,096 and 8,192 bytes apart, is
+  copied for `Pitch` on every device measured (llvmpipe, RX 7900 XTX, Radeon 780M, RX 550,
+  RTX 3090, RTX 2080, Iris Xe, RTX 5080), whose linear images of those widths take rows of 3,840
+  and 7,680 bytes; the walk met one such texture. The 1024 x 1024 `420f` surfaces of `RGB8_420_2P`
+  (216 textures) and the 512 x 512 `444f` ones of `RGB8_444_2P` (39) it met lie in place on each of
+  those devices.
+- A clear of a depth attachment converts the clear depth to a fixed-point code by the device's
+  rounding, which Vulkan lets be either of the two codes nearest it ("Conversion From Floating-Point
+  to Normalized Fixed-Point"): KosmicKrisp (Mesa 26.3.1, on an Apple M3 Max) clears a `Depth16Unorm`
+  texture to 0.25 as code 16383, where rounding to nearest gives 16384. No static note covers a
+  clear's conversion.
 
 ## Sampler states
 
@@ -3087,8 +3463,10 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   result, out-of-memory included, ends the device; `Device::loss()` names the call and result,
   and, at the runtime's own `ERROR_DEVICE_LOST` on a device that lists `VK_EXT_device_fault`, the
   driver's fault report as given (`DeviceLoss::fault`), each address placed among the runtime's own
-  ranges (`DeviceFault::places`, under Fault reports), and the consumer places them among its own
-  blocks and buffers.
+  ranges (`DeviceFault::places`, under Fault reports), with each queue's last command buffers and
+  the pipeline states they set (`DeviceFault::recent`; on any device,
+  `Device::recent_command_buffers`), and the consumer places the addresses among its own blocks and
+  buffers.
 - Command buffers committed while an earlier one of their queue runs are reported complete
   together, at the last one's end, where Metal reports each at its own. Measured with the harness
   row `long_4cb` (four command buffers committed together, two runs in flight): on an RTX 2080,
@@ -3101,8 +3479,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
 - Every queue's command buffers go to the device's one `VkQueue`, which takes one
   `vkQueueSubmit2` call at a time (Vulkan requires a queue's host access to be externally
   synchronized), all of them made by the device's one submit thread. A command buffer is
-  scheduled (its status, its scheduled handlers, `wait_until_scheduled`) by that thread once its
-  earlier calls have returned, whichever queue they were for, so one long driver call delays
+  scheduled (its status, its scheduled handlers, `wait_until_scheduled`) by that thread once it
+  is free: its earlier calls have returned, whichever queue they were for, and so have the
+  scheduled handlers it runs. So one long driver call, or one long scheduled handler, delays
   every queue's scheduling by its length. Metal promises no time between a command buffer's
   dependencies resolving and its scheduling. Measured on an Iris Xe (RPL-P, Mesa's ANV): the
   device's first submission, one command buffer filling a new 256 MiB block 192 times, spent 27 to
@@ -3279,13 +3658,18 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   stores through a pointer to an address nothing maps, and took a store 64 TiB past a buffer without
   a fault. A bad address that faults ends the GPU's work for every guest process on NVIDIA and RADV:
   the consequence of one device and direct addresses, which the owner accepted.
-- A pointer the guest supplies, loaded from memory or made from an integer, null included, is a
-  device address used as given: no binding bounds its accesses. Metal leaves an access through one
-  that names no live buffer undefined; here it reads or writes whatever the device holds at that
-  address, or faults, and a fault ends as the device ends it, up to a device loss that every guest
-  process shares (above). What is bounded is a buffer argument's access at a byte offset that is
-  not a translation-time constant: outside its buffer a load reads zero and a store does nothing
-  (below). An access at a constant offset is not checked.
+- A pointer the guest supplies, loaded from memory or made from an integer, is a device address
+  used as given: no binding bounds its accesses. A null pointer, and a member of one up to 64 KiB
+  past it, is the exception on every device (docs/API.md, section 5): a load there reads zeros
+  and a store or an atomic does nothing (an atomic answers 0). Its measured cost, frame GPU time
+  of two card replays alternated with the form before it, is -0.33% to +0.88% a stream (+1.80%
+  the worst run, an Iris Xe) on an RTX 3090, an Iris Xe, a Radeon 780M and an RX 7900 XTX. Metal
+  leaves an access through one that names no live buffer undefined; past 64 KiB here it reads or
+  writes whatever the device holds at that address, or faults, and a fault ends as the device
+  ends it, up to a device loss that every guest process shares (above). What is bounded is a
+  buffer argument's access at a byte offset that is not a translation-time constant, and a load
+  the translator makes where the program did not run it: outside its buffer a load reads zero and
+  a store does nothing (below). Any other access at a constant offset is not checked.
 - No guest word indexes a set 1 array past its length. A slot's texture or sampler, and a
   constexpr sampler, are read at the runtime's own placement (texture indices 1 to 65,535, sampler
   indices 1 to 3,999; a placement outside them is refused). An argument buffer's texture is read at
@@ -3303,7 +3687,8 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   device keeps from its first such dispatch or draw, its address the argument's pushed value, as
   Metal's nil buffer reads zeros. Its pushed buffer is 0 bytes long, so every checked access of
   it (below) is outside. Reads past the 64 KiB and writes through a nil argument at a constant
-  offset aren't covered.
+  offset aren't covered, but for a load the translator makes where the program did not run it
+  (below), which is checked.
 - A buffer argument's access at a byte offset that is not a translation-time constant is checked
   against its buffer, from the buffer's start to its end, as Metal's domain is the buffer: a
   dispatch or draw pushes, beside the argument's address, the bind offset and the buffer's length
@@ -3311,13 +3696,18 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   writes the buffer's bytes there. Outside the buffer, a load reads zero, from 16 bytes of zeros
   the device keeps in a ring chunk of their own, taken at the first dispatch or draw that checks a
   load, which nothing is bound to and nothing writes; a store or an atomic does nothing, and an
-  atomic answers 0. This holds on every device. An access at a constant offset is not checked,
+  atomic answers 0. This holds on every device. So is a load the translator makes where the
+  program did not run it, at any offset: a kernel's load of a `constant T&` argument's object
+  made in its entry block, ahead of the branch it stood behind, and a load of a branch's arm that
+  Metal's backend speculates, each of which a thread may run where the guest bound the argument
+  short or not at all. Any other access at a constant offset is not checked,
   before the bind offset or past it: a draw or dispatch that binds a buffer shorter than the
   function's constant-offset accesses to it meets the device's own out-of-bounds behaviour, and
   where nothing maps there that is a fault, which loses the device on NVIDIA's driver and on RADV
   (above). An access through a pointer loaded from memory or made from an integer is not checked
-  either: no binding bounds it. The check's measured cost, in GPU time and in cold pipeline
-  makes, is in docs/API.md, section 5 (`PushField::SlotBounds`). A kernel on a device that binds
+  against a binding either: no binding bounds it, and only the null floor (above) holds it. The
+  check's measured cost, in GPU time and in cold pipeline makes, is in docs/API.md, section 5
+  (`PushField::SlotBounds`). A kernel on a device that binds
   its buffers (Bound kernel buffers) carries no such check on its views, which its pipeline's
   robust buffer access 2 contains; the check stays, by structure and not by device, on four kinds
   of its slots, which keep their addresses: one a wide pointer may reach, one a typed atomic
@@ -3511,8 +3901,12 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   asks a barrier between two aliases' uses to reach every byte they share). A copy so needs no
   hazard tracking and leaves none: a command buffer of one copy has three barriers, the segment's
   end among them. The encoder owes nothing at its end.
-- Refused: textures of two pixel formats or two sample counts, which Apple's page for the copy
-  rules out and whose copy the Macs answer apart (`Refusal::TextureCopyMismatch`, whose doc has
+- A texture of `Memoryless` storage on either side of any blit, of any size, and its mipmaps of
+  more than one level, record nothing and fail the command buffer with
+  `CommandBufferError::InvalidResource`, as plain Metal fails it (`MTLResource.h`: "Blit
+  operations are disallowed"; Textures above).
+- Refused: textures of two
+  pixel formats or two sample counts, which Apple's page for the copy rules out and whose copy the Macs answer apart (`Refusal::TextureCopyMismatch`, whose doc has
   the measured rows), and what Metal's validation refuses, a region outside either texture or off
   its block grid (`Refusal::TextureRegion`), a size past the block the level's edge rounds up to
   among them (8 x 4 at a level of 4 x 2, which the validation layer stops and plain Metal answers
@@ -3695,8 +4089,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   nothing. Refused (`Refusal::MipmapFormat`), as Apple defines mipmaps of colour-renderable,
   filterable formats alone: a depth or stencil, compressed, YCbCr or integer format. Not built
   (`Gap::MipmapFilter`): an image the device's blits do not filter linearly (its format query),
-  one that holds its pixel format through a conversion (extended-range, YCbCr), and a view in
-  another format than its image's.
+  one that holds its pixel format through a conversion (extended-range, YCbCr), a view in
+  another format than its image's, and a render target held through a word view, whose image is
+  of the word's unsigned integer format (`WordAttachment::of`).
 - The slice-and-level and whole-texture forms of `copyFromTexture`,
   `synchronizeTexture:slice:level:` (no recorded stream calls it), and the other blit commands
   are not built yet.
@@ -4126,22 +4521,24 @@ The device's drop writes the blob once more where the size changed at all, and s
 before it, so a process that ends with `_exit` after a quiesce keeps what it made (Quiesce and
 exit). No creation waits for a write.
 
-The cache holds at most 128 MiB when the reaper looks: one long recorded session's 448 pipelines
-write 62.6 MB of data on KosmicKrisp (the Mac host's driver) and 1.5-11.1 MB on NVIDIA's, RADV's
-and ANV's drivers. One past it is replaced by a fresh, empty cache that creations take from then on,
-and is destroyed once no creation holds it, each replacement counted in
-`Metrics::pipeline_caches_replaced`. The next write replaces the blob with the fresh cache's data,
-so the blob holds at most 128 MiB too, with no second file and no generations; a directory keeps at
-most four blobs, one per kind of device or driver version, so the blobs take at most 512 MiB of
-disk. A write of data past 128 MiB, the teardown's of a cache that grew past it after the reaper's
-last look, is skipped and counted in `Metrics::pipeline_cache_writes_skipped`; the blob keeps what
-it held. A skip counts that data once: the device's drop after the reaper's last write skipped it
-neither reads it again nor counts another skip. Each write is the whole blob. A full cache costs
-host memory from device start: on KosmicKrisp, seeding from a 59.6 MiB blob raised the process's
-footprint by 119.3 MiB before any make, about twice the blob, so a cache at the bound is expected to
-hold about 256 MiB there. `Gauges::pipeline_cache_bytes` is the cache's size at the reaper's last
-look, and is zero once the device is torn down. With no directory the cache is the same, made empty,
-and nothing is written.
+The cache holds at most 256 MiB when the reaper looks, about one and a half times the largest set
+measured: one boot of a compute benchmark makes 1022 pipelines, whose data is 177.1 MB on ANV
+(Mesa's Intel driver, on an Iris Xe), 22.8 MB on NVIDIA's driver and 5.5 MB on RADV; one long
+recorded session's 448 pipelines write 62.6 MB of data on KosmicKrisp (the Mac host's driver) and
+1.5-11.1 MB on NVIDIA's, RADV's and ANV's drivers. One past it is replaced by a fresh, empty cache
+that creations take from then on, and is destroyed once no creation holds it, each replacement
+counted in `Metrics::pipeline_caches_replaced`. The next write replaces the blob with the fresh
+cache's data, so the blob holds at most 256 MiB too, with no second file and no generations; a
+directory keeps at most four blobs, one per kind of device or driver version, so the blobs take at
+most 1 GiB of disk. A write of data past 256 MiB, the teardown's of a cache that grew past it after
+the reaper's last look, is skipped and counted in `Metrics::pipeline_cache_writes_skipped`; the blob
+keeps what it held. A skip counts that data once: the device's drop after the reaper's last write
+skipped it neither reads it again nor counts another skip. Each write is the whole blob. A full
+cache costs host memory from device start: on KosmicKrisp, seeding from a 59.6 MiB blob raised the
+process's footprint by 119.3 MiB before any make, about twice the blob, so a cache at the bound is
+expected to hold about 512 MiB there. `Gauges::pipeline_cache_bytes` is the cache's size at the
+reaper's last look, and is zero once the device is torn down. With no directory the cache is the
+same, made empty, and nothing is written.
 
 **The lowerings** live in two generations, `g<N>/` (young) and `g<N-1>/` (old), each holding at most
 half of `DeviceOptions::pipeline_cache_cap` (128 MiB where it is `None`: half of it is about seven
@@ -4399,18 +4796,46 @@ cache is answered compile-required on both.
 
 ### Known gaps of pipeline states
 
-- A `half` simdgroup sum or product is Metal's tree of rounded `half` operations on every device,
-  where the device's reduction of the `float` values rounded once, which it replaces, was faster and
-  not Metal's answer. The tree has four forms, chosen by two queries: the SIMD-group operations
-  query gives a subgroup tier one clustered reduction (`OpGroupNonUniformFAdd` or
-  `OpGroupNonUniformFMul`, `ClusteredReduce`) for each of the tree's five rounds, and the emulated
-  tier its workgroup tree; the 16-bit floats query holds either at 16 bits where the module computes
-  `half` under the 16-bit float controls, and in `float` rounded to `half` each round elsewhere. The
-  forms are those fastest on the slowest GPU measured, an Iris Xe. For a kernel of two `simd_sum` of
-  `half4`, on the subgroup tier at 16 bits, GPU time at the 50th percentile over three alternated
-  rounds against the reduction it replaced: an Iris Xe (ANV) 1274.5-1317.9 us against 825.7-880.9 us
-  (+54.0% between the medians), an RTX 2080 805.0-808.3 us against 660.1-665.0 us (+21.9%), and an
-  RX 7900 XTX (RADV) 7525.8-7538.0 us against 7474.9-7478.9 us (+0.7%).
+- A state of a kernel whose function was specialized with a required function constant left
+  without a value is refused (`Error::Translation`) where the translator's reading of that
+  constant leaves a structure it cannot lower, and Metal makes and runs the state: a kernel whose
+  explicit imageblock argument that constant gates, and whose body still reaches the imageblock,
+  carries the translator's `Unsupported{Imageblocks}` with `ImageblockCause::Missing`. What Metal
+  computes from such a constant is undefined (docs/API.md, "Function constants").
+- A simdgroup sum, product, prefix sum or prefix product is a tree of shuffles with ordinary
+  arithmetic on every device, never the device's subgroup arithmetic: a kernel with a subgroup
+  addition inside a loop nest never finished on an RTX 5080 Laptop (NVIDIA 615.71.09), where the
+  same kernel with the tree did, and no Vulkan query tells such a device apart. In each of five
+  rounds a lane reads the partial of the other block of its aligned lanes and combines it with its
+  own, each `float` round an operation of its own. Where every lane of the SIMD group takes part it
+  reads the lane across the block: in rounds one and two by a quad swap where the stage takes quad
+  instructions (a shuffle-xor elsewhere), in the others by a shuffle-xor. Where part of the SIMD
+  group may take part it reads that block's first lane found by a ballot, by an indexed shuffle. A
+  `half` sum or product is Metal's tree of rounded `half` operations: held at 16 bits where the
+  module computes `half` under the 16-bit float controls (the 16-bit floats query), and in `float`
+  rounded to `half` each round elsewhere; the emulated tier keeps its workgroup tree. Where the
+  device's reduction was faster the tree costs GPU time, most where part of the SIMD group takes
+  part: the device's reduction fills the lanes that do not with the identity, and a shader cannot
+  read them. GPU time at the 50th percentile over three rounds, the tree's and the reduction's it
+  replaced each from one job on the same card, for the harness's `simd_fsum` (16 `float` sums a
+  thread, half of them with part of the SIMD group taking part) and `simd_fscan` (16 inclusive and
+  exclusive prefix sums a thread, the same way): an Iris Xe (ANV, Mesa 26.2.6) 2559.2-2559.9 us
+  against 2512.5-2512.8 us (+1.9% between the medians) and 3286.1-3286.7 us against
+  2512.0-2513.5 us (+30.8%), a Radeon 780M (RADV, Mesa 26.2.6) 892.7-893.4 us against
+  857.7-859.9 us (+4.1%) and 1040.5-1043.2 us against 858.2-859.0 us (+21.3%), an RX 7900 XTX
+  (RADV, Mesa 26.2.6) 164.9-165.7 us against 153.8-154.4 us (+7.3%) and 174.0-175.0 us against
+  154.0-155.0 us (+12.8%), and an RTX 3090 (NVIDIA 620.70.06) 131.7-132.7 us against
+  164.2-165.6 us (-20.1%) and 151.2-153.6 us against 170.9-172.1 us (-12.0%). The harness's
+  integer `simd_reduce` is within 1.7% on the four.
+- A kernel's four word stores at consecutive words of one 16-byte block are one 16-byte store where
+  the invocation's address is a multiple of 16, and stay four word stores elsewhere. Into a Shared
+  buffer on an RTX 3090 (NVIDIA 620.70.06), a kernel storing rows of 27,728 floats bound 8 bytes
+  past a multiple of 16 takes 4.7 ms at the 50th percentile, against 2.1 ms bound at a multiple of
+  16. Two 8-byte stores in place of the four word stores took 21.9 ms there, so the word stores
+  stay. A recorded guest kernel's stream puts about 37% of the bytes it stores in such rows. On a
+  second RTX 3090 a row of 27,730 floats is bimodal, about 3.6 ms and 25 ms at its 10th and 50th
+  percentiles, where rows of 27,729 and 27,732 floats are steady at 3.3 to 4.2 ms, and one 16-byte
+  store at the word's own offset in place of the four word stores made no difference.
 - A kernel bound below its argument's alignment (an argument of 8 or 16 bytes at a multiple of 4)
   runs a relaxed form of the kernel, whose accesses of that buffer claim 4-byte alignment. A build
   that took that form for every such argument, bound so or not, ran the harness's four `constant_*`
@@ -4469,12 +4894,13 @@ cache is answered compile-required on both.
   kernel past the stage bound makes its main pipeline at the state's creation (Kernels past the
   stage bound, above): a make the stage bound refuses fails the creation, and any other failure
   there is the first dispatch's in the same way, uncounted by `failed_finishes`.
-- One very large app's pipelines can pass the pipeline cache's 128 MiB on KosmicKrisp (the Mac
+- One very large app's pipelines can pass the pipeline cache's 256 MiB on KosmicKrisp (the Mac
   host's driver), whose blob takes about 140 KB a pipeline against 3-25 KB on NVIDIA's, RADV's and
-  ANV's drivers for the same pipelines, so about 960 pipelines fill it there. A guest boot's set
-  (32.3 MB of blob after one boot on that host) and one long recorded session's 448 pipelines
-  (62.6 MB) fit. Past the bound the cache is replaced by an empty one, so a launch after the
-  replacement makes those pipelines again. On an M3 Max (KosmicKrisp in Mesa 26.3.1), with the
+  ANV's drivers for the same pipelines, so about 1,900 pipelines fill it there; ANV took about 173
+  KB a pipeline for a compute benchmark's 1022, so about 1,550 of those fill it there. A guest
+  boot's set (32.3 MB of blob after one boot on that host) and one long recorded session's 448
+  pipelines (62.6 MB) fit. Past the bound the cache is replaced by an empty one, so a launch after
+  the replacement makes those pipelines again. On an M3 Max (KosmicKrisp in Mesa 26.3.1), with the
   bound at 32 MiB, re-making those 448 pipelines in the same process took 1,669-2,370 ms after a
   replacement, with 45-60 cache hits, against 80.4-81.0 ms with no replacement, with 448 hits; a
   launch there made its set in 0.06 s from a full blob, and in 0.83-2.03 s around a replacement. The
@@ -4509,8 +4935,6 @@ cache is answered compile-required on both.
   `MTLArgumentBuffersTier2`, which `Device::argument_buffers_support` answers: a state over a
   function that holds one is `Error::Translation` of `Unsupported{IdentityDomains}`, not
   implemented, whose symbol names the first form it holds. By form:
-  - an object or mesh function ("a function of a stage other than a kernel, vertex or fragment
-    function"): no test yet;
   - a fragment function over its tile's threadgroup memory (a `[[threadgroup(n)]]` argument of a
     fragment function): the golden table holds the refusal (`engine/cfit_fragment_tile_memory`). No
     guest of the consumer's can ask for one: Metal's feature set tables give tile shaders and
@@ -4530,11 +4954,11 @@ cache is answered compile-required on both.
     through its device address"): no test yet;
   - a texture argument of a type the identity arrays hold no element of, or whose bound texture's
     state beyond its resource ID the function reads ("texture argument S: a type the identity
-    arrays hold no element of, or state of the bound texture beyond its resource ID"), a depth
-    cube read by face among them: no test yet. A sampled cube or cube array read by face through
-    `access::read` or `access::sample` is lowered, a sample of its cube view through element 0 of
-    the sampler arrays (the default sampler, every level reached) at the texel's centre: the
-    device test `tests::cube_reads` and the validation case
+    arrays hold no element of, or state of the bound texture beyond its resource ID"): no test
+    yet. A sampled cube or cube array read by face through `access::read` or `access::sample`, a
+    depth cube's and depth cube array's included, is lowered, a sample of its cube view through
+    element 0 of the sampler arrays (the default sampler, every level reached) at the texel's
+    centre: the device test `tests::cube_reads` and the validation case
     `cube_and_cube_array_face_reads_read_their_faces_under_the_identity_domains`. A storage cube
     written or read by face is lowered: the translator test
     `a_storage_cube_written_by_face_is_the_2d_array_element_of_its_faces`;
@@ -4547,8 +4971,8 @@ cache is answered compile-required on both.
     `under_the_identity_domains_a_runtime_samplers_query_reads_its_pushed_word`;
   - other state of a bound texture or sampler beyond its resource ID ("state of a bound texture
     or sampler beyond its resource ID (F)", `F` the `RuntimeFact`): a cube's view shape,
-    `ImageViewShape`; a storage texture's numeric type that nothing in the function states,
-    `StorageTextureNumericType`; and a texture's swizzle, `TextureSwizzle`: no test yet;
+    `ImageViewShape`, and a storage texture's numeric type that nothing in the function states,
+    `StorageTextureNumericType`: no test yet;
   - program-scope constant data past 64 KiB read through memory ("constant data of N bytes read
     through memory"): `tests::engine_identity`'s
     `a_constant_blob_past_the_modules_bound_is_refused_naming_its_size` asserts the text;
@@ -4703,10 +5127,12 @@ cache is answered compile-required on both.
   its 8-bit sRGB textures' UNORM twins; a render state's content for a draw's buffers bound so,
   or for its 8-bit sRGB textures' UNORM twins; and a render state's content for a pass it does
   not render into as made (a colour attachment the pass lacks, or a fetched colour in a 2D
-  array). Each is made once and kept, with its content or in the device's map of contents, so a
-  reuse makes nothing; a content the map forgot is made again. `Metrics::translations_at_encode`
-  counts these makes, made or refused, and `translation_at_encode_max_nanos` holds the longest
-  one. Only the first kind has a pre-pass that moves it off the encoding thread.
+  array); a compute or render state's content for the 4:2:2 textures a dispatch or draw reaches;
+  and a render content's depth range twin. Each is made once and kept, with its content or in the
+  device's map of contents, so a reuse makes nothing; a content the map forgot is made again.
+  `Metrics::translations_at_encode` counts these makes, made or refused,
+  `translation_at_encode_nanos` sums their time and `translation_at_encode_max_nanos` holds the
+  longest one. Only the first kind has a pre-pass that moves it off the encoding thread.
 - On Intel's Windows driver (101.2145) for the UHD 630, the driver's compile of a tiling kernel's
   `VkPipeline`, the state's main one, took medians of 6,680 to 6,853 µs for the harness's
   `create_state` kernel, in three processes of 40 compiles each with no driver cache hit. The
@@ -4996,7 +5422,10 @@ cache is answered compile-required on both.
   descriptor's `inputPrimitiveTopology` names `MTLPrimitiveTopologyClassLine` or
   `MTLPrimitiveTopologyClassPoint`; otherwise each is
   made by the content's first draw of lines or of points, which waits for it
-  (`Metrics::first_use_waits`, `first_use_line_waits`, `first_use_point_waits`). Of the two replay
+  (`Metrics::first_use_waits`, `first_use_line_waits`, `first_use_point_waits`). A draw on
+  another thread that needs the same `VkPipeline` while that make is in flight waits for it, a
+  first-use wait counted at the same place; one that needs another of the content's `VkPipeline`s
+  makes or takes its own and waits for no make but its own. Of the two replay
   streams' 537 render contents drawn, 527 draw only triangles and 2 lines and triangles; a content
   drawn only as lines (8 of them) makes a triangle `VkPipeline` it never uses. A draw under the
   depth clip mode `Clamp` or the triangle fill mode `Lines` takes its class's `VkPipeline` for that
@@ -5174,10 +5603,14 @@ cache is answered compile-required on both.
   does, is not drawn.
 - On a driver that keeps the topology class in a pipeline (dynamicPrimitiveTopologyUnrestricted
   false; RADV), a render pipeline state's first draw in a second topology class compiles a second
-  pipeline in full when the driver's cache is cold: 225 ms for the heaviest pipeline measured on a
-  780M, 0.9 to 1.5 ms for the others, nothing once the driver's cache holds it. A driver without
-  the restriction serves it from its cache (0.1 ms on ANV). Linking from pipeline libraries would
-  avoid it; the floor does not have them.
+  pipeline in full when the driver's cache is cold, and that draw waits for it. On a 780M, a guest
+  session's start made 4 such pipelines, all of the line class, in 1,171 to 1,205 ms in all: one
+  heavy state's took 1,166 to 1,198 ms and each of the other three under 10 ms. None is made once
+  the driver's cache holds it. A driver without the restriction serves it from its cache (0.1 ms
+  on ANV). Making each content as graphics pipeline libraries, each `VkPipeline` a fast link of
+  them, avoids it but costs GPU time: on that 780M (RADV, Mesa 26.2.6), the first 551 frames of a
+  recorded guest graphics benchmark drawn so wait 86 ms in all at first uses instead of 389 ms,
+  and take 4.25% more GPU time on that stream. Every device makes whole pipelines.
 - Each render content is one whole `VkPipeline`, compiled with no shared library parts, so a cold
   make pays the content's whole compile. A recorded session's heaviest content, a fragment
   function of about 30,800 SPIR-V instructions, takes 1,408 ms of driver time cold on an RTX 3090
@@ -5188,16 +5621,60 @@ cache is answered compile-required on both.
   render content's record (The cache directory), so it decodes and specializes no function: on
   lavapipe, a recorded session's warm render state creation is 31 to 44% faster with the records
   than without them.
-- Mesh render pipelines are not built. No call makes a state of a `MTLMeshRenderPipelineDescriptor`
-  (`newRenderPipelineStateWithMeshDescriptor:`), and the render encoder has no object or mesh
-  binding and no mesh draw (`drawMeshThreadgroups:`, `drawMeshThreads:` and the indirect form), so
-  no type here names them and the consumer refuses them itself. `new_render_pipeline_state` takes
-  a vertex function: an object or mesh function in its place is the translator's refusal
-  (`Error::Translation`). The translator's mesh lowering (docs/API.md, "Mesh pipelines") is only
-  compiled and validated: it has never been compared with Metal on a GPU, and rt makes no
-  `VkPipeline` of it. No replay stream or live session has used one; harvested guest
-  functions declare them, and validation's committed object and mesh cases qualify on Metal alone
-  (its `mesh_render_pipeline` requirement).
+- Mesh render pipeline states are made and drawn. `Device::new_mesh_render_pipeline_state`
+  (`newRenderPipelineStateWithMeshDescriptor:`) makes the state and its one `VkPipeline`, and the
+  state answers its thread and grid maxima. The render encoder binds the object and mesh functions'
+  tables (`set_object_*`, `set_mesh_*`) and draws `drawMeshThreadgroups:`, `drawMeshThreads:` and
+  `drawMeshThreadgroupsWithIndirectBuffer:` (of a state without an object function, below); a draw
+  of primitives or patches with a mesh state, or a mesh draw with a vertex function's, is
+  `Refusal::MeshDraw`. A draw whose object or mesh threadgroup is within Metal's maximum and past
+  the state's capped one (below) is `Limit::MeshThreadgroupThreads`, naming the stage's Vulkan limit
+  and its value, and counted (`Metrics::mesh_threadgroups_past_device`): Metal draws it. An object
+  grid past the device's task limits runs in pieces of one multi-draw, whose records lie in one ring
+  chunk, so a grid of more than 5,461 pieces (about 2.29 × 10^10 object threadgroups: a piece holds
+  4,194,240 or 4,194,304 on the committed profiles with mesh shading) is
+  `Limit::ObjectThreadgroups`; Metal states no limit there. An indirect mesh draw of a state with an
+  object function is refused at the draw (`Gap::Draw` of `DrawKind::IndirectObjectGrid`), where
+  Metal draws it: its object grid is the GPU's, and one past the device's task limits runs in pieces
+  whose number only the counts decide, which the runtime never reads on the host and no command
+  inside the pass can write. An indirect draw of a state without an object function is drawn through
+  the launcher. Each recorded draw is counted by its form (`Metrics::mesh_draws_launched`,
+  `Metrics::mesh_object_grids_whole`, `Metrics::mesh_object_grids_in_pieces`). No guest has met
+  either refusal: no replay stream or live session has used a mesh
+  state. Each creation compiles its content: the translator gives no key of a mesh descriptor before
+  its compile, so neither the device's map of contents nor the cache directory holds one, and a
+  guest that makes one state many times compiles it each time. An object or mesh function with a
+  `[[threadgroup(n)]]` argument is refused at the creation (`Gap::RenderPipeline`), as
+  `setObjectThreadgroupMemoryLength:atIndex:` and its mesh form are not built; they are built when
+  the first replay stream, consumer walk or guest makes a mesh state whose object or mesh function
+  declares one. Each stage's thread maximum is Metal's (the descriptor's required size, else its
+  maximum, else the function's, else 1024), capped by the stage's Vulkan limit
+  (`maxTaskWorkGroupInvocations` and `maxTaskWorkGroupSize[0]`, or the mesh stage's), so a device
+  whose limit is below Metal's answers less than an M3 Max. The conformance suite's 44 cases of mesh
+  pipelines, recorded on an Apple M3 Max under macOS 27.0.1, are compared on lavapipe (Mesa 26.2.4),
+  the RTX 5080 Laptop (NVIDIA 615.71.09), the RTX 3090 (NVIDIA 620.70.06), and the Radeon 780M and
+  the RX 7900 XTX (RADV, Mesa 26.2.6). On each of them, 9 match Metal exactly, 5 match with their
+  precision notes announced, 29 are refused as the conformance ledger lists, and
+  `mesh-barrier-readers` differs: behind its four barriers with the fragment stage in their after
+  stages, the reader draw sees the fragment writer's words, as the header orders, where the M3's
+  reader did not; Metal's feature set tables (note 3) do not support such a barrier on Apple3
+  through Apple11 GPUs, so that recording is outside what Metal documents. An object grid past the
+  task total, drawn in pieces, is drawn by a device test of 4,194,305 object threadgroups on
+  lavapipe, the RTX 3090, the Radeon 780M and the RX 7900 XTX; no conformance case draws one. Each
+  stage's workgroup is the state's maximum M, so a draw of a smaller threadgroup runs the rest of
+  its workgroup idle, and a state without an object function launches its mesh grid from the
+  launcher's one task invocation. On the RTX 3090 (NVIDIA 620.70.06), a draw of one group through
+  the launcher took 10,720 ns of GPU time where a one-triangle draw of a vertex state on the same
+  kind of pass took 12,704 ns, and 65,535 groups of 4 threads took 1.01 times as long at M 128 as at
+  M 4 (149,504 and 148,672 ns; 2.12 ns a group). On the RX 7900 XTX (RADV, Mesa 26.2.6), the one
+  group took 64,720 ns where the triangle took 7,920 ns, 8.2 times as long, and a one-group draw of
+  a state with an object function, whose task stage is the function's, took 74,560 ns: the cost is a
+  task stage's on that driver, not the launcher's. There the 65,535 groups took 1.39 times as long
+  at M 256 as at M 4 (221,120 and 159,280 ns; 2.39 ns a group). Each time is the median of nine
+  command buffers. Harvested guest functions declare object and mesh functions. Validation's
+  engine candidate draws its committed object and mesh cases through these calls and compares
+  them with Metal's, but for the case whose object function declares threadgroup memory, which
+  qualifies on Metal alone (its `mesh_threadgroup_memory` requirement).
 - On a Vulkan driver built on Metal (Mesa's KosmicKrisp on the Mac), a fragment function that
   declares `[[early_fragment_tests]]` loses every texture write in a pipeline of more than one
   sample: it runs, and its buffer writes land, but none of its texture writes does. This is
@@ -5278,7 +5755,7 @@ cache is answered compile-required on both.
   keeps them: a rendering the encoder ends early and begins again resolves again as it ends, and
   its last resolve holds the whole pass. A color attachment resolves by `AVERAGE`, the mode
   Vulkan requires of a float, normalized or sRGB format, under the static note
-  `PrecisionNote::DeviceRoundedResolve` (`RenderPassDescriptor::precision_note`) on every device:
+  `PrecisionNote::DeviceRoundedResolve` (`RenderPassDescriptor::precision_notes`) on every device:
   the device rounds the average, and decodes and encodes an sRGB channel, by its own rules. A
   depth attachment resolves by its `depth_resolve_filter`: `Sample0` by
   `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`, which Vulkan requires, and `Min` and `Max` by their modes
@@ -5479,15 +5956,26 @@ cache is answered compile-required on both.
   Metal stores it.
 - A viewport depth range past `[0, 1]` (OpenGL's `[-1, 1]`) is set, as Metal and its API
   validation take it. Metal maps clip space's z through it unclamped into a fragment function's
-  `[[position]].z`, and a depth attachment stores that, and a `[[depth]]` output, clamped to
-  `[0, 1]` (an Apple M3 Max, macOS 27.0.1: the conformance crate's
+  `[[position]].z`, a depth attachment stores that, and a `[[depth]]` output, clamped to
+  `[0, 1]`, the depth test compares the clamped value, and clip space's `0 <= z <= w` clips
+  whatever the range (an Apple M3 Max, macOS 27.0.1: the conformance crate's
   `probes/viewport_depth_past_unit.m`). The runtime enables no `VK_EXT_depth_range_unrestricted`,
   so it records the range cut to `[0, 1]`, which shows nowhere in a draw whose pass has no depth
   attachment and whose fragment function reads no `[[position]]` z or w, since clipping is in
-  clip space; such a draw draws as Metal's. Every other draw while such a range is set is a known
-  gap, refused at the draw (`DrawKind::Viewport`). Whether a range is past `[0, 1]` is found when
-  the viewports are set, and whether a draw is refused for it when they or the pipeline state
-  are set, so a draw reads one field for it.
+  clip space; such a draw draws through the state's own content, as Metal's. Every other draw
+  under the `Clip` depth clip mode draws through the state's depth range twin: its content
+  lowered again, its vertex function storing `znear * w + (zfar - znear) * z` as its position's
+  z and its clip space's z bounds, `z` and `w - z`, as two clip distances after its own, drawn
+  with the viewport at `[0, 1]` and the device's depth clamp (`depthClamp`, Floor). So it clips,
+  reads, stores and tests what Metal does, through the device's arithmetic
+  (`RenderCommandEncoder::DEPTH_RANGE_NOTE`). The twin folds the first viewport's range: a vertex
+  function that writes `[[viewport_array_index]]` draws through it where every viewport set has
+  that range. A twin is made by the first draw of its content that needs it, on the encoding
+  thread (`Metrics::depth_range_twins`, timed as a make at encode), and is held with that
+  content for the content's life; no map of its own keeps it. Whether a range is past `[0, 1]`
+  is found when the viewports are set, and whether a draw is refused or goes through the twin
+  when they, the pipeline state or the depth clip mode are set, so a draw reads one field for
+  it.
 - `set_viewports` and `set_scissor_rects` are `setViewports:count:` and
   `setScissorRects:count:`, 1 to 16 each, recorded with their count (`vkCmdSetViewportWithCount`,
   `vkCmdSetScissorWithCount`, so no pipeline is made for a count). A vertex function's
@@ -5499,8 +5987,8 @@ cache is answered compile-required on both.
   the rectangles set where several are, each cut to the pixels its viewport covers. The index is
   stored as the function writes it, as a layer index is (Layered rendering, below).
 - A draw may read an attachment of its own pass through a texture, as Metal reads a render
-  target, where the device reads attachments (Floor, Attachment reads): through the attachment
-  feedback loop where the device has it, else through a copy. The texture reaches the
+  target (Floor, Attachment reads): through the attachment feedback loop where the device has it,
+  else through a copy. The texture reaches the
   attachment's level and layer, the fragment function reads it and nothing writes it, and its
   image is a colour render target, which one attachment of the pass renders. A texture in place
   over a buffer is read through the loop where its linear image took the feedback usage, else
@@ -5532,28 +6020,51 @@ cache is answered compile-required on both.
   and its pipelines take no flag (Known gaps of render encoders, below). Each draw that reads an
   attachment through the loop, through a texture or by a fetch (below), counts in
   `Metrics::attachment_loop_reads`, its barriers in `Metrics::barriers`.
-- Through a copy, on a device without the feedback loop, and for a surface plane or a texture in
-  place over a buffer whose image took no feedback usage (Exported surfaces; Memory blocks and
-  buffers), the draw reads the image's shadow: an image of the same
+- Through a copy, on a device without the feedback loop where the read is not in place (below),
+  and for a surface plane or a texture in
+  place over a buffer whose image took no feedback usage, a Direct3D 11 plane's on every device
+  (Exported surfaces; Memory blocks and buffers), the draw reads the image's shadow: an image of the same
   format, extent, levels and layers, made at the first draw that reads the image and freed with it
   (`Gauges::shadows` and `shadow_bytes`). A texture that reaches the attachment's level and layer
   reads the shadow through its second element; one that reaches neither reads the image at home.
   Where the draw reads what the shadow does not hold, the rendering ends, one barrier orders every
   earlier command before the copies and moves what they copy to the transfer layouts, the copies
   are recorded (`Metrics::attachment_read_copies` and `attachment_read_copy_bytes`), one barrier
-  moves it all back, and the rendering begins again. A slot the fragment function reads only at its
-  own pixel reads the draw's scissor, a pixel wider each way, clamped into its level; any other
-  slot reads every level and layer its texture reaches. What is new to the shadow is copied as one
+  moves it all back, and the rendering begins again. A memory barrier after draws, or a draw
+  that fetches a colour attachment after draws, leaves what the shadow holds out of date only
+  where those draws rendered since the last such barrier: the bounds of the scissors each draw
+  records, on the attachment's level and layer, at most eight areas a shadow, past them the one
+  area bounding them. The next draw that reads the image copies what it reads of those areas,
+  beside what it reads past what the shadow holds. Until the next such barrier, a draw that
+  reads inside what a copy since it brought up to date copies nothing of those areas there again
+  (at most eight such areas a shadow, past them the oldest forgotten). Where a draw since the barrier may have
+  written the image other than as its attachment (it writes memory, or executes an indirect
+  command buffer), or the pass copied into memory outside its draws or resolves into the image,
+  the barrier leaves the shadow holding nothing, and the next draw that reads the image copies
+  all it reads again. The bookkeeping is a rectangle a draw for each shadow of its pass, in a
+  pass whose draws read an attachment through a shadow alone. A draw's copies into one shadow
+  share no texel: where two would, the area bounding both is copied once. Their bytes are parted
+  by read, at the fragment's own pixel or of all a texture reaches
+  (`attachment_read_copy_bytes_own_pixel` and `attachment_read_copy_bytes_whole_texture`), and by
+  when they come: the pass's first copy into the shadow, what a memory barrier left out of date
+  (or, where it left the shadow holding nothing, all the next draw reads), or a read past what it
+  holds (`attachment_read_copy_bytes_first_in_pass`, `attachment_read_copy_bytes_after_barrier`
+  and `attachment_read_copy_bytes_beyond_held`). A slot the fragment
+  function reads only at its own pixel reads the draw's scissor, a pixel wider each way, clamped
+  into its level; any other slot reads every level and layer its texture reaches. What is new to the shadow is copied as one
   area where it is one (a wider scissor's band), else as the whole read, with no look-ahead. At the
   pass's first draw, where the pass cleared the attachment and every read of its level and layer
-  lies in it alone and inside Metal's render area, the shadow's level and layer is cleared to
-  the pass's clear colour between the same barriers instead of copied (the shadow is of the
-  attachment's format, so the clear writes the texels the pass's did); a draw of the pass before
-  it, of any pipeline, leaves the copy.
+  lies in it alone and inside Metal's render area, and the shadow is of the attachment's format,
+  the shadow's level and layer is cleared to the pass's clear colour between the same barriers
+  instead of copied, so the clear writes the texels the pass's did. A draw of the pass before it,
+  of any pipeline, leaves the copy, as does an attachment that is a view of another format than
+  its texture's: the shadow keeps the texture's format, so a pass that clears such a view and
+  reads it at its first draw and again after a memory barrier copies twice.
 - A fragment function's read of a colour attachment (`[[color(n)]]`, framebuffer fetch) reads the
   attachment's texture at the fragment's own pixel, through its second element, whose index the
-  draw pushes (`PushField::FetchedColor`): in the feedback layout, or through the image's shadow,
-  copied at the draw's scissor a pixel wider each way, as above. Metal orders the read after every
+  draw pushes (`PushField::FetchedColor`): in the feedback layout, in place through its input
+  attachment (below), or through the image's shadow, copied at the draw's scissor a pixel wider
+  each way, as above. Metal orders the read after every
   earlier fragment of the pass at the pixel, with no barrier from the program, so a fetching draw
   after a draw of the pass pays the barrier `memory_barrier` owes (the rendering ends, one global
   barrier, and it begins again), and through a copy copies what it reads into the shadow again: a
@@ -5571,6 +6082,65 @@ cache is answered compile-required on both.
   map of contents as any content, each later such set keying the descriptor and looking it up, as
   for a pass that lacks the state's colours (below). The state's own content is the same as
   without it.
+- On a device without the feedback loop, every pass renders through a render pass object of one
+  subpass (`vkCmdBeginRenderPass2`), with a framebuffer of its views, in place of a dynamic
+  rendering. The object is of one of two forms. Of the own inputs form, the subpass takes each
+  colour attachment of an index below 4 (the translator's `IN_PLACE_COLORS`, Vulkan's least
+  `maxPerStageDescriptorInputAttachments` and `maxDescriptorSetInputAttachments`, so no limit
+  decides it), but a second plane, as its input attachment of the same index too, in the general
+  layout, the one Vulkan leaves an attachment that is both, and depends on itself, from colour
+  attachment writes to input attachment reads, by region. A pass takes it where each colour it
+  attaches below 4 is its own input: its view takes the input attachment usage and the pass
+  renders it in place, not through a stand-in. Every other pass takes the no inputs form: no
+  input attachment and no dependency, and its draws read attachments by the copy form above. On
+  such a device a colour render target's image takes the input attachment usage where its image
+  format query offers it beside the rest, a linear image in place (a texture over a buffer, a
+  surface plane) where its linear tiling's features hold the colour attachment and its query
+  offers it, its bytes still where they were, and its home is the general layout where it would
+  be the attachment layout; a drawable takes it where its swapchain's images do. Every render
+  pipeline content makes its `VkPipeline`s against the render pass objects of both forms of its
+  attachment formats and samples, each make of one form's making the other form's of the same
+  class and raster state, so `finish_pipeline` makes both forms' main pipelines and no draw makes
+  one a draw of the other form would not, and a draw takes the one of its pass's form: one
+  `VkPipeline` of each form serves every pass of those formats, as Vulkan's render pass
+  compatibility compares the subpass's attachment references by format and samples and ignores
+  their layouts, the load and store operations and, of one subpass, the resolves. A depth or
+  stencil format's aspect the pass does not attach is loaded, and stored with
+  `VK_ATTACHMENT_STORE_OP_NONE`, so its texels stay. The device keeps the last 64 render pass
+  objects its passes began, each command buffer those its passes began until it retires, and the render pass objects its live render pipeline contents were made against
+  (`Gauges::render_passes`). Each pass makes a framebuffer of its views as it begins, which its
+  command buffer frees as it retires (`Gauges::framebuffers`): a framebuffer that names no view
+  (imageless) states each attachment image's format list, which a drawable's swapchain may make
+  its images without.
+- In place, on a device without the feedback loop: a draw reads a colour attachment at the
+  fragment's own pixel through the subpass's input attachment of that colour, with nothing
+  copied, where the pass is of the own inputs form (above), the colour is below 4, and the read
+  is a fragment function's colour read
+  (`[[color(n)]]`) of the attachment's numeric class whose image holds its format itself (or an
+  `A8Unorm`'s alpha in red, which the read moves to alpha), or a texture slot the fragment
+  function reads only at its own pixel, does not write, and binds a texture whose image, first
+  level and layer, format held as itself, identity components, 2D type and single sample are the
+  attachment's, which the pass renders as no other attachment. Such a pipeline's fragment
+  function reads set 3, the input attachments, through the device's layout of them, the
+  translator's in-place variant (`VariantKey::input_attachments`, which the runtime asks for every
+  render content's own inputs form on such a device), and each read tests the word the draw
+  pushes (`docs/RESOURCE-ID.md`, "In-place reads"), so one pipeline serves the draws whose texture
+  is the attachment and those whose is not, and no draw makes a pipeline. Such a content's no
+  inputs form is a second translation, lowered without the variant, whose slots, push fields and
+  attachment reads are the first's (else the state is refused, `DrawInputCause::DescriptorSet`);
+  the render record names its lowering too, so a later boot reads it with no lowering. A pass whose draws read in place writes one set 3, with the views of the
+  colours it renders as their own inputs, taken from its command buffer's runs of the device's
+  shared pools of 256 sets and given back as it retires (`Gauges::input_set_pools`, at most 16
+  pools kept free). What Metal orders before such a read, draws of the pass before a memory
+  barrier or before a colour read, one barrier inside the subpass orders, by region, before the
+  draw: the subpass's dependency on itself, from colour attachment writes to input attachment
+  reads (`Metrics::in_pass_barriers`, of `Metrics::other_barriers`); the rendering does not end.
+  Each draw that reads so counts in `Metrics::attachment_in_place_reads`. Any other read of an
+  attachment of the pass takes the copy form above: a slot read beyond the fragment's own pixel,
+  of a view of another format, level, layer or components, of a format its image holds otherwise
+  (`BGRA10_XR`'s red and blue exchanged, `BGR10_XR`'s alpha read as one, a channel order a view
+  rearranges), of an array, cube, 3D or multisample texture, through a stand-in, or of a colour
+  from 4 on.
 - `memory_barrier` after a draw of the encoder that wrote memory ends the rendering, records one
   barrier and begins the rendering again, loading what it stored. After draws that only rendered,
   in a pass that moved an image to the feedback layout, the barrier is owed to the next draw that
@@ -5579,7 +6149,8 @@ cache is answered compile-required on both.
   everything before the pass is ordered before it, and a move orders everything before it.
   On a device without the feedback loop it records nothing either, and after draws every shadow
   holds nothing from then: the next draw that reads an attachment copies what it reads again,
-  after what the earlier draws rendered. A draw that needs a copy first, of a texture over a
+  after what the earlier draws rendered, and the next draw that reads one in place records the
+  in-pass barrier first (above). A draw that needs a copy first, of a texture over a
   buffer in an image of its own or over a
   Managed buffer's device copy, records it the same way, between the rendering's end and its new
   beginning. Each such end and new beginning inside one encoder counts in
@@ -5613,6 +6184,71 @@ cache is answered compile-required on both.
 
 ### Known gaps of render encoders
 
+- On a device without the attachment feedback loop, every pass renders through a render pass
+  object (Render encoders). Each render pipeline content's `VkPipeline`s are made against a
+  render pass object in place of dynamic rendering, so a pipeline cache a device without the loop
+  wrote before holds none of them. Each pass makes a framebuffer as it begins and frees it as its
+  command buffer retires, CPU work a dynamic rendering does not do. Encoding through render pass
+  objects costs more on the encoding thread, measured on lavapipe in a release build through a
+  device without the loop against dynamic rendering, when the subpass also took each colour as its
+  input attachment: a pass of a clear and a draw took 19,541 instructions against 14,332 (+36%),
+  and a pass with an own-pixel read 33,807 against 26,035 (+30%). Most of it is
+  the driver's render pass begin and end, 1,957 and 1,132 instructions against dynamic
+  rendering's 262 and 175. Lavapipe emulates render passes on dynamic rendering, so a driver
+  that implements them may cost otherwise; the UHD 630's figure is unmeasured. Each render
+  pipeline content makes every `VkPipeline` twice, one against each form's render pass object,
+  and a content whose fragment function reads a colour in place is translated twice, the second
+  time for the no inputs form: the second make and translation are compile time at each first
+  boot (both kept in the device's caches, so a later boot reads them), and the second pipeline's
+  memory lasts as long as the content. A state's two `VkPipeline`s are made one after the other,
+  on the thread that makes the state. On the UHD 630 under Intel's Windows driver, two boots with
+  every cache empty, against the same boots through render pass objects of one form that take no
+  input attachment, made about 1.7 times the pipelines (484 and 448 against 286 and 281), took 45
+  to 75% longer in pipeline creation (46.8 and 38.1 s against 26.9 and 26.3 s, summed over the
+  creating threads), and the program's longest wait for a call grew to 0.89 and 1.23 s from about
+  0.4 s; the time to the desktop did not change. A draw that
+  reads a colour attachment in place after draws of the pass Metal orders before it records one
+  by-region barrier inside the subpass (`Metrics::in_pass_barriers`), and each fragment read that
+  may go in place tests the word its draw pushed; a pass whose draws read in place writes one
+  set 3 (`Gauges::input_set_pools`). A pass with a colour below 4 that is not its own input (a
+  drawable whose swapchain's images take no input attachment usage, a linear image whose query
+  refused it, a Direct3D 11 plane, a stand-in) takes the no inputs form, so its draws read every
+  attachment by the copy form, its colours that take the input usage among them. A colour below 4
+  whose image takes the input attachment usage renders in the general layout, not the attachment
+  layout, in passes of both forms: on the UHD 630 the measured result is a gain (more presents a
+  second, no own-pixel copies), and on any other device without the loop that layout's cost is
+  unmeasured. In a pass of either form, a fragment read of a colour the pass renders that is not
+  at the fragment's own pixel (a sample, a gather, or a read at another coordinate, level or
+  offset) still takes the copy form: Vulkan lets a draw read a colour attachment other than as an
+  attachment only where neither that draw nor an earlier command of the subpass, nor its load,
+  store or resolve, writes it (VUID-vkCmdDraw-None-10795 and VUID-vkCmdDraw-None-12338), and an
+  input attachment reads the fragment's own pixel alone. On the UHD 630 under Intel's Windows
+  driver, two boots with their plays copied about 8 GB each so
+  (`attachment_read_copy_bytes_whole_texture`), at boot, at each program's launch and load and at
+  its teardown, and 0 bytes a present in steady playback, from about 10 to 13 s into each play.
+
+- A draw under a viewport depth range past `[0, 1]` that its depth attachment or fragment
+  function reads draws through its state's depth range twin (`set_viewport`, above), whose
+  lowering and `VkPipeline` compile are a stall of the first such draw of each content: 1.3 to
+  1.5 ms on lavapipe (Mesa 26.2.6) and 5.1 to 5.5 ms on an RTX 3090 (NVIDIA 620.70.06), three runs
+  each of release builds with the drivers' disk shader caches off, the twin's lowering up to
+  1.4 ms of it. The twin holds `VkPipeline`s of its own beside its content's: at most 8 (the
+  triangle class's 4, the line and the point class's 2 each, as the `Clamp` mode never reaches
+  it), and as many again for its words twin where the content has one, so a content and its twin
+  hold at most 48 where the content alone holds 32, for the content's life, and on a device
+  without the attachment feedback loop twice as many, one of each render pass object form. Its two clip
+  distances need the device's `maxClipDistances` and `maxCombinedClipAndCullDistances` to take
+  the vertex function's own and 2 more: a draw of a function past them is refused with the
+  translator's limit refusal (`Error::Translation`), kept with the content so a later draw
+  answers it without lowering again. Under the `Clamp` depth clip mode, which stores the depth
+  clamped to the range's part in `[0, 1]` (the probe above), such a draw is refused
+  (`DrawKind::Viewport`), as is a draw of a vertex function that writes `[[viewport_array_index]]`
+  while the viewports set have different ranges, one of them past `[0, 1]` (the twin folds one
+  range), a draw of a vertex function the consumer compiled, which has no AIR to fold, and a mesh
+  draw, which has no vertex function: the fold in a mesh function that writes no per-primitive
+  viewport index is not built. A mesh state lowers none of its functions apart from its compile,
+  so its fragment function, from its AIR, is taken to read `[[position]]`'s z or w, and its draws
+  under such a range are refused with or without a depth attachment.
 - On a device with the attachment feedback loop, every pipeline of a state whose functions can
   read a texture takes the loop's colour flag, whether or not a draw hands it an attachment of
   its pass, and one whose functions read none takes no flag. What the flag costs a draw that reads
@@ -5639,7 +6275,12 @@ cache is answered compile-required on both.
   driver runs tessellation as compute work, and for an indirect draw dispatches the vertex and
   control-point grid sizes it computes in threads as that many threadgroups, so the extra work
   overwrites the next instance's vertices and control points (read from the driver's source, not
-  instrumented). A bare Vulkan program of 2 patches in 2 instances, with no runtime code, lost the
+  instrumented). By the same source, the control-point work past the last instance's patches
+  writes over the draw's own vertex outputs, so an indirect patch draw of one instance can go wrong
+  the same way; no run has shown one wrong. Every form that would hand the driver no such draw
+  writes a new indirect command from the guest's arguments outside the render pass, so it would
+  copy those arguments and end and restart the pass at every indirect patch draw on every device;
+  the runtime keeps the one form. A bare Vulkan program of 2 patches in 2 instances, with no runtime code, lost the
   second instance's second patch in 3 of 8 indirect draws and in none of 8 direct ones under
   KosmicKrisp, and in none under MoltenVK on the same GPU; its indirect draws of one instance were
   right. Three of the runtime's device tests draw patches of two instances with `indirect` true, and
@@ -5672,9 +6313,12 @@ cache is answered compile-required on both.
   the largest extent past either side of the origin, is a viewport wider or taller than
   `maxViewportDimensions` over the area, or one whose edge lies inside the last pixel of an area of
   that largest size; at a draw, a viewport depth range past `[0, 1]` where the draw's pass has a
-  depth attachment or its fragment function may read `[[position]]`'s z or w (above); a pipeline
-  state whose formats are not the pass's attachments' (but for colours
-  past the pass's last colour attachment, above), a draw that binds a texture whose image the pass
+  depth attachment or its fragment function may read `[[position]]`'s z or w and no depth range
+  twin draws it (under the `Clamp` mode, for a vertex function that writes
+  `[[viewport_array_index]]` under viewports of different ranges, for a vertex function the
+  consumer compiled, or for a mesh draw: above, and the depth range twin's known gap below); a
+  pipeline state whose formats are not the pass's attachments' (but for colours past the pass's
+  last colour attachment, above), a draw that binds a texture whose image the pass
   renders, where neither the feedback loop nor a copy reads it: on a device without the attachment
   reads, from the vertex function at the rendered level and layer, written, of a depth or stencil
   attachment, of an image the device takes neither the feedback usage nor a shadow for (its format's
@@ -5702,9 +6346,9 @@ cache is answered compile-required on both.
   (`PushField::FetchedColor`), if a guest meets it:
   - a padded extended-range attachment's blend (`R10Unorm_X6`, `RG10Unorm_X12`, their `_sRGB`
     twins and `RGB10A2Unorm_sRGB`), refused naming `FramebufferFetch`, not implemented;
-  - a write of some of the codes one word of an extended-range attachment holds (`BGR10_XR`, the
-    two-plane forms' colour word and their `_sRGB` twins, under a mask of some of those codes),
-    refused naming `FramebufferFetch`, not implemented;
+  - a write of some of the codes one word of an extended-range attachment holds (the `_sRGB`
+    twins', the two-plane one's colour word among them, under a mask of some of those codes), refused
+    naming `FramebufferFetch`, not implemented;
   - a blend no Vulkan state gives on an attachment whose image holds its channels rotated
     (`ARGB8Unorm` reading destination alpha), refused naming `FramebufferFetch`, not implemented;
   - a word attachment written under a mask of some of its channels, which takes its format's own
@@ -5721,7 +6365,9 @@ cache is answered compile-required on both.
   neither a 2D nor a 2D array texture at its first level and slice (a cube, a 3D texture, a view
   whose first slice is not the one the pass renders, a slice past an array's first), a 2D array
   texture of a pass that renders more than one layer (the fragment's own layer would be read), a
-  texture of an image another attachment of the pass shares (two planes of one surface), a surface
+  texture of an image another attachment of the pass shares (two planes of one surface; an
+  `RGB10A8_2P_XR10` attachment's own alpha plane is not one), an `RGB10A8_2P_XR10` attachment
+  whose alpha the function reads where its plane is not at home in the feedback layout, a surface
   plane the pass renders in its stand-in (below), and every attachment on a device without the
   attachment reads.
 - A pass that mixes a surface plane that renders as a linear colour attachment alone (Exported
@@ -5753,6 +6399,16 @@ cache is answered compile-required on both.
   attachment of its own pass through its shadow, the copy a device without the feedback loop
   takes, which Metal does not make (`Metrics::attachment_read_copies` and
   `attachment_read_copy_bytes`, in `bytes_copied` too).
+- A Direct3D 11 plane (`Device::import_d3d11_surface`, on Windows) whose texture is a render
+  target shaders read is read as an attachment of its own pass through its shadow on every device,
+  the copy a device without the feedback loop takes, which Metal does not make
+  (`Metrics::attachment_read_copies` and `attachment_read_copy_bytes`, in `bytes_copied` too):
+  its image takes the usage its Direct3D 11 texture's bind flags give and no other, and that
+  description has no counterpart for the feedback usage (Exported surfaces). How often a guest
+  draw reads a plane it renders to is expected to be near zero, not verified beyond two runs on
+  an Intel UHD 630 under Windows that counted no render pass over a plane: a desktop boot, and a
+  video player's 41 s playback of a 1920 × 1080, 30 fps H.264 clip (934 pictures drawn, 2,053
+  Direct3D 11 plane submissions).
 - A colour render target in place over a buffer (Memory blocks and buffers), on a device with
   the feedback loop whose linear image query (`vkGetPhysicalDeviceImageFormatProperties2`: the
   texture's format and usage in linear tiling, with the sampled and feedback usages added)
@@ -5873,8 +6529,8 @@ cache is answered compile-required on both.
   `VUID-VkRenderingInfo-multisampledRenderToSingleSampled-06857`), a resolve the runtime does not
   build (`Resolve`: into a resolve texture of another pixel format, of more than one sample, or
   whose level is not the attachment level's size; out of an attachment of one sample; of an
-  extended-range, bfloat or YCbCr format, whose image Vulkan's average would read in its own
-  encoding; or of a depth and a stencil attachment into two views), a resolve into a texture made
+  extended-range format but `BGR10_XR` and `BGRA10_XR`, or of a bfloat or YCbCr format, whose
+  image Vulkan's average would read in its own encoding; or of a depth and a stencil attachment into two views), a resolve into a texture made
   without `RenderTarget` usage whose image has no attachment usage (`ResolveUsage`: Metal
   resolves into a texture of any usage; Vulkan only into a view with the attachment usage,
   `VUID-VkRenderingInfo-colorAttachmentCount-09476`, which a one-sample colour texture of an
@@ -5896,7 +6552,7 @@ cache is answered compile-required on both.
   `resolveDepthPlane` (`TextureType`; a resolve texture of another type is resolved into as at
   plane 0, as Metal with its validation layer off does, probe `resolve_depth_planes.m`), the
   `CustomSampleDepthStore` store action, a clear of a format only a shader clears (extended
-  range, bfloat, YCbCr), a `renderTargetArrayLength` past the device's `maxFramebufferLayers`
+  range but `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10`, bfloat, YCbCr), a `renderTargetArrayLength` past the device's `maxFramebufferLayers`
   (`ArrayLength`: Vulkan renders at most that many layers,
   `VUID-VkRenderingInfo-layerCount-07817`, and requires 256 of it, where Metal's arrays hold 2048
   slices), and a pass with no attachment past the device's `maxFramebufferWidth` or
@@ -5945,6 +6601,14 @@ cache is answered compile-required on both.
   resolve of the samples the attachment held there. The same pass under `Clear` resolved the clear
   value into the whole 600 by 600 resolve texture, where here it reaches the band alone, as with the
   whole-level clear above.
+- A `Clear` load of a colour attachment of a unorm, snorm or sRGB format stores the device's
+  conversion of the clear colour's `float`: Vulkan lets it store either code nearest the value
+  and encodes an sRGB channel by the device's own transfer, where Metal stores its own clear's
+  code, which is unmeasured, at a tie between two codes and through its twelve-bit sRGB table
+  (`PrecisionNote::DeviceColorConversion`, which `RenderPassDescriptor::precision_notes` announces
+  for such a pass, decided by its descriptor). Two clears of the same kind carry no note yet: a
+  `Depth16Unorm` depth clear, which Vulkan converts the same way, and a clear of a half-float or
+  small-float colour channel, which the device narrows from `f32` by its own rounding.
 - A `DontCare` store action stores (`VK_ATTACHMENT_STORE_OP_STORE`), as `Store` does, and so
   does an `Unknown` one. Vulkan fixes a rendering's store operation as the rendering begins, and
   a pass may become several renderings: it ends its rendering before the encoder ends and begins
@@ -5996,11 +6660,15 @@ cache is answered compile-required on both.
   pipeline took it, cost no time measured there or on RADV.
 - On a device that does not report `attachmentFeedbackLoopLayout` (expected of the UHD 630
   among the lab's, Windows driver 101.2145: no public report of that card on Windows lists
-  `VK_EXT_attachment_feedback_loop_layout`), a draw reads an attachment through a copy into the image's shadow, which Metal does not make: at
-  the pass's first draw that reads the image, at the first after a memory barrier after draws,
-  and where a draw reads what the shadow does not hold, the rendering ended and begun again
+  `VK_EXT_attachment_feedback_loop_layout`), a draw reads an attachment it cannot read in place
+  (Render encoders) through a copy into the image's shadow, which Metal does not make: at
+  the pass's first draw that reads the image, at the first after a memory barrier after draws, of
+  what it reads of what those draws rendered (of all it reads where one may have written the
+  image other than as its attachment), and where a draw reads what the shadow does not hold, the
+  rendering ended and begun again
   around the copies and their two barriers; where the draw is the pass's first and reads only
-  what its pass cleared, a clear of the shadow takes the copies' place. Its cost, measured on the
+  what its pass cleared, a clear of the shadow takes the copies' place, except through a view of
+  another format than its texture's, whose shadow keeps the texture's format. Its cost, measured on the
   UHD 630 in the harness (release; GPU time a pass, the median over four rounds of each round's
   median) by a pass that loads its `BGRA8Unorm` target, ends for a copy of all of it and begins
   again, against the same pass without the copy: 39.0 µs a MiB at 1920 × 1080 and 53.5 µs a MiB
@@ -6019,39 +6687,44 @@ cache is answered compile-required on both.
 makes a buffer of draw commands on a device that enables `VK_EXT_device_generated_commands` and
 `VK_KHR_maintenance5` (`floor::INDIRECT_COMMANDS`, in the Floor's extensions). The runtime builds
 the commands a kernel or a render pipeline state's function encodes: plain triangle draws
-(`MTLIndirectCommandTypeDraw` alone), indexed triangle draws (`MTLIndirectCommandTypeDrawIndexed`
-alone), patch draws (`MTLIndirectCommandTypeDrawPatches` alone) or indexed patch draws
-(`MTLIndirectCommandTypeDrawIndexedPatches` alone) that inherit the executing encoder's pipeline
-state (`inheritPipelineState`) and bind their own vertex and fragment buffers
+(`MTLIndirectCommandTypeDraw`), indexed triangle draws (`MTLIndirectCommandTypeDrawIndexed`),
+patch draws (`MTLIndirectCommandTypeDrawPatches`) and indexed patch draws
+(`MTLIndirectCommandTypeDrawIndexedPatches`), one type or several in a buffer, that inherit the
+executing encoder's pipeline state (`inheritPipelineState`) and bind their own vertex and fragment buffers
 (`inheritBuffers` false), at most 31 of each stage. What a draw
 writes into the commands, an execution in a later encoder of its command buffer reads: a render
 pass's end orders its writes before every later command.
 
 - The floor enables the two extensions where the device reports both features, the Vulkan index
   buffer input mode, the vertex and fragment stages in `supportedIndirectCommandsShaderStages`,
-  and a stride and a token offset of the largest record (544 bytes), and keeps the device's limits
+  and a stride and a token offset of the largest record (560 bytes), and keeps the device's limits
   in `floor::IndirectCommandLimits`: `maxIndirectSequenceCount` (`sequences`, the most commands
   of a buffer), `maxIndirectCommandsTokenCount` (`tokens`), `maxIndirectCommandsTokenOffset`
   (`token_offset`), `maxIndirectCommandsIndirectStride` (`stride`), and whether
   `supportedIndirectCommandsShaderStages` holds the tessellation control and evaluation stages
   (`tessellation_stages`), which an execution of patch draws of either kind runs: without them a
-  buffer of them is refused (`TessellationStages`, below). lavapipe and NVIDIA's 620.70.06 list both stages
+  buffer of patch draws alone is refused at its making, and one that holds plain or indexed draws
+  too at an execution of patches (`TessellationStages`, below). lavapipe and NVIDIA's 620.70.06 list both stages
   (`vulkaninfo`).
 - Its records are a Private block in the layout `metal2vulkan::pipeline::IndirectDrawLayout` names:
-  a 24-byte header (the capacity, the vertex and fragment slots a command holds, the stride, and
-  the index address a reset command binds), then one command a stride: an 8-byte word a slot, the
-  index buffer token's 16 bytes, 8 bytes for an indexed patch draw's control-point indices'
-  address, 4 bytes for the sequence index and the indexed draw's 20 bytes (160 bytes for 7 vertex
-  and 7 fragment slots, 544 at most). Every field an execution reads as a token lies before the
+  a 32-byte header (the capacity, the vertex and fragment slots a command holds, the stride, the
+  index address a reset command and a plain draw bind, and the nil buffer's address), then one
+  command a stride: an 8-byte word a slot, the index buffer token's 16 bytes, 8 bytes for an
+  indexed patch draw's control-point indices' address, 4 bytes for the sequence index, the indexed
+  draw's 20 bytes and a plain draw's 16 (176 bytes for 7 vertex and 7 fragment slots, 560 at
+  most). Every field an execution reads as a token lies before the
   draw, as a command layout's token order asks
   (`VUID-VkIndirectCommandsLayoutCreateInfoEXT-pTokens-11103`), so every kind's command holds the
-  8 bytes of the control-point indices' address, read only by indexed patch draws. A buffer of plain draws takes the
-  same records, its draw's 16 bytes where the indexed draw's start and the index token's unread,
-  so an encoding writes one shape whatever buffer it reaches. A buffer of patch draws takes them
-  too: its draw's 16 bytes (the patch count, the instances, the patch start and the base
-  instance) where a plain draw's go, and in the index token's 16 bytes the tessellation factors'
-  address and the patch indices' (0 for none); a buffer of indexed patch draws holds the
-  control-point indices' address too. `gpu_resource_id` is the header's
+  8 bytes of the control-point indices' address, read only by indexed patch draws. Every kind
+  takes the same records, so an encoding writes one shape whatever buffer it reaches: a plain draw
+  writes its 16 bytes at a place of its own past the indexed draw's, an index count of 0 at the
+  indexed draw's and a reset command's index token; an indexed draw writes a vertex count of 0 at
+  the plain draw's place; so a layout of either kind reads a command of the other as a draw of
+  nothing. A patch draw writes its draw's 16 bytes (the patch count, the instances, the patch
+  start and the base instance) where an indexed draw's go, a vertex count of 0 at the plain
+  draw's place, and in the index token's 16 bytes the tessellation factors' address and the
+  patch indices' (0 for none); an indexed patch draw writes the control-point indices' address
+  too. `gpu_resource_id` is the header's
   device address, which the consumer writes into an argument buffer's `command_buffer` member; a
   function's `set_vertex_buffer`, `set_fragment_buffer`, `draw_primitives`,
   `draw_indexed_primitives`, `draw_patches`, `draw_indexed_patches` and `reset` of a
@@ -6062,18 +6735,26 @@ pass's end orders its writes before every later command.
   `BlitCommandEncoder::reset_commands_in_buffer` copies the same commands over its range, and
   `optimize_indirect_command_buffer` records nothing.
 - `RenderCommandEncoder::execute_commands_in_buffer` runs the range in parts, in order, the last
-  part the rest: one `vkCmdExecuteGeneratedCommandsEXT` a part, a sequence a command, with the
-  encoder's pipeline state and render state: a push constant token for each slot word the state's
+  part the rest: one `vkCmdExecuteGeneratedCommandsEXT` a part, a sequence a command, of the kind
+  of draw the encoder's pipeline state draws, with that state and the encoder's render state. A
+  state whose vertex function is post-tessellation draws its patch kind (patch draws for a
+  control-point index type of none, else indexed patch draws); any other state draws plain and
+  indexed draws, and where the buffer holds both kinds, each command is a part of its own, run
+  through the plain draws' layout and then the indexed draws', two executions a command, in
+  command order (known gaps, below). Each execution takes a push constant token for each slot word the state's
   functions read, and, for patch draws, for the factors' and the patch indices' addresses (and an
   indexed patch draw's control-point indices'), which the state's control stage reads, then, for indexed draws, the index buffer token, then a
-  sequence index token and the draw token of the buffer's kind (a layout of draws that are not
+  sequence index token and the draw token of the executed kind (a layout of draws that are not
   indexed triangle draws holds no index buffer token, `VUID-VkIndirectCommandsLayoutCreateInfoEXT-pTokens-11095`). An
   execution of patch draws of either kind draws a patch list, each patch one vertex as a direct `draw_patches`
-  draws it, with a state whose vertex function is post-tessellation (another state is
-  `Refusal::PatchDraw`, as is a post-tessellation state with a buffer of other draws; patch draws
-  with a state of a control-point index type are `Refusal::PatchDrawWithIndexType`, and indexed
-  patch draws with a state of none `Refusal::IndexedPatchDrawWithoutIndexType`, as direct draws
-  are), and its
+  draws it, with a state whose vertex function is post-tessellation (a state that is not, with a
+  buffer of patch draws alone, is `Refusal::PatchDraw`, as is a post-tessellation state with a
+  buffer of no patch draws; a state of a control-point index type with a buffer of patch draws and
+  no indexed patch draws is `Refusal::PatchDrawWithIndexType`, and a state of none with a buffer
+  of indexed patch draws and no patch draws `Refusal::IndexedPatchDrawWithoutIndexType`, as direct
+  draws are). A command of a kind the state does not draw (a patch draw under a state that is not
+  post-tessellation, or a plain or indexed draw under one that is), which Metal does not define
+  either, is not checked: the execution reads its arguments as its own kind's. Its
   layout and its execution name the tessellation control and evaluation stages beside the vertex
   and fragment ones; it reads no tessellation factor buffer of the encoder's. A
   part is the most commands whose preprocess bytes, as
@@ -6126,6 +6807,28 @@ pass's end orders its writes before every later command.
 
 ### Known gaps of indirect command buffers
 
+- A buffer whose `commandTypes` holds both `MTLIndirectCommandTypeDraw` and
+  `MTLIndirectCommandTypeDrawIndexed`, executed with a render pipeline state without tessellation,
+  costs two executions a command, where Metal runs one execution for the whole range: an
+  `executeCommandsInBuffer:withRange:` over 16 such commands took 175,549 user-space CPU
+  instructions to encode, about 5,500 an execution, against 9,335 over 16 commands of a buffer of
+  indexed draws alone, about 19 times as many (release build, RX 7900 XTX, medians of 3 runs of
+  `every_device_counts_an_execution_s_instructions`). No other buffer pays it: a buffer of one draw
+  type, and patch draws of either type with a post-tessellation state, run one execution a part.
+  Serving both kinds costs every execution a little, a buffer of one kind included: over 16
+  commands of indexed draws 9,335 instructions against 9,113 in a build without buffers of two
+  kinds on the XTX (2.4% more), and 10,700 against 10,588 on an RTX 3090 (1.1%); over 1 command
+  13,575 against 13,362 (1.6%) and 26,149 against 25,931 (0.8%), in the same runs.
+  Such a buffer runs each command as a part of its own through each kind's layout, the plain
+  draws' then the indexed draws': two `vkCmdExecuteGeneratedCommandsEXT` a command, each with the
+  command pushed before it and its own preprocess in the execution's region, of which only the
+  command's own kind draws (the other reads a count of 0). A command layout takes one draw token
+  (`VUID-VkIndirectCommandsLayoutCreateInfoEXT-pTokens-11100`), and two executions over the whole
+  range would draw every plain command before every indexed one. So such an execution of N
+  commands also pays 2N execute calls' GPU time (about 28 us a call on an RTX 3090 and 4.0 on an RX
+  7900 XTX, below). Its two shapes (each kind's, of one command) are kept among the device's 256,
+  and its region, like every execution's, belongs to the command buffer that records it and goes
+  back to the device's pool when that completes.
 - An execution over a range a buffer holds runs its parts from command 0: each part wholly before
   the range's location runs no command but costs its execution (below), and the part that holds
   the location runs its commands before it, at most a part's less one, each costing its vertex
@@ -6148,6 +6851,10 @@ pass's end orders its writes before every later command.
   (after a draw under a `Boolean` or `Counting` mode) the rendering cannot end, so such an execution
   is refused, `Gap::Draw` of `DrawKind::VisibilityResultInterrupt`, counted in
   `Metrics::visibility_interrupts_refused`; one before the mode's first draw runs.
+- A kernel that encodes a command naming a nil buffer (a vertex or fragment buffer, an indexed
+  draw's indices, a patch draw's factors or control-point indices) writes the nil buffer's address
+  in its place, so the execution reads its 64 KiB of zeros rather than address 0. A read 64 KiB or
+  more past that buffer reads past its zeros, and a write through it lands in them.
 - A state made with `supportIndirectCommandBuffers` pays one 8-byte load a vertex on its direct
   draws too: its vertex function reads the execution range.
 - A state made with `supportIndirectCommandBuffers` whose vertex descriptor has a layout of
@@ -6216,7 +6923,8 @@ pass's end orders its writes before every later command.
      first command (4 bytes each), then any other leading word (4 bytes each);
   4. its buffer slots' words, in slot order (8 bytes each);
   5. its other fields, including, for each slot it reads at an offset that is not a
-     translation-time constant, that slot's bounds and the zero range's address (8 bytes each);
+     translation-time constant or by a load made where the program did not run it, that slot's
+     bounds and the zero range's address (8 bytes each);
   6. 24 bytes of gap and a 4-byte tail word, or its last bounds field as the tail.
   From the first field that does not fit, its fields sit in its parameter block. So a vertex
   function with no other leading address pushes 25 slot words ((248 - 16 - 28) / 8, rounded down)
@@ -6276,15 +6984,11 @@ pass's end orders its writes before every later command.
   `VK_KHR_maintenance5` but not `VK_EXT_device_generated_commands` (`vulkaninfo`), an indirect
   command buffer is refused the same way.
 - Refused by `Gap::IndirectCommandBuffers`, naming its `IndirectCommandsKind`: command types other
-  than plain draws alone, indexed draws alone, patch draws alone or indexed patch draws alone
-  (`CommandTypes`), two of them together included: a
-  command layout takes one draw token (`VUID-VkIndirectCommandsLayoutCreateInfoEXT-pTokens-11100`),
-  and no form found draws both kinds in command order at a bounded cost (two executions over the
-  same records reorder the commands; an execution of each command costs two a command; indices
-  counting up from 0 hold only as many vertices as a bound buffer of them), patch draws of either
-  kind on a device
+  than the four draws, or none (`CommandTypes`, which names the descriptor's types), patch draws of
+  either kind on a device
   whose `supportedIndirectCommandsShaderStages` lacks the tessellation control or evaluation stage
-  (`TessellationStages`), commands that set their
+  (`TessellationStages`: a buffer of patch draws alone at its making, one of other draws too at an
+  execution of patches), commands that set their
   own pipeline state
   (`CommandPipelines`, on every device), commands that inherit the encoder's buffers
   (`InheritedBuffers`), more than 31 buffers of a stage (`BindCount`), a count of 0 or one past
@@ -6302,6 +7006,13 @@ pass's end orders its writes before every later command.
   `copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:`, compute commands, and a
   function's draws other than plain or indexed triangles and plain or indexed patch draws, which
   the translator refuses (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`).
+- Mesh draw commands (`MTLIndirectCommandTypeDrawMeshThreadgroups` and
+  `MTLIndirectCommandTypeDrawMeshThreads`, alone or beside other types) are refused as
+  `CommandTypes`. Two general gaps come before them: the conformance suite's three mesh command
+  cases each set their own pipeline state (`CommandPipelines`) and are encoded by the CPU, which is
+  not built. With both of those built, the mesh types take a command layout of their own (the
+  `VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT` token), with each draw's group counts and
+  threadgroup sizes, as a direct mesh draw pushes them.
 
 ## Presenting
 
@@ -6450,7 +7161,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
 | `VK_EXT_queue_family_foreign` | device, where listed | the foreign queue family that a dma-buf export's ownership transfers name |
 | `VK_EXT_image_drm_format_modifier` | device, where listed | a dma-buf surface's planes in place, as `DRM_FORMAT_MOD_LINEAR` images (`Device::new_exported_surface`) |
 | `VK_NV_linear_color_attachment` | device, where listed | an opaque handle's surface planes in place whose `LINEAR` tiling renders as a linear colour attachment alone, through the linear-attachment feature below |
-| `VK_EXT_device_fault` | device, where listed | a lost device's fault report, read once at its first loss (`DeviceLoss::fault`), through the fault-report feature below |
+| `VK_EXT_device_fault` | device, where listed | a lost device's fault report, read once at its first loss (`DeviceLoss::fault`), with each queue's last command buffers (`DeviceFault::recent`), through the fault-report feature below |
 | `VK_EXT_pipeline_robustness` | device, where listed | a kernel's buffers bound as storage buffers of set 0, contained by its pipeline's robust buffer access 2, through the pipeline-robustness feature below (Bound kernel buffers) |
 | `VK_KHR_maintenance8` | device, where listed | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand, through the optional feature `maintenance8` below |
 | `VK_EXT_extended_dynamic_state` | device, where listed | no state and no form of the runtime's: every render pipeline's dynamic state is Vulkan 1.3's. Enabled, with the extended-dynamic-state feature below, for a driver that keys work of its own on it (Extended dynamic state, below) |
@@ -6460,6 +7171,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
 | `VK_EXT_device_generated_commands` | device, with indirect command buffers | an indirect command buffer's execution, through `deviceGeneratedCommands`, enabled where the device reports it with the limits an execution needs (Indirect command buffers, above) |
 | `VK_KHR_maintenance5` | device, with indirect command buffers | the preprocess buffers' usage flag (`VkBufferUsageFlags2CreateInfoKHR`), through `maintenance5`, enabled with the extension above alone |
 | `VK_KHR_fragment_shader_barycentric` | device, where reported | a fragment function's `[[barycentric_coord]]`, through the barycentric feature below; `Device::extensions` names it only where that feature is enabled |
+| `VK_EXT_mesh_shader` | device, with the mesh stages | Metal's object and mesh functions, as task and mesh shaders, through the mesh-stage features below (Mesh stages, below); `Device::extensions` names it only with all three |
 
 ### Features
 
@@ -6653,39 +7365,39 @@ pipeline states). So `Device::extensions` names the extension only with its feat
 
 ### Limits
 
-The descriptor limits are what the runtime's fixed arrays need: 65,536 sampled textures, 65,536
-storage textures and 65,536 level elements, 65,536 read and 65,536 written texture buffers, and three arrays of 8,000
-samplers, one per use (plain, depth comparison, integer texture): 4,000 indices and 4,000 variant
-elements each (Set 1 and index grants). A read texture buffer (a uniform texel buffer) counts
-against the sampled-image limits and a written one (a storage texel buffer) against the
-storage-image limits. Vulkan requires at least 500,000 of each texture and sampler limit and of
-the two resource totals on a device that supports `descriptorIndexing`, as every lab device does.
-4,000 is Vulkan's minimum `maxSamplerAllocationCount`. Of the lab's devices, the least
+The descriptor limits are what the runtime's fixed arrays need: 65,536 sampled textures with their
+65,536 second elements, 65,536 storage textures and 65,536 level elements, 65,536 read and 65,536
+written texture buffers, and three arrays of 8,000 samplers, one per use (plain, depth comparison,
+integer texture): 4,000 indices and 4,000 variant elements each (Set 1 and index grants). A read
+texture buffer (a uniform texel buffer) counts against the sampled-image limits and a written one (a
+storage texel buffer) against the storage-image limits. Vulkan requires at least 500,000 of each
+texture and sampler limit and of the two resource totals on a device that supports
+`descriptorIndexing`, as every lab device does. 4,000 is Vulkan's minimum
+`maxSamplerAllocationCount`. Of the lab's devices, the least
 `maxPerStageDescriptorUpdateAfterBindSamplers` and `maxDescriptorSetUpdateAfterBindSamplers` is
 500,000 (MoltenVK on an Apple M3 Max) and the least `maxUpdateAfterBindDescriptorsInAllPools`
-1,048,576 (Intel UHD Graphics 630 on Windows). The compute limits let a threadgroup take
-Metal's 1,024 threads in any shape up to 1,024 by 1,024 by 64. `maxColorAttachments` holds
-Metal's eight color attachments on every device; Vulkan 1.3 requires 4 of it, and Vulkan 1.4 8.
+1,048,576 (Intel UHD Graphics 630 on Windows). The compute limits let a threadgroup take Metal's
+1,024 threads in any shape up to 1,024 by 1,024 by 64. `maxColorAttachments` holds Metal's eight
+color attachments on every device; Vulkan 1.3 requires 4 of it, and Vulkan 1.4 8.
 `maxFragmentOutputAttachments` holds a fragment function's output to each of them; Vulkan 1.3 and
-1.4 require 4 of it, and Roadmap 2026 8.
-A Boolean limit's minimum is 1,
-`VK_TRUE`; `timestampValidBits` is the queue family's. No `maxPushConstantsSize` is asked: the
-push window, and the pipeline layout's one push range, is the device's `maxPushConstantsSize` up to
-256 bytes (`metal2vulkan::device::DeviceProfile::push_window`), at least Vulkan's least, 128, and a
-function's fields past it go to a parameter block whose address the window holds. On a device
-below 256 an indirect command reaches fewer vertex slots (Known gaps of indirect command buffers).
+1.4 require 4 of it, and Roadmap 2026 8. A Boolean limit's minimum is 1, `VK_TRUE`;
+`timestampValidBits` is the queue family's. No `maxPushConstantsSize` is asked: the push window, and
+the pipeline layout's one push range, is the device's `maxPushConstantsSize` up to 256 bytes
+(`metal2vulkan::device::DeviceProfile::push_window`), at least Vulkan's least, 128, and a function's
+fields past it go to a parameter block whose address the window holds. On a device below 256 an
+indirect command reaches fewer vertex slots (Known gaps of indirect command buffers).
 
 | Limit | Minimum | Used for |
 |---|---|---|
-| `maxPerStageDescriptorUpdateAfterBindSampledImages` | `131072` | the sampled-texture and read texture-buffer arrays |
-| `maxDescriptorSetUpdateAfterBindSampledImages` | `131072` | the sampled-texture and read texture-buffer arrays |
+| `maxPerStageDescriptorUpdateAfterBindSampledImages` | `196608` | the sampled-texture array with its second elements, and the read texture-buffer array |
+| `maxDescriptorSetUpdateAfterBindSampledImages` | `196608` | the sampled-texture array with its second elements, and the read texture-buffer array |
 | `maxPerStageDescriptorUpdateAfterBindStorageImages` | `196608` | the storage-texture array with its level elements, and the written texture-buffer array |
 | `maxDescriptorSetUpdateAfterBindStorageImages` | `196608` | the storage-texture array with its level elements, and the written texture-buffer array |
 | `maxPerStageDescriptorUpdateAfterBindSamplers` | `24000` | the three sampler arrays; the lab's least is 500,000 |
 | `maxDescriptorSetUpdateAfterBindSamplers` | `24000` | the three sampler arrays; the lab's least is 500,000 |
 | `maxSamplerAllocationCount` | `4000` | Vulkan's minimum: live samplers |
-| `maxPerStageUpdateAfterBindResources` | `327680` | the four texture and texture-buffer arrays, the level elements among them, in one stage; a fragment stage needs its `maxColorAttachments` more |
-| `maxUpdateAfterBindDescriptorsInAllPools` | `351680` | all seven arrays; the lab's least is 1,048,576 |
+| `maxPerStageUpdateAfterBindResources` | `393216` | the four texture and texture-buffer arrays, the second and level elements among them, in one stage; a fragment stage needs its `maxColorAttachments` more |
+| `maxUpdateAfterBindDescriptorsInAllPools` | `417216` | all seven arrays; the lab's least is 1,048,576 |
 | `maxComputeWorkGroupInvocations` | `1024` | Metal's most threads per threadgroup |
 | `maxComputeWorkGroupSize[0]` | `1024` | a threadgroup's width |
 | `maxComputeWorkGroupSize[1]` | `1024` | a threadgroup's height |
@@ -6793,19 +7505,15 @@ blocks), and only that call makes a sparse buffer. Elsewhere the call refuses.
 
 ### Attachment reads
 
-A draw that reads, through a texture, an attachment its own pass renders (Metal's read of a
-render target) is built where the device's descriptor limits hold the sampled-texture array's
-second elements beside the floor's arrays: 65,536 sampled images more than the limits above name
-(`maxPerStageDescriptorUpdateAfterBindSampledImages`,
-`maxDescriptorSetUpdateAfterBindSampledImages`, `maxPerStageUpdateAfterBindResources` and
-`maxUpdateAfterBindDescriptorsInAllPools`); a device without them refuses such a draw
-(`Gap::Draw` of `DrawKind::AttachmentRead`), and is otherwise the same
-(`floor::Capabilities::attachment_reads`). The draw reads through the attachment feedback loop
-where the device also lists the extension marked "with the feedback loop" above and reports the
-feature below, which device creation then enables, and neither otherwise
-(`floor::Capabilities::feedback_loop`). A device that reads attachments without them reads
-through a copy of the image into its shadow (Render encoders), a known gap. AMD's Windows driver
-is expected to take the loop, not verified in the lab (public reports of it list
+A draw that reads, through a texture, an attachment its own pass renders (Metal's read of a render
+target) is built on every device: the floor's limits above hold the sampled-texture array's second
+elements (`floor::Capabilities::attachment_reads` is always true). The draw reads through the
+attachment feedback loop where the device also lists the extension marked "with the feedback loop"
+above and reports the feature below, which device creation then enables, and neither otherwise
+(`floor::Capabilities::feedback_loop`). A device that reads attachments without them reads through a
+copy of the image into its shadow, and renders every pass through a render pass object (Render
+encoders), known gaps. AMD's Windows driver is expected
+to take the loop, not verified in the lab (public reports of it list
 `VK_EXT_attachment_feedback_loop_layout` from 2.0.250 on).
 
 | Attachment-read feature | Structure | Used for |
@@ -6931,6 +7639,29 @@ waited for), and the nearest range below and above. Each range is noted as it is
 is freed; nothing else runs before the loss. Images, which Vulkan gives no device address, and the
 zero source and staging memory, which only copies reach, are not placed.
 
+The report also names each live queue's last 8 command buffers committed (`DeviceFault::recent`, one
+line each by `RecentCommandBuffer`'s `Display`), in commit order. Each is named by the tag the
+consumer gave it (`CommandBuffer::set_tag`, 0 where none), with its commit's host time, whether it
+had retired, how many pipeline states its encoders set, and the first 4 states and the last 4 after
+them, each by its kind and the tag the consumer gave the state (`ComputePipelineState::set_tag`,
+`RenderPipelineState::set_tag`). A tag changes no behaviour; it is only reported, and read back by
+each type's `tag()`. Setting the state an encoder already has is not counted. The record is fixed
+memory: an encoder's state set writes a word and a count into its command buffer, with no lock; a
+commit writes its command buffer into one of its queue's 8 slots under the work lock it already
+holds; a retirement marks the slot. The report reads them under the same lock, and so does
+`Device::recent_command_buffers`, which the consumer may call at any time; nothing else reads them.
+Not recorded: a command buffer committed after the loss, which ends at once; one ended before it
+ran; and a queue dropped before the loss. Its cost, measured on a Radeon 780M (RADV, Mesa 26.2.6)
+with the harness against the runtime without it, two runs of each: about 130 more user-space
+instructions a command buffer in `burst_2000` (2,000 command buffers of one dispatch, 0.5% of its
+count), and none a draw or a dispatch past the noise of the two runs (`draw_2000`, `bind_2000`,
+`dispatch_chain`); the lock budget's three counts did not change.
+
+A device that does not list `VK_EXT_device_fault` gives no fault report (`DeviceLoss::fault` is
+None). Its record of recent command buffers is kept all the same, and
+`Device::recent_command_buffers` reads it; after a loss, it names the command buffers committed up
+to the loss. Lavapipe (Mesa 26.2.4) lists none.
+
 | Fault-report feature | Structure | Used for |
 |---|---|---|
 | `deviceFault` | `VkPhysicalDeviceFaultFeaturesEXT` | the fault report of a lost device |
@@ -6956,6 +7687,37 @@ covers them all. This was read in the release's source, not reproduced in the la
 | Extended-dynamic-state feature | Structure | Used for |
 |---|---|---|
 | `extendedDynamicState` | `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT` | no state of the runtime's; RADV 26.3.1's cache of fragment epilogs, which a depth or stencil output under a dynamic test enable draws through |
+
+### Mesh stages
+
+Where the device lists `VK_EXT_mesh_shader` and reports all three features below, device creation
+enables the extension and the three, and none of them otherwise (`floor::MESH_EXTENSIONS`). An
+object function is a task shader and a mesh function a mesh shader, and an object grid past the
+task limits runs in pieces of one multi-draw, so a device that lacks any one of the three takes no
+mesh render pipeline state: the translator refuses it, `Unsupported{MeshShading}` naming what the
+device lacks. No answer chooses a second form.
+
+| Mesh-stage feature | Structure | Used for |
+|---|---|---|
+| `taskShader` | `VkPhysicalDeviceMeshShaderFeaturesEXT` | an object function, as a task shader |
+| `meshShader` | `VkPhysicalDeviceMeshShaderFeaturesEXT` | a mesh function, as a mesh shader |
+| `multiDrawIndirect` | `VkPhysicalDeviceFeatures` | an object grid past the task stage's limits, drawn as pieces of one multi-draw of host-written records |
+
+Of the venues run, four list no `VK_EXT_mesh_shader`, so a mesh render pipeline state is refused
+there (vulkaninfo on each): the Radeon RX 550 (RADV, Mesa 26.2.6), the Iris Xe (ANV, Mesa 26.2.6),
+and the M3 Max under KosmicKrisp (Mesa 26.3.1) and under MoltenVK (1.4.2). The others list it with
+all three features, under these limits (vulkaninfo on each):
+
+| Card (driver) | `maxTaskWorkGroupCount`; total | Task invocations and width | Mesh invocations and width | `maxTaskPayloadAndSharedMemorySize` |
+|---|---|---|---|---|
+| RTX 3090, RTX 2080 (NVIDIA 620.70.06); RTX 5080 Laptop (NVIDIA 615.71.09) | (4,194,304, 65,535, 65,535); 4,194,304 | 128 | 128 | 32,768 |
+| RX 7900 XTX, Radeon 780M (RADV, Mesa 26.2.6) | (65,535, 65,535, 65,535); 4,194,304 | 1,024 | 256 | 65,536 |
+| lavapipe (Mesa 26.2.4 and 26.2.6) | (65,536, 65,536, 65,536); 4,194,304 | 1,024 | 1,024 | 32,768 |
+
+A stage's thread maximum is Metal's capped by its invocations and width, so on the NVIDIA cards a
+state answers at most 128 for each stage where Metal answers up to 1,024, and a draw of a larger
+threadgroup is `Limit::MeshThreadgroupThreads`; on the AMD cards the mesh stage's cap is 256. An
+object grid past the task count or total is drawn in pieces (Known gaps of render pipeline states).
 
 ### Not enabled
 

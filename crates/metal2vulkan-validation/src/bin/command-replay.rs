@@ -5,7 +5,8 @@
 //! [--blobs DIR] [--managed one-copy|two-copy]
 //! [--until-frame F] [--past-range yes|no] [--states-only yes|no] [--state-log FILE]
 //! [--state-threads N] [--state-keys KEY,...] [--state-digests yes|no] [--gpu-wait-timeout SECONDS]
-//! [--video-handle dma-buf|opaque-fd|opaque-win32] [--check-presents F,...]` plays the stream
+//! [--video-handle dma-buf|opaque-fd|opaque-win32] [--check-presents F,...]
+//! [--live-texture FORMAT]` plays the stream
 //! whose first segment is `FILE` through the runtime (with `--states-only yes`, its device,
 //! library, function and pipeline state records and its presents alone, every other call passed
 //! over, and no judged metric), with
@@ -13,6 +14,11 @@
 //! route, the handle its video surfaces are made with (a dma-buf unless it says otherwise; an NT
 //! handle, `opaque-win32`, on a Windows host), and where given, the handle and multiples of the
 //! stream's exported surfaces in place of the recorded ones, and
+//! `--live-texture FORMAT` (an `MTLPixelFormat` name) holding one 2 by 2 texture of that format
+//! (64 by 16 over a buffer's two planes for a format the runtime holds as its planes) live from
+//! the device's start to its end, which no recorded call reaches (a measurement's
+//! arm: contents the runtime chooses by what lives on the device run as they would beside such
+//! a texture), and
 //! `--gpu-wait-timeout` bounding each device wait (10 s unless it says otherwise; a CPU device's
 //! work can take longer than a GPU's), `--managed`
 //! telling the runtime how the recording device kept Managed buffers where the stream has no
@@ -127,12 +133,14 @@
 //! had each shape of arguments and answers (`Value::shape`: kinds and map keys, no data), most
 //! first: what a stream asks of a player without what it holds.
 //!
-//! Every subcommand takes the options shown for it and no other: an option it does not take is a
-//! bad command line (`--NAME is not an option of SUBCOMMAND`, exit status 2), and nothing runs.
+//! Every subcommand takes the options shown for it, each once, and no other: an option it does not
+//! take is a bad command line (`--NAME is not an option of SUBCOMMAND`, exit status 2), and so is
+//! an option given twice (`--NAME is given twice`); either way nothing runs.
 //!
 //! GUEST DATA: a stream recorded from a guest, its blobs and the reports are the consumer's: they
 //! stay on the hosts the guest data rule allows and are never committed.
 
+use metal2vulkan_runtime as rt;
 use metal2vulkan_validation::gpu::wait::{parse_wait_timeout, set_wait_timeout, WAIT_TIMEOUT_FLAG};
 use metal2vulkan_validation::gpu::DeviceType;
 use metal2vulkan_validation::replay::{
@@ -154,6 +162,7 @@ const USAGE: &str = "usage: command-replay play --stream FILE --out DIR --device
                      [--states-only yes|no] [--state-log FILE] [--state-threads N] \
                      [--state-keys KEY,...] [--state-digests yes|no] [--gpu-wait-timeout SECONDS] [--video-handle dma-buf|opaque-fd|opaque-win32] \
                      [--check-presents F,...] [--read-device-copies yes|no] [--prepass-width N] \
+                     [--live-texture FORMAT] \
                      [--dump-command-buffers LIST --dump-dir DIR]\n       \
                      command-replay compare-dumps --a DIR --b DIR\n       \
                      command-replay compare-plays --a REPORT --b REPORT [--frame F]\n       \
@@ -181,6 +190,7 @@ fn main() {
         "check-presents",
         "read-device-copies",
         "prepass-width",
+        "live-texture",
         "dump-command-buffers",
         "dump-dir",
     ];
@@ -218,9 +228,9 @@ fn main() {
     std::process::exit(code);
 }
 
-/// `run` on the options `args` give, or 2 where they lack one of `required` or name one that is
-/// neither required nor `optional`: an option `command` does not take is a bad command line, never
-/// passed over.
+/// `run` on the options `args` give, or 2 where they lack one of `required`, name one that is
+/// neither required nor `optional`, or name one twice: an option `command` does not take is a bad
+/// command line, never passed over, and so is a repeated one, never taken at its last value.
 fn with_options(
     command: &str,
     args: &[String],
@@ -253,7 +263,9 @@ fn options(
             return Err(format!("{flag} is not an option of {command}"));
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
-        out.insert(name.to_string(), value.clone());
+        if out.insert(name.to_string(), value.clone()).is_some() {
+            return Err(format!("{flag} is given twice"));
+        }
     }
     for name in required {
         if !out.contains_key(*name) {
@@ -762,6 +774,18 @@ fn play(options: &BTreeMap<String, String>) -> i32 {
             return 2;
         }
     };
+    let live = match options.get("live-texture") {
+        None => None,
+        Some(name) => match rt::PixelFormat::from_name(name) {
+            Some(format) => Some(format),
+            None => {
+                report.line(&format!(
+                    "error live-texture: {name} is no MTLPixelFormat name"
+                ));
+                return 2;
+            }
+        },
+    };
     let video = match options
         .get("video-handle")
         .map(|name| VideoHandle::parse(name))
@@ -842,6 +866,22 @@ fn play(options: &BTreeMap<String, String>) -> i32 {
             };
             let backend = match video {
                 Some(handle) => backend.with_video_handle(handle),
+                None => backend,
+            };
+            let backend = match live {
+                Some(format) => match backend.with_live_texture(format) {
+                    Ok(backend) => {
+                        report.line(&format!(
+                            "live texture {} held through the play",
+                            format.name()
+                        ));
+                        backend
+                    }
+                    Err(error) => {
+                        report.line(&format!("error live-texture: {error}"));
+                        return 2;
+                    }
+                },
                 None => backend,
             };
             if state_log.is_some() || state_threads > 0 || state_keys.is_some() || state_digests {

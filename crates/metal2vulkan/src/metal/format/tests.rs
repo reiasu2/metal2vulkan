@@ -72,7 +72,7 @@ fn refused_formats_are_exactly_the_documented_set() {
     }
     let count = |class: &str| refused.get(class).map_or(0, Vec::len);
     assert_eq!(refused["placeholder"], [P::Invalid, P::Unspecialized]);
-    // The two-plane extended-range pair is held raw, the 4:2:2 pair through its decoded twin.
+    // The two-plane extended-range pair is held raw, the 4:2:2 pair as its bytes.
     // The 68 two-plane YCbCr formats but `YCBCR8_420_2P`, and the 3 others Metal makes no
     // texture of from a descriptor alone.
     // - `YCBCR10_420_2P`, `RGB10_420_2P` and the `_sRGB` twins of the 4:2:0 converted pair, made
@@ -123,17 +123,12 @@ fn direct_formats_round_trip() {
             assert_eq!(byte_format(pf), Some(candidates[0].format), "{pf:?}");
             continue;
         }
-        // A PVRTC RGB, 4:2:2 or ASTC 4x2 or 8x4 format, held through its decoded twin's view
-        // alone, has no direct format: no Vulkan format holds its blocks as Metal reads them.
+        // A PVRTC RGB or ASTC 4x2 or 8x4 format, held through its decoded twin's view alone,
+        // has no direct format: no Vulkan format holds its blocks as Metal reads them.
         if candidates[0].emulation == FormatEmulation::Decoded {
             assert_eq!(direct_format(pf), None, "{pf:?}");
             let pvrtc = crate::bind::PvrtcDecode::of(pf).is_some();
-            assert!(
-                pvrtc
-                    || matches!(pf, PixelFormat::GBGR422 | PixelFormat::BGRG422)
-                    || crate::bind::AstcDecode::of(pf).is_some(),
-                "{pf:?}"
-            );
+            assert!(pvrtc || crate::bind::AstcDecode::of(pf).is_some(), "{pf:?}");
             continue;
         }
         assert_eq!(direct_format(pf), Some(candidates[0].format));
@@ -145,6 +140,35 @@ fn direct_formats_round_trip() {
         match candidates[0].emulation {
             FormatEmulation::Direct => back.entry(candidates[0].format).or_default().push(pf),
             FormatEmulation::ExtendedRange => {}
+            // `BGR10_XR`'s and `BGRA10_XR`'s bits in the UNORM format of the same bits, which
+            // `BGR10A2Unorm` and `RGBA16Unorm` hold directly, and `RGB10A8_2P_XR10`'s color
+            // plane as `BGR10_XR`'s; no raw-held form names them, and the image is the only
+            // candidate, for its attachments too.
+            FormatEmulation::ExtendedRangeUnorm => {
+                assert!(
+                    matches!(
+                        pf,
+                        PixelFormat::BGR10XR | PixelFormat::BGRA10XR | PixelFormat::RGB10A82PXR10
+                    ),
+                    "{pf:?}"
+                );
+                assert_eq!(
+                    second_plane(pf).is_some(),
+                    pf == PixelFormat::RGB10A82PXR10,
+                    "{pf:?}"
+                );
+                assert!(
+                    extended_unorm(pf) && ExtendedRange::of(pf).is_none(),
+                    "{pf:?}"
+                );
+                assert!(!crate::metal::texel_format::crosses_classes(pf), "{pf:?}");
+                assert_eq!(candidates.len(), 1, "{pf:?}");
+                assert_eq!(
+                    write_conversion(pf),
+                    Some(WriteConversion::Encoded),
+                    "{pf:?}"
+                );
+            }
             FormatEmulation::RotatedView => assert_eq!(pf, PixelFormat::ARGB8Unorm),
             FormatEmulation::YCbCr => assert!(ycbcr_format(pf).is_some(), "{pf:?}"),
             // An RGBX format's bytes are its RGBA twin's, which converts in the shader.
@@ -155,6 +179,14 @@ fn direct_formats_round_trip() {
                     ExtendedRange::of(pf).is_some_and(ExtendedRange::bfloat),
                     "{pf:?}"
                 )
+            }
+            // A 4:2:2 format's bytes in `R8G8_UNORM`, which `RG8Unorm` holds directly.
+            FormatEmulation::ChromaPairs => {
+                assert!(
+                    matches!(pf, PixelFormat::GBGR422 | PixelFormat::BGRG422),
+                    "{pf:?}"
+                );
+                assert_eq!(candidates.len(), 1, "{pf:?}");
             }
             other => panic!("{pf:?}: a first candidate of {other:?}"),
         }
@@ -483,6 +515,17 @@ fn selection_on_every_committed_profile_is_sound() {
                                     };
                                     assert!(!pairs.is_empty(), "{stem} {pf:?} {set:?}");
                                     for cap in pairs {
+                                        // A sampled second plane's array, where the profile's
+                                        // limits do not hold it.
+                                        if matches!(cap, Capability::Limit { .. }) {
+                                            assert!(second_plane(pf).is_some(), "{cap:?}");
+                                            assert!(set.contains(&FormatUsage::SampledImage));
+                                            assert_eq!(
+                                                Some(cap),
+                                                profile.second_plane_limit().as_ref()
+                                            );
+                                            continue;
+                                        }
                                         let Capability::Format { format, usage } = *cap else {
                                             panic!("{cap:?}");
                                         };
@@ -492,9 +535,9 @@ fn selection_on_every_committed_profile_is_sound() {
                                 }
                             }
                             Needs::NotImplemented => assert!(
-                                candidates
+                                candidates.iter().all(|c| !set
                                     .iter()
-                                    .all(|c| !set.iter().all(|&u| c.emulation.admits(u))),
+                                    .all(|&u| c.emulation.admits(u) && planes_admit(pf, u))),
                                 "{stem} {pf:?} {set:?}"
                             ),
                             other => panic!("{stem} {pf:?} {set:?}: {other:?}"),
@@ -1741,43 +1784,6 @@ fn storage_choices_on_committed_profiles_are_declarable() {
     }
 }
 
-/// A storage choice that exchanges red and blue in the shader (`SwizzleBgra`, `SrgbEncodeBgra`) is
-/// one of a format `red_blue_exchanged` names, on every committed profile and for every use, and
-/// each such format takes one on some profile: the flag a heap entry carries for it
-/// (`memory::handles::FLAG_RED_BLUE`) is what tells its member from the red-first format of its
-/// texel class.
-#[test]
-fn a_red_blue_exchange_is_a_blue_first_format_s() {
-    let mut exchanged = BTreeSet::new();
-    for (stem, dev) in committed_devices() {
-        for &pf in PixelFormat::ALL {
-            for use_ in [
-                StorageUse::READ_WRITE_TEXTURE,
-                StorageUse::texture(false, true),
-                StorageUse::texture(true, false),
-                StorageUse::texture(false, false),
-            ] {
-                let Ok(c) = storage_choice(pf, use_, dev.profile()) else {
-                    continue;
-                };
-                if matches!(
-                    c.class,
-                    StorageImageClass::SwizzleBgra | StorageImageClass::SrgbEncodeBgra
-                ) {
-                    assert!(red_blue_exchanged(pf), "{stem} {pf:?} {use_:?}: {c:?}");
-                    exchanged.insert(pf);
-                }
-            }
-        }
-    }
-    let named: BTreeSet<PixelFormat> = PixelFormat::ALL
-        .iter()
-        .copied()
-        .filter(|&pf| red_blue_exchanged(pf))
-        .collect();
-    assert_eq!(exchanged, named);
-}
-
 /// A half-float storage texture takes `Identity` on every committed profile, for every use, written
 /// or read, image or texel buffer: the device converts each value and NaN (`lower::texture`'s
 /// `half_storage_facts` and `half_write_nans` record what they note). So does another float format.
@@ -2795,6 +2801,39 @@ fn the_srgb_straggler_is_held_for_copies_alone_and_keeps_its_footprint() {
 /// one asserted here. That is the measurement, not a restatement of the rule: a red of
 /// `0.0333404541` is half 0.033325195, whose product with 15 is 0.49988, which stores 0, while the
 /// exact product 0.50011 would store 1.
+/// A color attachment whose clear the device converts into a unorm, snorm or sRGB code is
+/// `normalized_color`: the 8-, 10- and 16-bit unorm formats, the packed ones, `A8Unorm`, the snorm
+/// formats and the sRGB ones. A float, integer, extended-range or depth format is not.
+#[test]
+fn normalized_colors_are_the_unorm_snorm_and_srgb_attachments() {
+    use PixelFormat as P;
+    for pf in [
+        P::RGBA8Unorm,
+        P::BGRA8Unorm,
+        P::RGBA8UnormSRGB,
+        P::R8UnormSRGB,
+        P::RGBA16Unorm,
+        P::RGB10A2Unorm,
+        P::B5G6R5Unorm,
+        P::A8Unorm,
+        P::RG8Snorm,
+    ] {
+        assert!(normalized_color(pf), "{pf:?}");
+    }
+    for pf in [
+        P::RGBA16Float,
+        P::RGBA32Float,
+        P::RG11B10Float,
+        P::RGB9E5Float,
+        P::RGBA8Uint,
+        P::BGR10XR,
+        P::Depth16Unorm,
+        P::Depth32Float,
+    ] {
+        assert!(!normalized_color(pf), "{pf:?}");
+    }
+}
+
 #[test]
 fn the_packed_four_bit_straggler_converts_writes_through_a_half() {
     use super::word::half_unorm_code;
@@ -2896,4 +2935,51 @@ fn views_follow_metals_compatibility_rules() {
     ] {
         assert!(!views_with_usage(pf, view), "{pf:?} as {view:?}");
     }
+}
+
+/// Every swizzle of `R32Sint` that reads as the identity (18 of the 1296), of `RG16Uint` (4), of
+/// `A8Unorm` (64) and of a format of four channels (the identity alone); a depth format takes the
+/// identity alone. A swizzle that reads unchanged leaves the resource ID's word unchanged, so a
+/// texture buffer read through one has its unswizzled word.
+#[test]
+fn a_swizzle_reads_unchanged_where_each_channel_reads_its_own_value() {
+    use crate::metal::resource_word::TextureWord;
+    use crate::metal::TextureSwizzle as S;
+    use PixelFormat as P;
+    let sources = [S::Zero, S::One, S::Red, S::Green, S::Blue, S::Alpha];
+    let every: Vec<TextureSwizzleChannels> = (0..6usize.pow(4))
+        .map(|k| {
+            let pick = |at: u32| sources[k / 6usize.pow(at) % 6];
+            TextureSwizzleChannels::new(pick(0), pick(1), pick(2), pick(3))
+        })
+        .collect();
+    let unchanged = |pf| -> Vec<TextureSwizzleChannels> {
+        (every.iter().copied())
+            .filter(|&s| swizzle_reads_unchanged(pf, s))
+            .collect()
+    };
+    let r32 = unchanged(P::R32Sint);
+    assert_eq!(r32.len(), 18, "{r32:?}");
+    for s in &r32 {
+        assert_eq!(s.red, S::Red, "{s:?}");
+        assert!(matches!(s.green, S::Zero | S::Green | S::Blue), "{s:?}");
+        assert!(matches!(s.blue, S::Zero | S::Green | S::Blue), "{s:?}");
+        assert!(matches!(s.alpha, S::One | S::Alpha), "{s:?}");
+    }
+    assert_eq!(unchanged(P::RG16Uint).len(), 4);
+    assert_eq!(unchanged(P::A8Unorm).len(), 64);
+    for pf in [P::RGBA8Unorm, P::BGRA8Unorm, P::RGBA32Sint, P::Depth32Float] {
+        assert_eq!(unchanged(pf), [TextureSwizzleChannels::DEFAULT], "{pf:?}");
+    }
+    let mut checked = 0;
+    for &pf in PixelFormat::ALL {
+        let Some(own) = TextureWord::of(pf, TextureSwizzleChannels::DEFAULT) else {
+            continue;
+        };
+        for s in unchanged(pf) {
+            assert_eq!(TextureWord::of(pf, s), Some(own), "{pf:?} through {s:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked > PixelFormat::ALL.len(), "{checked}");
 }

@@ -2,8 +2,10 @@
 //! is a texture over a Shared buffer laid in place: a linear image on the buffer's memory, at the
 //! buffer's pitch (rule 3's form). Metal reads any render target so. On a device that reads
 //! attachments, the draw reads it through the attachment feedback loop where the device has the
-//! loop and its linear image query takes the feedback usage, else through a copy into its shadow,
-//! as it reads a texture of an image of its own.
+//! loop and its linear image query takes the feedback usage; on a device without the loop, at the
+//! fragment's own pixel, through the pass's input attachment where its linear image query takes
+//! the input usage; else through a copy into its shadow, as it reads a texture of an image of its
+//! own.
 //!
 //! `examples/runtime_examples`' `own_pixel_fragment` reads the attachment at the fragment's own
 //! pixel, `first_texel_fragment` at the first texel, and `colored_fragment` writes the vertices'
@@ -16,9 +18,9 @@ mod on_device {
     use crate::tests::draw::on_device::{descriptor, examples, floats, run, state, Buffers, BLUE};
     use crate::texture::TextureObject;
     use crate::{
-        Buffer, DrawKind, Error, Gap, IndexClass, LoadAction, MemoryClass, PixelFormat,
-        PrimitiveType, RenderPassDescriptor, StorageMode, StoreAction, TextureDescriptor,
-        TextureType, TextureUsage,
+        Buffer, Error, IndexClass, LoadAction, MemoryClass, PixelFormat, PrimitiveType,
+        RenderPassDescriptor, StorageMode, StoreAction, TextureDescriptor, TextureType,
+        TextureUsage,
     };
 
     /// The target's rows.
@@ -44,14 +46,15 @@ mod on_device {
     /// pitch, the rest of the buffer the sentinel: a pass that clears it to black draws, reading
     /// the target at its own pixel and at the first texel, then blue over it, then, after a
     /// memory barrier, each pixel read plus green. Each texel is then blue plus green in the
-    /// buffer at its pitch, and every other byte of the buffer the sentinel. In place on a
-    /// device that reads attachments, both reading draws read it through the feedback loop
+    /// buffer at its pitch, and every other byte of the buffer the sentinel. In place, both
+    /// reading draws read it through the feedback loop
     /// (`Metrics::attachment_loop_reads` grows by 2, nothing copied) or through its shadow (the
     /// first draw clears the shadow, the one after the barrier copies the target into it:
-    /// `Metrics::attachment_read_copies` grows by 1); a device without the loop takes the
-    /// shadow. Where the device lays the target in a copy, the target reads as any texture of an
-    /// image of its own; a device without the attachment reads refuses the reading draw,
-    /// `Gap::Draw { AttachmentRead }`. Each device prints which.
+    /// `Metrics::attachment_read_copies` grows by 1); a device without the loop reads the own
+    /// pixel in place through the pass's input attachment where the linear image took the input
+    /// usage (`Metrics::attachment_in_place_reads` grows by 2, nothing copied), and through the
+    /// shadow else. Where the device lays the target in a copy, the target reads as any texture of
+    /// an image of its own. Each device prints which.
     #[test]
     fn every_device_reads_its_target_over_a_buffer_in_place_through_a_texture() {
         let Some(library) = examples() else {
@@ -61,7 +64,7 @@ mod on_device {
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
         let first = descriptor(&library, "first_texel_fragment", PixelFormat::RGBA8Unorm);
         each_device("over_reads", |name, _, device| {
-            let (reads, looped) = (device.core().attachment_reads, device.core().feedback_loop);
+            let looped = device.core().feedback_loop;
             (device.grant_indices(IndexClass::Texture, 4096, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
@@ -129,26 +132,7 @@ mod on_device {
                 draw(encoder.set_fragment_texture(Some(&color), 0));
                 draw(encoder.set_render_pipeline_state(&reading));
                 // The pass's first read of its target: the clear's black, and none added.
-                let moved = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
-                if !reads {
-                    assert_eq!(
-                        format!("{moved:?}"),
-                        format!(
-                            "{:?}",
-                            Err::<(), _>(Error::Unsupported(Gap::Draw {
-                                kind: DrawKind::AttachmentRead
-                            }))
-                        ),
-                        "{name} {case}: a device without the attachment reads"
-                    );
-                    encoder.end_encoding();
-                    run(name, &command_buffer);
-                    println!("over_reads: {name} {case}: no attachment reads; the draw refused");
-                    drop((color, command_buffer, buffer));
-                    (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
-                    continue;
-                }
-                draw(moved);
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 // Blue over every pixel, then the barrier, then each pixel read plus green.
                 draw(encoder.set_render_pipeline_state(&plain));
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
@@ -160,14 +144,23 @@ mod on_device {
                 let after = counters.metrics();
                 let loop_reads = after.attachment_loop_reads - before.attachment_loop_reads;
                 let copies = after.attachment_read_copies - before.attachment_read_copies;
-                let form = match (loop_reads, copies) {
-                    (2, 0) => "the feedback loop",
-                    (0, 1) => "its shadow",
-                    counts => panic!("{name} {case}: loop reads and copies {counts:?}"),
+                let in_place_reads =
+                    after.attachment_in_place_reads - before.attachment_in_place_reads;
+                let form = match (loop_reads, in_place_reads, copies) {
+                    (2, 0, 0) => "the feedback loop",
+                    (0, 2, 0) => "its input attachment",
+                    (0, 0, 1) => "its shadow",
+                    counts => panic!("{name} {case}: loop, in-place reads and copies {counts:?}"),
                 };
-                assert!(
-                    looped || copies == 1,
-                    "{name} {case}: a device without the loop reads through the shadow"
+                // Without the loop, the read at the fragment's own pixel goes in place where the
+                // target's image took the input usage, its linear image's included; every other
+                // read through the shadow.
+                let inputs = !looped && case == "own pixel" && color.takes_input();
+                assert_eq!(
+                    (in_place_reads == 2, looped || inputs || copies == 1),
+                    (inputs, true),
+                    "{name} {case}: a device without the loop reads in place where the target \
+                     takes the input usage, else through the shadow"
                 );
                 assert_eq!(
                     color.looped(),
@@ -191,8 +184,8 @@ mod on_device {
                 );
                 println!(
                     "over_reads: {name} {case}: {width}x{HEIGHT} at pitch {pitch}, {}, read \
-                     through {form} (loop reads {loop_reads}, copies {copies}); every texel blue \
-                     read plus green, every other byte kept",
+                     through {form} (loop reads {loop_reads}, in place {in_place_reads}, copies \
+                     {copies}); every texel blue read plus green, every other byte kept",
                     match in_place {
                         true => "in place",
                         false => "copied",

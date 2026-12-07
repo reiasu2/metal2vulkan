@@ -25,10 +25,6 @@ fn every_precision_note_has_its_table_row() {
             N::F16FmaDoubleRounding,
             Allowance::Lanes(half_table(HALF_ONE_ULP)),
         ),
-        (
-            N::F16IntConvDoubleRounding,
-            Allowance::Lanes(half_table(HALF_ONE_ULP)),
-        ),
         (N::ReductionOrder, Allowance::Reduction),
         (N::GradFromBias, Allowance::Unbounded),
         (N::DeviceTranscendentals, Allowance::Unbounded),
@@ -52,6 +48,7 @@ fn every_precision_note_has_its_table_row() {
         (N::Fp8Value, Allowance::Unbounded),
         (N::MultisamplePosition, Allowance::Unbounded),
         (N::BicubicFilterArithmetic, Allowance::Unbounded),
+        (N::PlaneSampleConversion, Allowance::Unbounded),
         (N::DeviceNanEncoding, Allowance::Recorded),
         (N::RestrictedDepthRange, Allowance::Unbounded),
         (N::CubeGradientFootprint, Allowance::Unbounded),
@@ -68,6 +65,9 @@ fn every_precision_note_has_its_table_row() {
         (N::CoverageReadsRoundedAlpha, Allowance::Recorded),
         (N::DeviceAlphaCoverage, Allowance::Recorded),
         (N::RotatedBlendRounding, Allowance::Recorded),
+        (N::ExtendedRangeBlend, Allowance::Recorded),
+        (N::ExtendedRangeBlendWindow, Allowance::Recorded),
+        (N::ExtendedRangeFetch, Allowance::Recorded),
         (N::UnorderedFetchWithinDraw, Allowance::Recorded),
         (N::NativeLogicOperation, Allowance::Recorded),
         (N::CappedLodBias, Allowance::Unbounded),
@@ -110,7 +110,6 @@ fn only_the_environment_notes_are_told_value_by_value() {
     }
     for note in [
         N::F16FmaDoubleRounding,
-        N::F16IntConvDoubleRounding,
         N::ReductionOrder,
         N::GradFromBias,
         N::DeviceTranscendentals,
@@ -127,6 +126,7 @@ fn only_the_environment_notes_are_told_value_by_value() {
         N::Fp8Value,
         N::MultisamplePosition,
         N::BicubicFilterArithmetic,
+        N::PlaneSampleConversion,
         N::ViewBaseTexelOffset,
         N::DeviceColorConversion,
     ] {
@@ -143,7 +143,7 @@ fn the_class_is_derived_from_the_notes_and_the_census() {
     );
     // Lane allowances widen one table.
     assert_eq!(
-        class(&[N::F16FmaDoubleRounding, N::F16IntConvDoubleRounding], &[]),
+        class(&[N::F16FmaDoubleRounding], &[]),
         ComparisonClass::UlpBounded(half_table(HALF_ONE_ULP))
     );
     // A float sum bounds the lanes of its own format by the widest sum of that format the

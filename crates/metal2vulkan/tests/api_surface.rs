@@ -199,6 +199,9 @@ surface! {
         enum ImageblockCause N;
         enum PartialThreadgroupsCause N;
         enum IdentityCause N;
+        enum FormatCause N;
+        enum StageIoCause N;
+        enum VaryingCause N;
         enum PrivateRenderField N;
         enum RuntimeInput N;
         enum DescriptorError N;
@@ -305,6 +308,12 @@ surface! {
     "pipeline" => metal2vulkan::pipeline {
         fn heap_sampler_capacity;
         fn heap_unused_while_pending;
+        const SECOND_PLANE_SET;
+        const INPUT_ATTACHMENT_SET;
+        const IN_PLACE_COLORS;
+        const IN_PLACE;
+        const IN_PLACE_COLOR_SHIFT;
+        fn in_place_word;
         fn arena_bytes;
         fn region_bytes;
         fn nonuniform_region_bytes;
@@ -395,6 +404,8 @@ surface! {
         struct AmplificationDraws N;
         enum ChannelWrite N;
         struct ExtendedRangeColor N;
+        struct ExtendedUnormBlend N;
+        struct ExtendedUnormColor N;
         enum FactorLane N;
         enum KernelVariant N;
         struct LoweringInputs N;
@@ -560,6 +571,7 @@ surface! {
         fn srgb_sibling;
         fn views_without_usage;
         fn views_with_usage;
+        fn swizzle_reads_unchanged;
         fn block_extent;
         enum Footprint N;
         fn footprint;
@@ -578,6 +590,11 @@ surface! {
         fn writes_dropped;
         fn ycbcr_renders;
         fn ycbcr_pass_refused;
+        fn extended_unorm_clear;
+        fn normalized_color;
+        fn second_plane;
+        fn second_plane_clear;
+        fn second_plane_attachments;
         fn x_channel;
         fn bound_texel_format;
         fn integer_channels_word;
@@ -587,6 +604,9 @@ surface! {
         enum ChromaSubsampling N;
         enum YCbCrReads N;
         fn ycbcr_format;
+        enum YCbCrRange N;
+        enum YCbCrMatrix N;
+        fn plane_formats;
         fn rotated_channels;
         fn to_rotated_image;
         fn alpha_in_red;
@@ -606,6 +626,7 @@ surface! {
     }
     "metal::resource_word" => metal2vulkan::metal::resource_word {
         struct TextureWord E;
+        struct ReservedYCbCrMatrix E;
     }
     "metal::sampler" => metal2vulkan::metal::sampler {
         struct SamplerUse N;
@@ -756,12 +777,12 @@ fn fixture(stem: &str) -> Option<Vec<u8>> {
     common::llvm_as(&text, &format!("{stem}.ll"))
 }
 
-/// Committed profile `stem` as a device with the resident-table domains.
+/// Committed profile `stem` as a device from `Device::from_queries`.
 fn device(stem: &str) -> Device {
     device_under(stem)
 }
 
-/// [`device`] under `policy`.
+/// Committed profile `stem`'s description through `Device::from_queries` ([`device`]).
 fn device_under(stem: &str) -> Device {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../metal2vulkan-validation/profiles")

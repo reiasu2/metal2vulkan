@@ -118,10 +118,18 @@ pub(crate) enum Reached<'a> {
     Buffer(Span),
 }
 
-/// 1 for a texture over a buffer in an image of its own that the Shared rules copy, 0 for any
-/// other or none: what an encoder's count of the ones bound takes for a slot.
+/// The images over a buffer of their own that the Shared rules copy among a texture's, its own
+/// and the second plane's of a texture over a surface's two planes (a two-plane YCbCr texture's
+/// chroma plane, or an alpha plane), 0 for none: what an encoder's count of the ones bound takes
+/// for a slot.
 pub(crate) fn copied(texture: Option<&Arc<TextureInner>>) -> u32 {
-    u32::from(texture.is_some_and(|texture| texture.copied_shared()))
+    let Some(texture) = texture else {
+        return 0;
+    };
+    let plane = texture
+        .plane_texture()
+        .is_some_and(|plane| plane.copied_shared());
+    u32::from(texture.copied_shared()) + u32::from(plane)
 }
 
 /// What a segment does to its textures over a buffer in an image of their own. Once it has
@@ -217,7 +225,9 @@ impl Overs {
     /// reaches it) taking back the images a command wrote since of the textures whose bytes meet
     /// its, every one where `unbound` (the command reaches memory through an address outside its
     /// resources). While no image is ahead of its buffer ([`ahead`](Self::ahead)), a buffer
-    /// reached owes nothing.
+    /// reached owes nothing. A texture over a surface's two planes reaches its second plane as
+    /// well: a two-plane YCbCr texture's chroma plane, which commands only read, or an alpha
+    /// plane, which a pass writes as an attachment of its own and so reaches itself.
     pub(crate) fn before<'a>(
         &mut self,
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
@@ -225,20 +235,24 @@ impl Overs {
     ) -> Copies {
         let mut copies = Copies::default();
         for (reached, _) in reached {
-            let span = match reached {
-                Reached::Texture(texture) => match self.uses(texture, &mut copies) {
-                    true => continue,
-                    false => match texture.in_place_span() {
-                        Some(span) => span,
-                        None => continue,
-                    },
-                },
-                Reached::Buffer(span) => span,
+            let spans = match reached {
+                Reached::Texture(texture) => {
+                    [Some(texture), texture.plane_texture()].map(|plane| {
+                        let plane = plane?;
+                        match self.uses(plane, &mut copies) {
+                            true => None,
+                            false => plane.in_place_span(),
+                        }
+                    })
+                }
+                Reached::Buffer(span) => [Some(span), None],
             };
-            if self.ahead > 0 {
-                self.backs(&mut copies.back, |used| {
-                    unbound || used.copy.memory.meets(span)
-                });
+            for span in spans.into_iter().flatten() {
+                if self.ahead > 0 {
+                    self.backs(&mut copies.back, |used| {
+                        unbound || used.copy.memory.meets(span)
+                    });
+                }
             }
         }
         if unbound && self.ahead > 0 {

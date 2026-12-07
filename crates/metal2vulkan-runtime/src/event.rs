@@ -166,7 +166,9 @@ impl Event {
 }
 
 impl Event {
-    /// Reads the Metal timeline value for checkpointing.
+    /// No Metal counterpart (`MTLEvent` has no `signaledValue`, which `MTLSharedEvent` adds):
+    /// the event's value, read as [`SharedEvent::signaled_value`] reads it, for a consumer that
+    /// keeps it across a process's end ([`restore_signaled_value`](Self::restore_signaled_value)).
     pub fn signaled_value(&self) -> u64 {
         let inner = &self.inner;
         let (signalled, floor) = {
@@ -183,15 +185,15 @@ impl Event {
         signalled.max(floor)
     }
 
-    /// Restores the Metal timeline value on a freshly created event.
-    pub fn restore_signaled_value(&self, value: u64) -> Result<(), Error> {
-        // The Vulkan semaphore counts submissions, independently of the Metal value.
-        // Raising the host floor also satisfies waits on the restored value.
-        self.set_floor(value);
-        Ok(())
-    }
-
-    fn set_floor(&self, value: u64) {
+    /// No Metal counterpart (`MTLEvent` takes no value from the host; `MTLSharedEvent`'s
+    /// `setSignaledValue:` is the nearest, and does the same): raises the event's value to
+    /// `value`, an earlier event's [`signaled_value`](Self::signaled_value), as the host's floor.
+    /// A value not above the floor changes nothing. The semaphore is never signalled from the
+    /// host: it counts the event's GPU signals, not their values (the module doc), so a GPU
+    /// signal above `value` is the semaphore's next count, and one at or below it is left out,
+    /// as after a host's set. A command buffer that waits for `value` or below goes at once, and
+    /// a host wait it meets ends.
+    pub fn restore_signaled_value(&self, value: u64) {
         let inner = &self.inner;
         let reached = {
             let mut state = lock(&inner.state);
@@ -225,7 +227,7 @@ impl SharedEvent {
     /// nothing. The semaphore is never signalled from the host. Segments the submit thread holds
     /// and host waits that the new value meets go on, and listeners it reaches run.
     pub fn set_signaled_value(&self, value: u64) {
-        self.event.set_floor(value);
+        self.event.restore_signaled_value(value);
     }
 
     /// `waitUntilSignaledValue:timeoutMS:`: true once [`signaled_value`](Self::signaled_value)

@@ -20,7 +20,7 @@ fn of_rt(error: rt::Error) -> crate::case::Failure {
 
 /// Whether the runtime's error is Metal's own refusal of the descriptor: its validation's
 /// (`Refused`) or the translator's refusal of a descriptor Metal refuses (`InvalidDescriptor`).
-fn refuses_as_metal(error: &rt::Error) -> bool {
+pub(super) fn refuses_as_metal(error: &rt::Error) -> bool {
     matches!(
         error,
         rt::Error::Refused(_)
@@ -156,6 +156,7 @@ impl RtSide<'_> {
         attachment.store_action = rt::StoreAction::Store;
         let command_buffer = self.queue()?.command_buffer().map_err(of_rt)?;
         let mut encoder = (command_buffer.render_command_encoder(&pass)).map_err(of_rt)?;
+        self.encoder_notes.extend(pass.precision_notes());
         let encoded = (|| {
             encoder.set_render_pipeline_state(&state).map_err(of_rt)?;
             for (index, buffer) in bound.iter().enumerate() {
@@ -294,6 +295,7 @@ impl RtSide<'_> {
         };
         attachment.store_action = rt::StoreAction::Store;
         let mut encoder = (command_buffer.render_command_encoder(&pass)).map_err(of_rt)?;
+        self.encoder_notes.extend(pass.precision_notes());
         let encoded = (|| {
             for buffer in &used {
                 (encoder.use_resource(rt::Resource::Buffer(buffer), rt::ResourceUsage::READ))

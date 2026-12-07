@@ -7,23 +7,39 @@
 //!
 //! Each operation reads the header's capacity, slot counts and stride, and writes only where the
 //! command's index is below the capacity and, for a buffer setter, the slot below its stage's
-//! count; any other write, which Metal leaves undefined, writes nothing. Every write is a plain
-//! `PhysicalStorageBuffer` store at `address + HEADER_BYTES + index * stride + field`:
+//! count; any other write, which Metal leaves undefined, writes nothing. A command buffer word of
+//! 0, a nil command buffer's `gpuResourceID` (a guest's encoder over a command buffer the runtime
+//! refused to make holds it), holds no records: the operation reads its header only where the word
+//! is not 0, and takes a capacity of 0 where it is, so it reads no byte at address 0 and writes
+//! nothing. An execution reads the addresses an encoding writes as they are, so an address of 0,
+//! a nil buffer's (a vertex or fragment buffer, an indexed draw's indices, a patch draw's factors
+//! or control-point indices), is written as the nil buffer's address the header names
+//! (`IndirectDrawLayout::NIL_AT`), 64 KiB of zeros: an execution reads zeros there, not address 0.
+//! A read 64 KiB or more past a nil buffer reads past those zeros, and a write through one lands
+//! in them. A draw's patch indices' address of 0 stays 0, Metal's "no patch indices". Every write
+//! is a plain `PhysicalStorageBuffer` store at `address + HEADER_BYTES + index * stride + field`:
 //!
 //! - `set_vertex_buffer` and `set_fragment_buffer` write the buffer's Metal address less 2^31 (the
 //!   word an execution pushes as the slot's `SlotGuestBase`) at the slot's word. The attribute
 //!   stride form is lowered only for the constant all ones, the pipeline's own stride, as MSL's
 //!   plain setter spells it.
 //! - `draw_indexed_primitives` of the constant triangle type writes the index token's data (the
-//!   indices' address, `count` indices' bytes and the index type of the overload) and
+//!   indices' address, `count` indices' bytes and the index type of the overload),
 //!   `VkDrawIndexedIndirectCommand` (`count`, the instances, first index 0, the base vertex and the
-//!   base instance). Another primitive type is refused: an execution draws one topology.
+//!   base instance), and a vertex count of 0 at the plain draw's place, so that an execution of
+//!   plain draws over the command draws nothing there. Another primitive type is refused: an
+//!   execution draws one topology.
 //! - `draw_primitives` of the constant triangle type writes `VkDrawIndirectCommand` (the vertex
-//!   count, the instances, the vertex start and the base instance) at the place the indexed draw's
-//!   arguments take, and nothing else: a buffer of plain draws executes through a layout of its
-//!   own, which reads no index token. Another primitive type is refused, as for an indexed draw.
+//!   count, the instances, the vertex start and the base instance) at the plain draw's place
+//!   (`Records::plain_draw`), and the index token and indexed draw of a reset (the header's reset
+//!   index address with no bytes, and an index count of 0), so that an execution of indexed draws
+//!   over the command binds a buffer that lives and draws nothing there: a buffer of plain and
+//!   indexed draws executes each command through each kind's layout, and only its own kind's
+//!   draws. A plain draw's layout reads no index token. Another primitive type is refused, as for
+//!   an indexed draw.
 //! - `draw_patches` writes `VkDrawIndirectCommand` (the patch count, the instances, the patch
-//!   start and the base instance) at the same place, and, in the index token's place, the
+//!   start and the base instance) at the indexed draw's place, a vertex count of 0 at the plain
+//!   draw's, and, in the index token's place, the
 //!   tessellation factors' Metal address and the patch indices' (0 for the null pointer), which an
 //!   execution pushes where the pipeline's control stage reads them, each patch one control point
 //!   of a patch list as a direct patch draw's. The control-point count is not read: the function's
@@ -32,8 +48,9 @@
 //!   `tessellationFactorScaleEnabled`, each of which the runtime refuses at the pipeline state.
 //! - `draw_indexed_patches` writes what `draw_patches` writes and the control-point indices'
 //!   Metal address past the index token's place, which an execution pushes too.
-//! - `reset` writes the index token at the header's reset index address with no bytes and a draw
-//!   of nothing, which is a draw of nothing of any kind; the command's slot words stay.
+//! - `reset` writes the index token at the header's reset index address with no bytes and draws
+//!   of nothing at both draws' places, which is a draw of nothing of any kind; the command's slot
+//!   words stay.
 //!
 //! Every other indirect-command operation (compute commands, mesh draws,
 //! pipeline and render state setters, barriers, copies) is
@@ -127,12 +144,17 @@ pub enum Address {
     Wide(ValueId),
 }
 
-/// SPIR-V words of an operation: the header's loads, the checks, its stores and the construct.
+/// SPIR-V words of an operation: the header's guarded loads, the checks, its stores and the
+/// constructs.
 const WORDS: u32 = 400;
 
-/// The offset of a draw's arguments past the index token's place, any kind's
+/// The offset of an indexed or patch draw's arguments past the index token's place
 /// ([`Records::draw`] less [`Records::index`]).
 const DRAW_AT: u32 = 28;
+
+/// The offset of a plain draw's arguments past the index token's place ([`Records::plain_draw`]
+/// less [`Records::index`]).
+const PLAIN_AT: u32 = 48;
 
 /// The offset of a patch draw's patch indices' address past the index token's place
 /// ([`Records::patch_indices`] less [`Records::index`]); its factors' address is at the place
@@ -390,14 +412,86 @@ fn emit_address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &Address) 
     }
 }
 
+/// The header's capacity, vertex slots, fragment slots and stride at `records` (a `u64`), and the
+/// header's address at `address` (a `u64`: a reset's or a plain draw's reset index address, an
+/// address write's nil buffer address), each read only where `records` is not 0: a word of 0, a nil command buffer's
+/// `gpuResourceID`, holds no records, and its header is all zeros, a capacity of 0, so the
+/// operation writes nothing and reads no byte at address 0.
+fn headers(
+    fb: &mut FunctionBuilder<'_>,
+    records: SValue,
+    address: Option<u32>,
+) -> BResult<Vec<SValue>> {
+    let zero = k64(fb, 0)?;
+    let present = fb.binary(BinOp::INotEqual, records, zero)?;
+    let read: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        let mut words = Vec::with_capacity(5);
+        for at in [
+            Records::CAPACITY_AT,
+            Records::VERTEX_SLOTS_AT,
+            Records::FRAGMENT_SLOTS_AT,
+            Records::STRIDE_AT,
+        ] {
+            words.push(header(fb, records, at)?);
+        }
+        if let Some(at) = address {
+            let at = k64(fb, u64::from(at))?;
+            let at = fb.binary(BinOp::IAdd, records, at)?;
+            let u64_ = fb.module().ty(SType::Int {
+                width: 64,
+                signed: false,
+            })?;
+            let place = fb.device_place_read_only(at, u64_)?;
+            words.push(fb.load(
+                place,
+                MemAccess {
+                    aligned: Some(8),
+                    ..MemAccess::default()
+                },
+            )?);
+        }
+        Ok(ArmEnd::FallThrough(words))
+    });
+    let none: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        let mut words = vec![k32(fb, 0)?; 4];
+        if address.is_some() {
+            words.push(k64(fb, 0)?);
+        }
+        Ok(ArmEnd::FallThrough(words))
+    });
+    Ok(fb.if_(&mut (), present, read, Some(none))?.0)
+}
+
+/// `address` (a `u64`), or `nil` where it is 0: a nil buffer's address of 0 is written as the nil
+/// buffer's, so that no execution reads at address 0.
+fn or_nil(fb: &mut FunctionBuilder<'_>, address: SValue, nil: SValue) -> BResult<SValue> {
+    let zero = k64(fb, 0)?;
+    let null = fb.binary(BinOp::IEqual, address, zero)?;
+    fb.select(null, nil, address)
+}
+
 /// Emit command `c`'s writes, where its index is below the capacity (and its slot below its
-/// stage's count).
+/// stage's count); a command buffer word of 0 reads and writes nothing ([`headers`]).
 pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> BResult<()> {
     let records = cx.operand(fb, c.records)?;
-    let capacity = header(fb, records, Records::CAPACITY_AT)?;
-    let vertex_slots = header(fb, records, Records::VERTEX_SLOTS_AT)?;
-    let fragment_slots = header(fb, records, Records::FRAGMENT_SLOTS_AT)?;
-    let stride = header(fb, records, Records::STRIDE_AT)?;
+    let address = match &c.write {
+        Write::Reset | Write::Plain { .. } => Some(Records::RESET_INDEX_AT),
+        Write::Buffer { .. } | Write::Indexed { .. } | Write::Patches { .. } => {
+            Some(Records::NIL_AT)
+        }
+    };
+    let words = headers(fb, records, address)?;
+    let [capacity, vertex_slots, fragment_slots, stride, extra @ ..] = words.as_slice() else {
+        return Err(cx.fail("an indirect command buffer's header without its words"));
+    };
+    let (capacity, vertex_slots, fragment_slots, stride) =
+        (*capacity, *vertex_slots, *fragment_slots, *stride);
+    // The reset index address of a reset or a plain draw, the nil buffer's address of an address
+    // write.
+    let extra = extra.first().copied();
+    let nil = |cx: &mut EmitCx<'_>| {
+        extra.ok_or_else(|| cx.fail("an address write without its header's nil buffer address"))
+    };
     let index = cx.operand(fb, c.index)?;
     let mut valid = fb.binary(BinOp::ULessThan, index, capacity)?;
     // The command's first byte: the records past the header, `index` strides on.
@@ -435,6 +529,7 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
             let at = wide(fb, at)?;
             let to = fb.binary(BinOp::IAdd, command, at)?;
             let address = emit_address(cx, fb, address)?;
+            let address = or_nil(fb, address, nil(cx)?)?;
             let bias = k64(fb, SLOT_ADDRESS_BIAS)?;
             let word = fb.binary(BinOp::ISub, address, bias)?;
             stores.push((to, word, 8));
@@ -449,6 +544,7 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
         } => {
             let count = cx.operand(fb, *count)?;
             let address = emit_address(cx, fb, indices)?;
+            let address = or_nil(fb, address, nil(cx)?)?;
             stores.push((token, address, 8));
             let (unit, ty) = match wide_indices {
                 true => (4, Records::INDEX_UINT32),
@@ -465,9 +561,13 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                 cx.operand(fb, *base_vertex)?,
                 cx.operand(fb, *base_instance)?,
             ];
-            let words = [(8, bytes), (12, ty)].into_iter().chain(
-                (draw.into_iter().enumerate()).map(|(word, x)| (DRAW_AT + 4 * word as u32, x)),
-            );
+            // The plain draw's vertex count: 0.
+            let words = [(8, bytes), (12, ty)]
+                .into_iter()
+                .chain(
+                    (draw.into_iter().enumerate()).map(|(word, x)| (DRAW_AT + 4 * word as u32, x)),
+                )
+                .chain([(PLAIN_AT, zero)]);
             for (at, x) in words {
                 let at = k64(fb, u64::from(at))?;
                 let to = fb.binary(BinOp::IAdd, token, at)?;
@@ -483,7 +583,19 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
             let draw = [*count, *instances, *start, *base_instance];
             for (word, x) in draw.into_iter().enumerate() {
                 let x = cx.operand(fb, x)?;
-                let at = k64(fb, u64::from(DRAW_AT + 4 * word as u32))?;
+                let at = k64(fb, u64::from(PLAIN_AT + 4 * word as u32))?;
+                let to = fb.binary(BinOp::IAdd, token, at)?;
+                stores.push((to, x, 4));
+            }
+            // The index token of a reset, and the indexed draw's index count: 0.
+            let Some(reset) = extra else {
+                return Err(cx.fail("a plain draw without its header's reset index address"));
+            };
+            stores.push((token, reset, 8));
+            let ty = k32(fb, Records::INDEX_UINT32)?;
+            let zero = k32(fb, 0)?;
+            for (at, x) in [(8, zero), (12, ty), (DRAW_AT, zero)] {
+                let at = k64(fb, u64::from(at))?;
                 let to = fb.binary(BinOp::IAdd, token, at)?;
                 stores.push((to, x, 4));
             }
@@ -497,7 +609,9 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
             base_instance,
             factors,
         } => {
+            let nil = nil(cx)?;
             let factors = emit_address(cx, fb, factors)?;
+            let factors = or_nil(fb, factors, nil)?;
             stores.push((token, factors, 8));
             let patch_indices = emit_address(cx, fb, patch_indices)?;
             let at = k64(fb, u64::from(PATCH_INDICES_AT))?;
@@ -505,6 +619,7 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
             stores.push((to, patch_indices, 8));
             if let Some(control_points) = control_points {
                 let control_points = emit_address(cx, fb, control_points)?;
+                let control_points = or_nil(fb, control_points, nil)?;
                 let at = k64(fb, u64::from(CONTROL_POINTS_AT))?;
                 let to = fb.binary(BinOp::IAdd, token, at)?;
                 stores.push((to, control_points, 8));
@@ -516,28 +631,23 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                 let to = fb.binary(BinOp::IAdd, token, at)?;
                 stores.push((to, x, 4));
             }
+            // The plain draw's vertex count: 0.
+            let zero = k32(fb, 0)?;
+            let at = k64(fb, u64::from(PLAIN_AT))?;
+            let to = fb.binary(BinOp::IAdd, token, at)?;
+            stores.push((to, zero, 4));
         }
         Write::Reset => {
-            let at = k64(fb, u64::from(Records::RESET_INDEX_AT))?;
-            let at = fb.binary(BinOp::IAdd, records, at)?;
-            let u64_ = fb.module().ty(SType::Int {
-                width: 64,
-                signed: false,
-            })?;
-            let place = fb.device_place_read_only(at, u64_)?;
-            let reset = fb.load(
-                place,
-                MemAccess {
-                    aligned: Some(8),
-                    ..MemAccess::default()
-                },
-            )?;
+            let Some(reset) = extra else {
+                return Err(cx.fail("a reset without its header's reset index address"));
+            };
             stores.push((token, reset, 8));
             let ty = k32(fb, Records::INDEX_UINT32)?;
             let zero = k32(fb, 0)?;
             let words = [(8, zero), (12, ty)]
                 .into_iter()
-                .chain((0..5u32).map(|word| (DRAW_AT + 4 * word, zero)));
+                .chain((0..5u32).map(|word| (DRAW_AT + 4 * word, zero)))
+                .chain((0..4u32).map(|word| (PLAIN_AT + 4 * word, zero)));
             for (at, x) in words {
                 let at = k64(fb, u64::from(at))?;
                 let to = fb.binary(BinOp::IAdd, token, at)?;

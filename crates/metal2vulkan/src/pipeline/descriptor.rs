@@ -743,7 +743,10 @@ pub struct MeshPipelineDescriptor {
     /// `maxTotalThreadsPerObjectThreadgroup`: `None` for Metal's 0, the object function's
     /// `[[max_total_threads_per_threadgroup(n)]]` or else Metal's 1024. Refused as Metal refuses
     /// it ([`MeshPipelineProblem`](crate::error::MeshPipelineProblem)): above 1024, or beside a
-    /// function's maximum of other threads. A draw is not held to it.
+    /// function's maximum of other threads. Metal holds each draw's object threadgroup to it ("The
+    /// maximum size of the product of threadsPerObjectThreadgroup that can be used for draws with
+    /// this pipeline"), and the stage's workgroup is it: every draw runs on one module, its
+    /// threadgroup within that workgroup.
     pub max_total_threads_per_object_threadgroup: Option<u32>,
     /// `maxTotalThreadsPerMeshThreadgroup`: as
     /// [`max_total_threads_per_object_threadgroup`](Self::max_total_threads_per_object_threadgroup),
@@ -779,9 +782,10 @@ pub struct MeshPipelineDescriptor {
     /// `requiredThreadsPerObjectThreadgroup`: `None` for Metal's zero size, no requirement.
     /// Refused as Metal's descriptor validation ends the process at it
     /// ([`MeshPipelineProblem`](crate::error::MeshPipelineProblem)): with an axis of 0, of more
-    /// than 1024 threads or more than the stage's maximum, or without an object function. No
-    /// compiled module and no thread limit the pipeline answers depends on it, and a draw is not
-    /// held to it.
+    /// than 1024 threads or more than the stage's maximum, or without an object function. Its
+    /// threads are the stage's stated maximum, as Metal answers them
+    /// (`GraphicsState::max_total_threads_per_object_threadgroup`); no compiled module depends on
+    /// it, and a draw is not held to it.
     pub required_threads_per_object_threadgroup: Option<[u32; 3]>,
     /// `requiredThreadsPerMeshThreadgroup`: as
     /// [`required_threads_per_object_threadgroup`](Self::required_threads_per_object_threadgroup),

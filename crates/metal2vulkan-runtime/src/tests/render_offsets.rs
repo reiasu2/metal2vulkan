@@ -63,8 +63,8 @@ fn indexes_offset_uses_by_stage_and_slot() {
         .iter()
         .any(|used| matches!(used, OffsetUse::Bounds(20))));
     assert!(layout.uses(FRAGMENT, 4).is_empty());
-    assert!(!layout.writes([0, 1 << 4]));
-    assert!(layout.writes([1 << 4, 0]));
+    assert!(!layout.writes([0, 1 << 4, 0, 0]));
+    assert!(layout.writes([1 << 4, 0, 0, 0]));
 
     let mut offset = 0;
     let mut dirty = 0;
@@ -108,10 +108,23 @@ mod on_device {
         };
         let mut full = Vec::new();
         fill_push(
-            (&mut full, &mut [Vec::new(), Vec::new()]),
+            (
+                &mut full,
+                &mut [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            ),
             (&encoder.tables, encoder.facts.nil, [0; 3]),
-            [encoder.alpha_test, encoder.viewport_count as u32],
-            (&encoder.moved, &encoder.shadow_slots, &encoder.pass),
+            [
+                encoder.alpha_test,
+                encoder.viewport_count as u32,
+                (encoder.viewports[0].znear as f32).to_bits(),
+                ((encoder.viewports[0].zfar - encoder.viewports[0].znear) as f32).to_bits(),
+            ],
+            (
+                &encoder.moved,
+                &encoder.shadow_slots,
+                &encoder.in_place,
+                &encoder.pass,
+            ),
             state,
         );
         assert_eq!(encoder.push, full);
@@ -256,7 +269,7 @@ mod on_device {
                 encoder.set_vertex_buffer_offset(64, 0)?;
                 encoder.set_render_pipeline_state(&fixed)?;
                 assert!(!encoder.facts.held && !encoder.push_filled);
-                assert_eq!(encoder.dirty_offsets, [0; 2]);
+                assert_eq!(encoder.dirty_offsets, [0; crate::render::TABLES]);
                 draw(&mut encoder, 3)?;
                 assert_eq!(encoder.facts.vertex.len(), 1);
                 let old = encoder.facts.vertex[0].2;

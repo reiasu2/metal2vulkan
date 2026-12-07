@@ -30,22 +30,23 @@
 //! `OpTypeImage` derived from the typed operand positions of the intrinsics that use it (the ABI
 //! spells no shape, `air::abi`) and the parameter's declared access: `sample`/`read` textures are
 //! sampled images (`Sampled = 1`, format `Unknown`), `write`/`read_write` textures storage images
-//! (`Sampled = 2`) whose format is the slot's `StorageImageChoice` (`LowerInputs`). A cube texture
-//! that is read or written, and every storage cube, is declared as the 2D array the binder views it
-//! as (layer = face + 6 · cube, `RuntimeFact::ImageViewShape`), because Vulkan fetches no cube by
-//! face. Texture buffers are texel buffers, elements of set 1's texel-buffer arrays.
+//! (`Sampled = 2`) whose format is the slot's `StorageImageChoice` (`LowerInputs`). A storage cube
+//! is declared as the 2D array of its faces (layer = face + 6 · cube), because Vulkan fetches no
+//! cube by face; a sampled cube's read by face, a depth cube's included, samples its cube view at
+//! the texel's centre (`slot::samples_cube_element`). Texture buffers are texel buffers, elements
+//! of set 1's texel-buffer arrays.
 //!
 //! **Operations.** `read` is `OpImageFetch` on a sampled image and `OpImageRead` on a storage
 //! image; `write` is `OpImageWrite`; `get_*` are `OpImageQuery*`; `fence` is an image memory
-//! barrier; `is_null` reads the slot's `ResourcePresence` specialization constant. Texels move
-//! between the image's 32-bit `vec4` and AIR's held forms: a slot's `half` texels are the device's
-//! texels rounded to nearest even (`PrecisionNote::HalfTexelConversion`; a texture buffer's
-//! included), and a heap element's `half` texels are rounded exactly, half subnormals and the
-//! decoded NaN kept (`narrow::round_texel`; the NaN is the device's decode,
-//! `PrecisionNote::DeviceNanEncoding`), 16-bit integers are held zero-extended and written
-//! sign-extended, and a storage image of class `SwizzleBgra` or `SrgbEncode` converts in the
-//! shader, the latter by the device's sRGB transfer (`PrecisionNote::SrgbTexelDecode` for a read,
-//! `PrecisionNote::DevicePackConversion` for a write).
+//! barrier; `is_null` tests the slot's resource ID's element for nil. Texels move between the
+//! image's 32-bit `vec4` and AIR's held forms: a slot's `half` texels are the device's texels
+//! rounded to nearest even (`PrecisionNote::HalfTexelConversion`; a texture buffer's included), and
+//! a heap element's `half` texels are rounded exactly, half subnormals and the decoded NaN kept
+//! (`narrow::round_texel`; the NaN is the device's decode, `PrecisionNote::DeviceNanEncoding`),
+//! 16-bit integers are held zero-extended and written sign-extended, and a storage image of class
+//! `SwizzleBgra` or `SrgbEncode` converts in the shader, the latter by the device's sRGB transfer
+//! (`PrecisionNote::SrgbTexelDecode` for a read, `PrecisionNote::DevicePackConversion` for a
+//! write).
 //!
 //! **Containment**. A write is discarded out of bounds (Metal's semantics) by a builder-closed
 //! bounds check unless the profile's robustness discards it already (`robustImageAccess`;
@@ -53,12 +54,10 @@
 //! the pixel format's missing alpha read as 1 ([`ReadCheck`]): the device's under
 //! `robustImageAccess2` (`robustBufferAccess2` for texel buffers), otherwise, under containment,
 //! the shader clamps the level, coordinate, layer, and sample index into the bound image and
-//! selects that texel where one was out of range, its alpha from the slot's `OutOfBoundsAlpha`
-//! specialization when the function observes it (`alpha`). A heap read's alpha is its handle's: the
-//! binder writes the out-of-bounds-alpha flag in the handle-table entry of a texture whose format
-//! has no alpha, and a module with such a read looks handles up in
-//! `memory::handles::Lookup::Flagged`, which carries the flag in the handle's top bit (masked off
-//! before indexing). A cube face or cube index out of range addresses a layer past the 2D-array
+//! selects that texel where one was out of range, its alpha from the texture's resource ID's word
+//! when the function observes it (`alpha`). A heap read's alpha is its handle's: a module with such
+//! a read takes `memory::handles::Lookup::Flagged` handles, which carry the resource ID word's
+//! out-of-bounds-alpha flag in the handle's top bit (masked off before indexing). A cube face or cube index out of range addresses a layer past the 2D-array
 //! view, never another cube's face.
 //!
 //! **Reads through a sampler** (MSL 4.1 §6.13, [`Through`]). Metal 4.1's `read(sampler s, coord
@@ -76,8 +75,8 @@
 //! - Its signed coordinate plus its offset is tested per axis against that level's extent.
 //!   Outside it, an axis whose address mode is `clamp_to_zero` or `clamp_to_border` reads the
 //!   border texel, the sampler's border color (under `clamp_to_zero` too) in the format's channels
-//!   through the texture's swizzle (`metal::sampler::border_texels`), which a slot's
-//!   `BorderTexels` specialization states; every other mode (`clamp_to_edge`, `repeat`,
+//!   through the texture's swizzle (`metal::sampler::border_texels`), which a slot's resource
+//!   ID's word states; every other mode (`clamp_to_edge`, `repeat`,
 //!   `mirrored_repeat`, `mirror_clamp_to_edge`) clamps the index into the level.
 //! - A texture buffer's index outside it is addressed as the first texel of a row past its one row:
 //!   it reads the border texel where the `t` axis's mode is a border mode, else its first texel,
@@ -91,28 +90,27 @@
 //! index can be out of bounds as a plain read's, contained as above. A heap element's border
 //! texels are bits 0-11 of its resource ID's word, which its handle carries (`HANDLE_WORD`), as a
 //! slot's are its resource ID's, for a constexpr sampler's color or a runtime or argument-buffer
-//! sampler's word's alike. A `ulong` texel's border is not implemented. A cube's read through a
-//! sampler (unclamped on the M3), a sparse one's (its residency unmeasured) and a `read_write`
-//! texture's at a computed level (Metal 4.1 has no such overload) are refused.
+//! sampler's word's alike. A `ulong` texel's border is not implemented. A sparse read through a
+//! sampler reads as the plain one does, its observed residency the constant word (status words,
+//! below). A cube's read through a sampler (unclamped on the M3) and a `read_write` texture's at a
+//! computed level (Metal 4.1 has no such overload) are refused.
 //!
 //! **Storage levels**. A storage access reaches its view's base level only
 //! (`OpImageRead`/`OpImageWrite` take no `Lod`). A storage slot that is read or written at a level
 //! other than the constant 0 is declared as an array of `N` storage images, `N` the most levels a
 //! texture of its type can have on the device (`⌊log2 maxImageDimension⌋ + 1`), which the binder
-//! fills with single-level views of the bound texture's levels and neutrals
-//! past them (`RuntimeFact::StorageTextureLevelViews`). Every access of such a slot indexes the
-//! array: by a constant level below `N` as is (the neutral where the texture lacks that level),
-//! else by the level clamped below the bound texture's level count (`PushField::TextureLevels`,
-//! `RuntimeFact::StorageTextureLevels`), a `NonUniform` index. A read or write at a level the
-//! texture lacks is out of bounds (MSL 4.1 §6.13): Metal ignores the write, and the write is
-//! dropped; Metal reads zero components (alpha 1 where the format has none), and the read selects
-//! that texel on every profile, whatever the device's robustness, since the element it read is
-//! another level or a neutral (the out-of-bounds texel, its alpha from the slot's
-//! `OutOfBoundsAlpha` where the function observes it). `get_num_mip_levels` of a storage texture
-//! is the pushed count, 0 for a neutral; of a 1D
-//! texture or 1D texture array, sampled or storage, always 0 (Metal has no mipmapped 1D
-//! textures). Heap storage images take only the constant 0, and a
-//! texture atomic on a slot with level views is not implemented.
+//! fills with single-level views of the bound texture's levels and neutrals past them. Every access
+//! of such a slot indexes the array: by a constant level below `N` as is (the neutral where the
+//! texture lacks that level), else by the level clamped below the bound texture's level count
+//! (`PushField::TextureLevels`), a `NonUniform` index. A read or write at a level the texture lacks
+//! is out of bounds (MSL 4.1 §6.13): Metal ignores the write, and the write is dropped; Metal reads
+//! zero components (alpha 1 where the format has none), and the read selects that texel on every
+//! profile, whatever the device's robustness, since the element it read is another level or a
+//! neutral (the out-of-bounds texel, its alpha from the slot's resource ID's word where the
+//! function observes it). `get_num_mip_levels` of a storage texture is the pushed count, 0 for a
+//! neutral; of a 1D texture or 1D texture array, sampled or storage, always 0 (Metal has no
+//! mipmapped 1D textures). Heap storage images take only the constant 0, and a texture atomic on a
+//! slot with level views is not implemented.
 //!
 //! Under the identity domains the level views are no array of the slot's own: they are a run of
 //! the set-1 storage array, each element a single-level view of the bound texture's level, in
@@ -141,36 +139,34 @@
 //! sparse texture. Over a texture that is not sparse, Metal's `sparse_sample`, `sparse_gather` and
 //! `sparse_read` answer resident on the M3 Max (macOS 27.0.1) and the Radeon Pro 5300M (macOS
 //! 26.7.1), and not resident on the UHD Graphics 630 (macOS 26.7.1), each with the texel's colour:
-//! both answers are Metal's, and the word is the first. A word with another bit observed, or a
-//! whole `{T, i8}` value exposed, is refused.
+//! both answers are Metal's, and the word is the first. Metal 4.1's `sparse_read` through a sampler
+//! answers resident on the M3 Max at each coordinate and level measured, inside the texture, past
+//! each edge and past its last level, through edge, border and repeat addressing alike, with the
+//! colour a read through that sampler reads. A word with another bit observed, or a whole
+//! `{T, i8}` value exposed, is refused.
 //!
 //! **Atomics** (`atomic`). `atomic_fetch_max` is `OpAtomic{U,S}Max` on the texel pointer of an
 //! `R32ui` / `R32i` storage image; only lane 0 of its result may be read.
 //!
-//! **The nil arm** (`absent`). The code a shader keeps for an `is_null` of a static slot that
-//! says its texture is nil is kept, exact for a nil texture; the default (all-present)
-//! specialization never runs it. The census counts its words under [`ABSENT_ARM`], so the
-//! output-size gate can except exactly them; nothing emitted changes.
-//!
 //! Not lowered yet (`Unsupported{Lowering(Texture), NotImplemented}`): reads, writes, and level
 //! counts of a heap storage image at a level other than the constant 0, and read offsets.
 
-mod absent;
 mod alpha;
 mod atomic;
+pub(crate) mod chroma;
 mod cooperative;
 mod emit;
+pub(crate) mod extended_unorm;
+pub(crate) mod planes;
 mod slice;
 mod slot;
 mod status;
 mod words;
 
-pub(crate) use absent::absent_arm;
-pub use absent::ABSENT_ARM;
 pub use atomic::TexAtomic;
 pub(crate) use emit::{
-    dispatch, heap_element, live_or_zero, rgb9e5_word, slot_image, swizzled_float, swizzled_gather,
-    swizzled_held, with_word, NullLeaf, SRGB_DECODE_WORDS,
+    dispatch, heap_element, identity_word, live_or_zero, rgb9e5_word, slot_image, with_word,
+    NullLeaf, SRGB_DECODE_WORDS,
 };
 pub use emit::{emit, held_texel, to_image};
 pub(crate) use slot::depth_comparison;
@@ -311,9 +307,9 @@ pub struct Read {
     /// How an out-of-bounds read returns Metal's texel.
     pub check: ReadCheck,
     /// Where the shader selects the out-of-bounds texel (under [`ReadCheck::Shader`], or past a
-    /// level-view read's level count), its alpha is the bound format's (the function observes
-    /// the alpha): a slot's `OutOfBoundsAlpha` specialization, or a heap element's
-    /// out-of-bounds-alpha flag, which its handle carries; otherwise it is 0.
+    /// level-view read's level count), its alpha is the bound format's (the function observes the
+    /// alpha): a slot's resource ID's word, or a heap element's out-of-bounds-alpha flag, which its
+    /// handle carries; otherwise it is 0.
     pub alpha: bool,
     /// A Metal 4.1 read through a sampler ([`Through`]).
     pub through: Option<Through>,
@@ -321,12 +317,6 @@ pub struct Read {
     /// format from its UNORM alias and decodes them by the device's transfer
     /// (`emit::srgb_texel`).
     pub srgb_codes: bool,
-    /// The read, of a storage slot of `LoweringInputs::swizzled_storage`, applies the bound
-    /// texture's swizzle to its held texel, after converting it (an out-of-bounds texel
-    /// included), under the slot's `TextureSwizzle` specialization; so does a read of an
-    /// extended-range sampled slot of it, after decoding the texel, and of a packed normalized
-    /// sampled slot of it, after converting the texel by its class.
-    pub storage_swizzle: bool,
     /// The slot's variant binds a texture of this extended-range format: the read decodes the
     /// raw texel ([`extended_range::decode`](crate::lower::arith::extended_range::decode)), and
     /// selects Metal's out-of-bounds texel (zero, alpha the format's) in the shader.
@@ -352,6 +342,11 @@ fn read_words(r: &Read) -> u32 {
         + r.through.map_or(0, Through::words)
         + match r.through {
             Some(t) if r.image.heap() && t.sampler.bordered() => 32,
+            _ => 0,
+        }
+        + match r.texel.conv {
+            // A `float` sampled image's decode of an extended-range texture's codes.
+            TexelConv::F16 | TexelConv::F32 => extended_unorm::ARM_WORDS,
             _ => 0,
         }
         + if r.srgb_codes {
@@ -442,10 +437,6 @@ pub struct Write {
     /// The slot's storage class ([`storage_class`]): a converting one moves or encodes the
     /// written channels (`RotateArgb`'s rotation, `SrgbEncode`'s codes).
     pub class: StorageImageClass,
-    /// The slot is one of `LoweringInputs::swizzled_storage`: the write undoes the bound
-    /// texture's swizzle on its held value, before converting it, under the slot's
-    /// `TextureSwizzle` specialization (`emit::unswizzled`).
-    pub swizzle: bool,
     /// How an integer texel's lanes are saturated to the bound format's channels ([`int_range`]).
     pub saturate: IntRange,
     /// A fragment function's write in a pipeline of `textureWriteRoundingMode` 2
@@ -539,7 +530,7 @@ pub enum TextureStrategy {
     Query(QueryOp),
     /// `fence`: an image memory barrier.
     Fence,
-    /// `is_null`: the negated `ResourcePresence` of the slot.
+    /// `is_null`: whether the slot's resource ID's element is nil.
     IsNull {
         index: u32,
     },
@@ -820,6 +811,12 @@ impl TextureStrategy {
 pub struct TexturePlan {
     /// Every texture slot the function uses, by slot index.
     pub slots: BTreeMap<u32, SlotPlan>,
+    /// The texture slots a fragment function reads only at the fragment's own pixel that it
+    /// reads in place where its resource ID's low word says so (`LoweringInputs::input_attachments`,
+    /// `fragment::input`), by slot index: the colors whose input attachments the word may name,
+    /// those of the slot's numeric class. Set before emission, from the own-pixel proof of the
+    /// module emitted without it (`pipeline::compile::stage_bound`).
+    pub in_place: BTreeMap<u32, Vec<u32>>,
     /// Texture calls whose `{T, i8}` status word is observed, by how (`status::observed`):
     /// computed on the first query while selecting.
     pub status_read: Option<BTreeMap<InstId, StatusUse>>,
@@ -837,10 +834,6 @@ pub struct TexturePlan {
     /// The heap operations the function selects (texture and sampling): each masks its handle
     /// where the handle-table search carries flags in it (`AccessPlan::lookup`).
     pub heap_uses: u32,
-    /// The instructions with a strategy that the default presence specialization never runs (a
-    /// nil texture's arm), sorted (`absent_arm`), whose words the census counts under
-    /// [`ABSENT_ARM`]: computed after the body's selection.
-    pub absent_arm: Vec<ValueId>,
     /// The texture buffers held as words the function's accesses reach (`words`).
     pub words: words::WordsPlan,
 }
@@ -877,35 +870,19 @@ pub struct Declared {
     pub images: BTreeMap<u32, (GlobalId, TypeId)>,
     /// The set-1 heap array of each declared heap class.
     pub heap: BTreeMap<ImageHandleClass, GlobalId>,
-    /// The `TextureSwizzle` specialization constant of each texture buffer slot whose reads
-    /// apply the bound texture buffer's swizzle, and of each storage slot of
-    /// `LoweringInputs::swizzled_storage` whose reads and writes apply the bound texture's, or
-    /// extended-range sampled slot of it whose reads, samples and gathers do.
-    pub swizzle: BTreeMap<u32, SValue>,
-    /// The tests of the `OffsetBaseAxes` specialization constant of each slot whose accesses
-    /// place a texel offset by Metal's rule on an axis that may repeat or mirror.
-    pub offset_base: BTreeMap<u32, OffsetBase>,
+    /// The second-plane array, where the function reads a texture held as its planes
+    /// (`planes::declare`).
+    pub planes: Option<GlobalId>,
     /// The arrays and routines of the texture buffers held as words (`words`).
     pub words: words::WordsDecl,
+    /// The input attachment of each color the function reads in place, by color
+    /// (`FragmentPlan::inputs`, `fragment::input`).
+    pub inputs: BTreeMap<u32, GlobalId>,
 }
 
-/// A slot's `OffsetBaseAxes` specialization as `OpSpecConstantOp` tests, fixed at pipeline
-/// creation, so an access spends only its disjunction on it: on plane axis `a`, the base-level
-/// size Metal's texel-offset rule reads, a view's parent's, is not a power of two where the bound
-/// view's base level's is, where `uneven[a]` holds (`sampler::position::offset_dropped`).
-#[derive(Clone, Copy, Debug)]
-pub struct OffsetBase {
-    pub uneven: [SValue; 3],
-}
-
-impl OffsetBase {
-    /// Axis `a`'s test, where `base` holds one ([`OffsetBase::uneven`]).
-    pub fn axis(base: Option<OffsetBase>, a: u32) -> Option<SValue> {
-        base.and_then(|b| b.uneven.get(a as usize).copied())
-    }
-}
-
-/// Declare the image variables and presence constants of the plan's texture slots.
+/// Declare the set-1 heap arrays the plan's texture slots, sampled classes, fetched colour
+/// attachments, heap groups and texture buffers held as words read through, and each slot's image
+/// type.
 pub fn declare(
     mb: &mut ModuleBuilder,
     plan: &Plan,
@@ -934,12 +911,28 @@ pub fn declare(
         }
         d.images.insert(*index, (g, decl.declare(mb)?));
     }
+    // The chroma planes of the textures held as their planes the function reads or samples, at a
+    // slot or through a handle, and the alpha planes of the color attachments it reads so
+    // (`fragment::color`'s `PushField::FetchedPlane`).
+    let slots = &plan.families.texture.slots;
+    let sampled = |index: u32| (plan.families.sampler.identity.keys()).any(|k| k.texture == index);
+    if plan.families.access.heap_two_plane
+        || (slots.iter()).any(|(&i, s)| s.two_plane && (s.decl.is_some() || sampled(i)))
+        || !plan.families.fragment.plane_fetches.is_empty()
+    {
+        d.planes = Some(planes::declare(mb, plan.stage)?);
+    }
     // And each sampled slot's class (`sampler::IdentitySampling`), which no read declares.
     for i in plan.families.sampler.identity.values() {
         if let std::collections::btree_map::Entry::Vacant(e) = d.heap.entry(i.class) {
             e.insert(heap_array(mb, plan.stage, i.class, i.image)?);
         }
     }
+    // And each color's input attachment the function reads in place (`fragment::input`), of a
+    // multisampled pipeline's samples where it reads its colors at its sample.
+    let inputs = &plan.families.fragment.inputs;
+    let multisampled = plan.families.fragment.fetch_sample.is_some();
+    d.inputs = crate::lower::fragment::input::declare(mb, inputs, multisampled)?;
     // And each class a fetched color attachment is read through (`fragment::color`'s
     // `PushField::FetchedColor`).
     for &class in plan.families.fragment.texture_fetches.values() {
@@ -1029,11 +1022,17 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
             class: SlotClass::Texture,
             index,
         };
+        let chroma = cx.inputs.chroma_pairs.contains(&slot);
+        let two_plane = cx.inputs.two_plane_slots.contains(&slot);
         cx.families
             .texture
             .slots
             .entry(index)
-            .or_insert_with(|| SlotPlan::new(slot, t.access));
+            .or_insert_with(|| SlotPlan {
+                chroma,
+                two_plane,
+                ..SlotPlan::new(slot, t.access)
+            });
     }
     Ok(())
 }
@@ -1373,22 +1372,17 @@ fn heap_group(cx: &mut SelectCx<'_>, tex: Value, m: &mut Meter) -> Result<u32, E
     Ok(group)
 }
 
-/// The words of the flags a heap handle carries: where the handle-table search carries any, every
+/// The words of the flag a heap handle carries: where it carries the out-of-bounds alpha, every
 /// heap operation masks its handle to its element (an `OpBitwiseAnd`), and a read that selects the
 /// out-of-bounds alpha also tests that flag (an `OpBitwiseAnd` and an `OpINotEqual`), with their
-/// constants once; the census's for the strategy that asks for them, `texture.read_clamped.heap`
-/// where the alpha is carried, else [`HEAP_CLASS_CENSUS`].
+/// constants once, under `texture.read_clamped.heap`.
 pub fn routine_words(
     texture: &TexturePlan,
     access: &crate::lower::access::AccessPlan,
 ) -> impl Iterator<Item = (&'static str, u64)> {
-    let flags = (access.heap_alpha || access.carries_class()).then(|| {
+    let flags = access.heap_alpha.then(|| {
         let words = 16 + 16 * u64::from(texture.heap_uses);
-        let name = match access.heap_alpha {
-            true => "texture.read_clamped.heap",
-            false => HEAP_CLASS_CENSUS,
-        };
-        (name, words)
+        ("texture.read_clamped.heap", words)
     });
     // The routines of the texture buffers held as words, once each.
     let words = (!texture.words.routines.is_empty()).then(|| {
@@ -1399,10 +1393,6 @@ pub fn routine_words(
     });
     flags.into_iter().chain(words)
 }
-
-/// The census name of the words a heap texel class costs: where no other flag is carried, the masks
-/// of the heap handles.
-pub const HEAP_CLASS_CENSUS: &str = "sampler.heap.texel_class";
 
 /// What a `float` write to texture `image` (of storage class `class`) records where it may reach a
 /// half-float image ([`may_store_half`]), which the device converts whole. Its rounding of each
@@ -1713,31 +1703,6 @@ pub(crate) fn extended_range(
     Ok(cx.inputs.extended_range.get(&slot).copied())
 }
 
-/// Whether texture slot `image` is one of `LoweringInputs::swizzled_storage`, a storage slot
-/// bound to a swizzled texture: the function applies the swizzle to the texels it reads there
-/// and undoes it on those it writes; or an extended-range sampled slot bound to one, whose decoded
-/// texels the function's reads, samples and gathers swizzle; or a packed normalized sampled slot
-/// bound to one, whose converted texels they swizzle. A heap element never is.
-pub(crate) fn swizzled_storage(cx: &SelectCx<'_>, image: ImageRef) -> Result<bool, Error> {
-    let ImageRef::Slot(index) = image else {
-        return Ok(false);
-    };
-    let slot = slot_of(cx, index)?.slot;
-    Ok(cx.inputs.swizzled_storage.contains(&slot))
-}
-
-/// Record that texture slot `index`'s function applies its bound texture's swizzle: the slot's
-/// `TextureSwizzle` specialization (`RuntimeFact::TextureSwizzle`).
-pub(crate) fn swizzles(cx: &mut SelectCx<'_>, index: u32) -> Result<(), Error> {
-    let slot = slot_of(cx, index)?.slot;
-    if let Some(s) = cx.families.texture.slots.get_mut(&index) {
-        s.swizzle = true;
-    }
-    cx.facts
-        .insert(crate::pipeline::facts::RuntimeFact::TextureSwizzle { slot });
-    Ok(())
-}
-
 /// Record an operation of shape `shape` and texel class `texel` on `image`'s declaration.
 fn observe(
     cx: &mut SelectCx<'_>,
@@ -1875,9 +1840,6 @@ fn select_image_op(
                     return Ok(TextureStrategy::HeapIsNull { handle });
                 }
             };
-            if let Some(s) = cx.families.texture.slots.get_mut(&index) {
-                s.presence = true;
-            }
             // The slot's resource ID says it (`emit::identity_id`).
             Ok(TextureStrategy::IsNull { index })
         }
@@ -1978,19 +1940,20 @@ fn select_read(
     if through.is_some() && shape.dim == ImageDim::Cube {
         return Err(refuse());
     }
-    // Metal 4.1's `sparse_read(sampler s, ...)` is a read through a sampler whose status word the
-    // function observes. What the sampler's addressing does to the residency of a sparse
-    // texture's texels the specification does not say, and the M3 measured it only over a
-    // texture that is not sparse (resident throughout), so it is refused.
-    if through.is_some() && status_use(cx, at).is_some() {
-        return Err(refuse());
-    }
     if let Some(t) = through {
         select_through(cx, image, texel, t)?;
     }
     let (storage, write_only) = image_access(cx, image)?;
     if write_only {
         return Err(refuse());
+    }
+    // A heap element's `float` read of a sampled colour image maps an extended-range texture's
+    // codes where its word names one (`AccessPlan::heap_extended`).
+    let float = matches!(texel.conv, TexelConv::F16 | TexelConv::F32);
+    if image.heap() && !storage && float && !shape.depth && shape.dim != ImageDim::Buffer {
+        cx.families.access.heap_extended = true;
+        cx.families.access.heap_chroma = cx.inputs.chroma_handles;
+        cx.families.access.heap_two_plane = cx.inputs.two_plane_handles;
     }
     let level = if shape.ms || shape.dim == ImageDim::Buffer {
         level_zero(cx, ops)?;
@@ -2030,24 +1993,12 @@ fn select_read(
     }
     // Metal's out-of-bounds alpha is the bound format's (1 where it has none): a read the shader
     // checks, or tests against its level views, whose alpha the function observes takes it from the
-    // slot's resource ID's word, or from a heap element's handle. A texture
-    // buffer's swizzle applies to its reads: Metal returns each channel from the source the bound
-    // A storage slot bound to a swizzled texture applies the swizzle under its variant, to the
-    // converted texel, out of bounds too, as plain Metal reads it. A `ulong` texel's swizzle, and a
-    // read of fewer lanes, are not measured. So does an extended-range sampled slot of the variant,
-    // to the decoded texel. So does a packed normalized sampled slot of the
-    // variant, to the texel its class converts: the variant holds no other sampled slot.
-    let storage_swizzle = shape.dim != ImageDim::Buffer && swizzled_storage(cx, image)?;
-    if storage_swizzle && (texel.lanes != 4 || matches!(texel.conv, TexelConv::U64Words)) {
-        return Err(Unsupported::not_implemented(Feature::TextureSwizzle).into());
-    }
-    // A `ulong` read's lanes past the first are Metal's constants `(0, 0, 1)` in and out of
-    // bounds, never the image's. A swizzled read may return the alpha in any lane, so it observes
-    // the alpha wherever the function reads a lane.
+    // slot's resource ID's word, or from a heap element's handle. A `ulong` read's lanes past the
+    // first are Metal's constants `(0, 0, 1)` in and out of bounds, never the image's.
     let observed = (check == ReadCheck::Shader || level_views)
         && texel.lanes == 4
         && !matches!(texel.conv, TexelConv::U64Words)
-        && (storage_swizzle || alpha_read(cx, at));
+        && alpha_read(cx, at);
     let alpha = match image {
         ImageRef::Slot(index) if observed => {
             if let Some(s) = cx.families.texture.slots.get_mut(&index) {
@@ -2097,9 +2048,6 @@ fn select_read(
     if texel.conv == TexelConv::F32 && !decoded && extended.is_none() {
         float_texel_notes(cx, image, shape, true);
     }
-    if let (true, ImageRef::Slot(index)) = (storage_swizzle, image) {
-        swizzles(cx, index)?;
-    }
     mark(cx, image, |u| u.read = true);
     Ok(Read {
         image,
@@ -2113,7 +2061,6 @@ fn select_read(
         alpha,
         through,
         srgb_codes,
-        storage_swizzle,
         extended,
         coherent: None,
     })
@@ -2197,9 +2144,9 @@ fn constant_read_sampler(state: &crate::air::abi::SamplerState) -> ReadSampler {
 
 /// Plan what read through a sampler `t` of `image` reads besides the image: a runtime slot's
 /// word (`RuntimeSlot::reads`), and where an index outside the level may read the border texel, a
-/// slot's `BorderTexels` specialization (`RuntimeFact::BorderTexels`; under the identity domains
-/// its resource ID's word holds them, `emit::identity_id`), or a heap element's, which its
-/// resource ID's word holds and its handle then carries (`AccessPlan::heap_border`). A `ulong`
+/// slot's border texels, which its resource ID's word holds (`emit::identity_id`), or a heap
+/// element's, which its resource ID's word holds and its handle then carries
+/// (`AccessPlan::heap_border`). A `ulong`
 /// texel's border, which is not measured, is not implemented.
 fn select_through(
     cx: &mut SelectCx<'_>,
@@ -2303,15 +2250,6 @@ fn select_write(
     if matches!(texel.conv, TexelConv::F32 | TexelConv::F16) && extended.is_none() {
         norm_storage_facts(cx, image)?;
     }
-    // A storage slot bound to a swizzled texture stores each channel from the lane the swizzle
-    // takes it to, under its variant, as plain Metal writes it. A `ulong` texel's is not measured.
-    let swizzle = shape.dim != ImageDim::Buffer && swizzled_storage(cx, image)?;
-    if swizzle && (texel.lanes != 4 || matches!(texel.conv, TexelConv::U64Words)) {
-        return Err(Unsupported::not_implemented(Feature::TextureSwizzle).into());
-    }
-    if let (true, ImageRef::Slot(index)) = (swizzle, image) {
-        swizzles(cx, index)?;
-    }
     let saturate = match extended {
         Some(_) => IntRange::Full,
         None => int_range(cx, image, texel)?,
@@ -2326,7 +2264,6 @@ fn select_write(
         guard,
         extended,
         class,
-        swizzle,
         saturate,
         half_up,
         coherent: None,
@@ -2414,6 +2351,8 @@ fn select_query(
             level_zero(cx, ops)?;
             None
         }
+        // No other query reads a level. An array-size query's, which its alternate form states,
+        // would not change the answer: the array length is the same at every level.
         _ => None,
     };
     let volume = shape.dim == ImageDim::D3

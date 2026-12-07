@@ -58,7 +58,7 @@ order, and a lower one never overrides a higher one.
    limit and memory-type queries. Product code holds no vendor, device or driver ID, and no
    runtime policy switch. A test enforces this for `metal2vulkan-runtime`. One form means one form per
    Vulkan capability: where the floor cannot require a feature, that feature's query may choose a
-   second form, for fourteen only: 16-bit floats, storage-image reads without a format, 64-bit
+   second form, for fifteen only: 16-bit floats, storage-image reads without a format, 64-bit
    atomics, 64-bit floats, SIMD groups (the subgroup size range with its stages and operations,
    and maximal reconvergence), unified memory (decided by
    Vulkan's physical device type alone: one copy of a Managed buffer on an integrated or CPU
@@ -67,8 +67,18 @@ order, and a lower one never overrides a higher one.
    elsewhere; and a Shared heap's image texture in its heap on an integrated or CPU device, and
    elsewhere an optimal image of its own in device memory, its heap range left unused, whose
    device memory beside the heap's block is recorded as a known gap), the attachment feedback
-   loop (a device without it reads a render target through a counted copy of that target,
-   recorded as a known gap), run-time texel
+   loop (a device without it renders every pass through a render pass object of one subpass, of
+   one of two forms: where each colour attachment the pass attaches below 4 takes the input
+   attachment usage, the subpass takes each as the input attachment of its own index too, in the
+   general layout, with a by-region dependency of the subpass on itself, and a draw reads such a
+   colour at its own pixel in place; else the subpass takes no input attachment; each render
+   pipeline content makes its pipelines against the render pass objects of both forms of its
+   attachments' formats and samples, and a content that reads a colour in place is translated a
+   second time for the second form; the render pass objects' encoding cost, each content's second
+   pipeline and the second translation are recorded as a known gap; such a device, in a pass of
+   the second form or for a read not at the fragment's own pixel, and on every device a
+   Direct3D 11 plane, whose image takes only its texture's bind-flag usage, reads a render target
+   through a counted copy of that target, recorded as a known gap), run-time texel
    offsets (a device with the maintenance8 feature takes a run-time texel offset as the sampling
    or read instruction's own operand; a device without it branches over the offset's values, and
    that branch's compile time is recorded as a known gap), the push window (the device's
@@ -111,8 +121,18 @@ order, and a lower one never overrides a higher one.
    buffer held as words is bound at a slot its stage reaches or, for a stage that reaches one
    through a handle, while one lives on the device; the twins' second compile and memory, and the
    words' cost, 7.3 times the own view's GPU time for an `R8Unorm` texture buffer written on an
-   RTX 3090, are recorded as a known gap), and Shared
-   memory's host coherence (decided by the host-coherent flag of the memory type
+   RTX 3090, are recorded as a known gap), word attachments (ruled 12-06; a device whose format
+   query samples a format with a word layout, `RGB9E5Float`, a packed 16-bit format or a one- or
+   two-channel 8-bit sRGB format, but offers no colour attachment of it, and renders the word's
+   unsigned integer format, renders a single-sample render target of it through a view of its word:
+   every single-sample texture of the format whose usage has render target, unknown usage included,
+   is an image of the word's format listing its own, made with mutable format, whose views of its
+   own format take only the usage that format holds, and a pass clears the word to Metal's clear,
+   an 8-bit sRGB format's to the codes of the sRGB transfer in `f64`; a device that renders the
+   format renders it in its own; the mutable flag's cost on such a texture's sampled reads,
+   unmeasured, and the sRGB clear's codes, which Metal's twelve-bit table may store otherwise, are
+   recorded as a known gap), and Shared memory's host
+   coherence (decided by the host-coherent flag of the memory type
    Shared takes, the first host-visible, host-cached type a buffer can use, a host-coherent one
    first: a device whose type has it makes no flush or invalidate call; on a device whose type is
    the cached type without coherence, the Shared memory a submission's command buffers and Managed

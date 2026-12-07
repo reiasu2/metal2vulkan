@@ -399,23 +399,10 @@ impl Plan {
 
     /// The census of the plan's strategies: uses and estimated words per strategy name, each use
     /// named as the finished plan lowers it (`FamilyStrategy::name`).
-    ///
-    /// An instruction of a nil texture's arm, which the default presence specialization never runs
-    /// (`TexturePlan::absent_arm`), counts as a use of its strategy and of [`texture::ABSENT_ARM`],
-    /// and its words count under [`texture::ABSENT_ARM`] alone, so the census still names every
-    /// strategy the module uses and the words of that arm are one entry.
     pub fn census(&self) -> BTreeMap<String, (u32, u64)> {
         let mut out: BTreeMap<String, (u32, u64)> = BTreeMap::new();
-        let arm = &self.families.texture.absent_arm;
-        for (i, s) in self.strategy.iter().enumerate() {
-            let Some(s) = s else { continue };
-            let words = u64::from(s.words());
-            if ValueId::from_index(i).is_some_and(|v| arm.binary_search(&v).is_ok()) {
-                tally(&mut out, s.name(&self.families), 1, 0);
-                tally(&mut out, texture::ABSENT_ARM.into(), 1, words);
-            } else {
-                tally(&mut out, s.name(&self.families), 1, words);
-            }
+        for s in self.strategy.iter().flatten() {
+            tally(&mut out, s.name(&self.families), 1, u64::from(s.words()));
         }
         // A shared routine's words are its callers', once, as are a heap handle's
         // out-of-bounds-alpha masks.
@@ -1174,6 +1161,10 @@ fn select_entry(
                 .into_iter()
                 .collect();
     }
+    // A vertex or mesh function of a module stating `agx.allow_mismatched_component_counts` as 1,
+    // which link reads when a fragment input's component count differs from its output's.
+    cx.families.stage_io.interface.mismatched_component_counts =
+        cx.entry.ep.mismatched_component_counts;
     tessellation::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
     // The framebuffer-fetch forms first: a write the function computes over its input attachment
     // decides its output's interface variable.
@@ -1665,10 +1656,6 @@ fn finish(
         Stage::Vertex | Stage::Fragment => None,
     };
 
-    // The instructions the default presence specialization never runs, for the census alone.
-    cx.families.texture.absent_arm =
-        texture::absent_arm(cx.entry, cx.body, &sel.strategy, cx.values, m)?;
-
     let precision: Vec<PrecisionNote> = cx.precision.into_iter().collect();
     let plan = Plan {
         stage,
@@ -1699,9 +1686,7 @@ fn finish(
 fn identity_unsourced(f: &RuntimeFact) -> bool {
     matches!(
         f,
-        RuntimeFact::ImageViewShape { .. }
-            | RuntimeFact::StorageTextureNumericType { .. }
-            | RuntimeFact::TextureSwizzle { .. }
+        RuntimeFact::ImageViewShape { .. } | RuntimeFact::StorageTextureNumericType { .. }
     )
 }
 
@@ -1726,14 +1711,17 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// reference code a fragment function under the private alpha test compares with
 /// (`PushField::AlphaTestReference`); the index of the sampled-texture array's element a
 /// fragment function reads a colour attachment through (`PushField::FetchedColor`, framebuffer
-/// fetch on a device with neither ordered form); the stencil bit a fragment function whose
+/// fetch on a device with neither ordered form), and the second-plane array's element of its
+/// alpha plane where the attachment holds one (`PushField::FetchedPlane`); the stencil bit a fragment function whose
 /// stencil output is drawn by bits keeps (`PushField::StencilBit`); the render pass's length, at
 /// or past which a
 /// vertex function that writes `[[render_target_array_index]]` stores `Layer` 0
 /// (`PushField::RenderTargetArrayLength`); the address of the runtime's memory that holds a
 /// kernel's private arena past the floor (`PushField::PrivateArenaAddress`); the draw's viewport
 /// count, at or past which a vertex function that writes `[[viewport_array_index]]` stores
-/// `ViewportIndex` 0 (`PushField::ViewportCount`); and a vertex function's indirect command buffer
+/// `ViewportIndex` 0 (`PushField::ViewportCount`); the draw's viewport depth range, which a
+/// vertex function under the depth range fold folds into its position
+/// (`PushField::DepthRangeFold`); and a vertex function's indirect command buffer
 /// execution range and command (`PushField::IndirectRange`, `PushField::IndirectSequence`,
 /// `PushField::IndirectBase`). Its
 /// fields past the push window are a parameter block, whose address the window holds. Its refusal
@@ -1747,47 +1735,74 @@ fn identity_admits(plan: &Plan) -> Result<(), Error> {
     }
 }
 
+/// Whether the identity domains push encoder value `field`, placed at `loc`, for a plan whose
+/// buffer arguments are reached through their storage views where `views`
+/// (`AccessPlan::robust_views`): the encoder values [`identity_admits`] reads, a buffer slot's
+/// bounds and the zero address its checked loads read, a bicubic sample's texel treatment, the
+/// parameter block's address in the push window, and a slot's bind offset where the views are
+/// reached. The match names every field, with no wildcard: a field added to [`PushField`] does not
+/// compile until it is placed on one side of it.
+fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
+    match field {
+        PushField::ArgumentTableAddress => matches!(loc, PushLoc::Push { .. }),
+        PushField::SlotBindOffset(_) => views,
+        PushField::SlotGuestBase(_)
+        | PushField::SlotBounds(_)
+        | PushField::ZeroAddress
+        | PushField::DispatchRegion
+        | PushField::GroupCountsAddress
+        | PushField::TextureIntegerChannels(_)
+        | PushField::TextureLevels(_)
+        | PushField::TextureLevelBase(_)
+        | PushField::BicubicTexels(_)
+        | PushField::ConstexprSampler(_)
+        | PushField::StageInRegion
+        | PushField::StageInStride(_)
+        | PushField::VertexBufferStride(_)
+        | PushField::AlphaTestReference
+        | PushField::FetchedColor { .. }
+        | PushField::FetchedPlane { .. }
+        | PushField::StencilBit
+        | PushField::RenderTargetArrayLength
+        | PushField::PrivateArenaAddress
+        | PushField::ViewportCount
+        | PushField::DepthRangeFold
+        | PushField::IndirectRange
+        | PushField::IndirectSequence
+        | PushField::IndirectBase => true,
+        PushField::RootTableAddress
+        | PushField::CaptureIndexAddress
+        | PushField::MergedDrawAddress
+        | PushField::AmplificationId
+        | PushField::AmplificationLayerOffset
+        | PushField::AmplificationViewportOffset
+        | PushField::ReplayRegionAddress
+        | PushField::BaseVertexInstance
+        | PushField::VerticesPerPrimitive
+        | PushField::TessellationFactorOffset
+        | PushField::TessellationFactorInstanceStride
+        | PushField::TessellationFactorScale
+        | PushField::InstanceCount(_)
+        | PushField::PatchIndexOffset
+        | PushField::PatchIndexBound
+        | PushField::LineBand
+        | PushField::DepthClampRange
+        | PushField::CaptureLayout
+        | PushField::TessellationFactorAddress
+        | PushField::PatchIndexAddress
+        | PushField::ControlPointIndexAddress
+        | PushField::TailWord => false,
+    }
+}
+
 /// The first form plan `plan` holds that the identity domains do not lower yet, as a Metal
 /// program reaches it, which [`identity_admits`]'s refusal names (diagnostics only); `None` where
 /// it holds none.
 fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
-    if !matches!(plan.stage, Stage::Kernel | Stage::Vertex | Stage::Fragment) {
-        return Some((
-            IdentityCause::ObjectOrMeshStage,
-            "a function of a stage other than a kernel, vertex or fragment function".to_owned(),
-        ));
-    }
     // A kernel on a device that binds its buffer arguments reaches each storage view at its
     // pushed bind offset (`AccessPlan::robust_views`).
     let views = plan.families.access.robust_views;
-    let field = plan.push.fields.iter().find(|f| match (f.field, f.loc) {
-        (PushField::ArgumentTableAddress, loc) => !matches!(loc, PushLoc::Push { .. }),
-        (PushField::SlotBindOffset(_), _) => !views,
-        (field, _) => !matches!(
-            field,
-            PushField::SlotGuestBase(_)
-                | PushField::SlotBounds(_)
-                | PushField::ZeroAddress
-                | PushField::DispatchRegion
-                | PushField::TextureIntegerChannels(_)
-                | PushField::TextureLevels(_)
-                | PushField::TextureLevelBase(_)
-                | PushField::BicubicTexels(_)
-                | PushField::ConstexprSampler(_)
-                | PushField::StageInRegion
-                | PushField::StageInStride(_)
-                | PushField::VertexBufferStride(_)
-                | PushField::AlphaTestReference
-                | PushField::FetchedColor { .. }
-                | PushField::StencilBit
-                | PushField::RenderTargetArrayLength
-                | PushField::PrivateArenaAddress
-                | PushField::ViewportCount
-                | PushField::IndirectRange
-                | PushField::IndirectSequence
-                | PushField::IndirectBase
-        ),
-    });
+    let field = (plan.push.fields.iter()).find(|f| !identity_pushes(f.field, f.loc, views));
     if let Some(f) = field {
         return Some((
             IdentityCause::EncoderValue,
@@ -1814,23 +1829,6 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
                     .to_owned(),
             ));
         }
-    }
-    let lookup = plan.families.access.lookup();
-    let entry = matches!(
-        lookup,
-        crate::memory::handles::Lookup::Element
-            | crate::memory::handles::Lookup::Flagged {
-                class: false,
-                red_blue: false,
-                unreadable: false,
-                ..
-            }
-    );
-    if !entry {
-        return Some((
-            IdentityCause::HeapResource,
-            format!("a texture handle that reads its table entry beyond its element ({lookup:?})"),
-        ));
     }
     if let Some(s) = t.slots.values().find(|s| !s.identity_lowered()) {
         return Some((

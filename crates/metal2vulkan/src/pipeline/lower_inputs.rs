@@ -6,7 +6,8 @@
 //! dropped for a pass of one layer, a kernel's stage-input descriptor, the read-only slots Profile
 //! F's per-stage storage-buffer fallback keeps as storage views, a fragment function's
 //! signed-integer color attachments, and whether a kernel compiles as a device-replay variant, the
-//! texture slots bound in an sRGB format whose raw codes the function reads, and how a fragment
+//! texture slots bound in an sRGB format whose raw codes the function reads, the texture slots and
+//! handles that may hold a 4:2:2 texture, and how a fragment
 //! function's color outputs reach attachments whose formats convert them. Local size is never one.
 //! Every field is part of the `FunctionCompileKey`.
 
@@ -363,8 +364,11 @@ pub struct LoweringInputs {
     /// Metal's last threadgroup returns before the body, as a whole. So a kernel that observes its
     /// threadgroup partition runs any group counts on one variant of the call's threadgroup size.
     /// It needs device addresses, and refuses a stage-input region, a tile function, `flat_grid`
-    /// and `replay_bindings` (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`). Any other
-    /// function compiles as without it.
+    /// and `replay_bindings` (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`). An object
+    /// function is folded whatever this says, its one grid form: it reads its draw's group counts
+    /// at its `PushField::GroupCountsAddress` and the rest of its region from its own
+    /// `PushField::DispatchRegion`, and its draws run its grid in pieces within the task stage's
+    /// limits. Any other function compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub folded_groups: bool,
     /// The kernel runs a `dispatchThreads` grid that is not a whole number of threadgroups in the
@@ -422,6 +426,19 @@ pub struct LoweringInputs {
     /// one compiled under another as `NeedsInput(ColorWrites)`. Empty for any other function.
     #[cfg_attr(feature = "serde", serde(default))]
     pub extended_range_colors: BTreeMap<u32, ExtendedRangeColor>,
+    /// The color attachments the fragment function's render pipeline gives `BGR10_XR` or
+    /// `BGRA10_XR`, by color index ([`ExtendedUnormColor`]): each such attachment's image holds
+    /// the UNORM codes of the format's bits (`metal::format::FormatEmulation::ExtendedRangeUnorm`),
+    /// so the function writes it through a `float` output variable of four components, each
+    /// channel the code Metal stores for its `float` or `half` output over the code's maximum
+    /// (`BGRA10_XR`'s red and blue exchanged, `BGR10_XR`'s alpha 1), and under a blend the value
+    /// Vulkan's blend of the codes takes to Metal's blend of the values
+    /// (`lower::stage_io::extended_color`). `Device::compile_render_pipeline` sets it for a
+    /// `Function` fragment stage from the pipeline's color attachments, and link refuses a
+    /// fragment compiled under another map as `NeedsInput(ColorWrites)`. Empty for any other
+    /// function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extended_unorm_colors: BTreeMap<u32, ExtendedUnormColor>,
     /// The color attachments the device renders through a word view
     /// (`metal::format::WordAttachment`), by color index: an attachment the pipeline writes
     /// unblended (or blended with factors one and zero, added), under a write mask of all of the
@@ -485,24 +502,6 @@ pub struct LoweringInputs {
     /// compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub rotated_weights: bool,
-    /// Storage-image texture slots bound to a swizzled texture (`VariantKey::swizzled_storage`):
-    /// the function applies the bound texture's swizzle, its slot's `SpecKey::TextureSwizzle`
-    /// word, to each texel it reads there, out of bounds too, after converting the texel, and
-    /// undoes it on each texel it writes, before converting it: channel `c` stores the value of
-    /// the first lane whose source is `c`, else lane `c`'s own (plain Metal's answer on an M4,
-    /// where atomics ignore the swizzle, as here). It states `RuntimeFact::TextureSwizzle`. A
-    /// `ulong` texel, an imageblock slice written to such a slot, or a read of fewer than four
-    /// lanes there is `NotImplemented(TextureSwizzle)` (unmeasured). A slot the function does
-    /// not read or write texels of compiles as without it.
-    ///
-    /// It holds too each sampled slot of `extended_range` bound to a swizzled texture, whose view
-    /// holds raw codes: the function applies the swizzle to each texel it reads, samples or gathers
-    /// there after decoding it, a border or out-of-bounds texel included, and a gather of a
-    /// component gathers the component the swizzle names (a `Zero` or `One` 0 or 1 at every tap),
-    /// as plain Metal does. And each sampled slot bound to a swizzled packed normalized texture:
-    /// the function swizzles the texels its class converts, likewise.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub swizzled_storage: BTreeSet<SlotRef>,
     /// The function reads every visible-function table it reads by resource id through the
     /// table's device address (`VariantKey::addressed_function_tables`): the directory's entry
     /// of the id holds the address of the table's words in place of an element, and a read of
@@ -629,14 +628,6 @@ pub struct LoweringInputs {
     /// that writes no such texel, compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub texture_write_rounding: metal::TextureWriteRoundingMode,
-    /// With [`open_cl_mode`](Self::open_cl_mode), the kernel's texture slots of a 1D image
-    /// (`RuntimeFact::OpenClLineTexture`) bound to a 1D or 1D array texture
-    /// (`VariantKey::open_cl_lines`), where Apple's OpenCL binds a 2D texture of height 1: the
-    /// kernel declares each as that 1D texture and reads it, as a Radeon Pro 5300M (macOS 26.7.1)
-    /// answers (`air::SpecRequest::open_cl_lines`). Every other 1D image is read as the 2D
-    /// texture. Empty for any other function.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub open_cl_lines: BTreeSet<SlotRef>,
     /// The `float` and `half` varyings the fragment function reads interpolated (`center`,
     /// `centroid` or `sample`, with or without perspective) whose keys its render pipeline's
     /// vertex function writes the same value at every vertex of a primitive
@@ -651,6 +642,24 @@ pub struct LoweringInputs {
     /// any other function.
     #[cfg_attr(feature = "serde", serde(default))]
     pub uniform_varyings: BTreeSet<VaryingKey>,
+    /// The user varyings a vertex function whose module states
+    /// `agx.allow_mismatched_component_counts` as 1 (`StageIo::mismatched_component_counts`)
+    /// writes at fewer components than its render pipeline's fragment function reads them, each
+    /// with the count the fragment function reads, of the same scalar type: the function declares
+    /// each such output at that count, its own lanes first and 0 in every lane past them, and
+    /// lists it so among its `StageIo::outputs`, so the two match. Metal makes that pipeline, and
+    /// its input reads values past the output's lanes that are no constant (measured on an Apple
+    /// M3 Max under macOS 27.0.1): Metal defines none, so the 0 there emulates nothing
+    /// (docs/API.md, Accepted differences). `Device::compile_render_pipeline` and
+    /// `Device::render_variant_key` set it for a `Function` vertex stage behind a `Function`
+    /// fragment stage, from the two specialized entries' types; behind a vertex function compiled
+    /// without it, link answers such a pipeline `Unsupported{UnmatchedVarying, NotImplemented}`.
+    /// Empty for any other function.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "crate::pipeline::serde_pairs")
+    )]
+    pub widened_varyings: BTreeMap<VaryingKey, u8>,
     /// The attributes, by Metal attribute index, that the vertex function fetches in fixed
     /// function from layouts its vertex descriptor steps per instance, which every vertex of one
     /// instance (so of one primitive) reads alike; set only where one of them makes a varying the
@@ -699,6 +708,23 @@ pub struct LoweringInputs {
     /// behind a vertex function that writes none. Any other stage compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub region_viewports: bool,
+    /// The vertex function folds the draw's viewport depth range into its position
+    /// (`VariantKey::depth_range_fold`): the variant a draw that reads the depth (into a depth
+    /// attachment, or of a fragment function that reads `[[position]]`'s z or w) runs through a
+    /// viewport depth range past `[0, 1]`, which Metal takes and Vulkan does not. Under it the
+    /// function stores its position's z as `znear * w + (zfar - znear) * z`, `[znear,
+    /// zfar - znear]` read from `PushField::DepthRangeFold`, and stores `z` and `w - z`, of the z
+    /// it returned, as two clip distances after its own: the consumer draws it with the
+    /// viewport's depths `[0, 1]` and depth clamping enabled, so Metal's clip volume
+    /// `0 <= z <= w` clips it, a fragment function reads Metal's `[[position]].z`, and the depth
+    /// stored and tested is that clamped to `[0, 1]`, as Metal's (an Apple M3 Max). It states
+    /// `RuntimeFact::DepthRangeFold`. The two clip distances count against `maxClipDistances`
+    /// and `maxCombinedClipAndCullDistances` with the function's own (`Unsupported` with
+    /// `Feature::ClipDistance` past them). It reads one range: a consumer runs a function that
+    /// writes `[[viewport_array_index]]` under it only where every viewport set has that range.
+    /// A function that stores no position compiles as without it; so does any other stage.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub depth_range_fold: bool,
     /// Where a fragment function's push fields start on `Device::from_queries`' profile, whose
     /// render pipeline pushes one range `[0, W)` for both stages, `W` the device's push window
     /// ([`DeviceProfile::push_window`](crate::device::DeviceProfile::push_window), 256 or 128):
@@ -735,6 +761,179 @@ pub struct LoweringInputs {
     /// it does not read is ignored.
     #[cfg_attr(feature = "serde", serde(default))]
     pub arrayed_fetches: BTreeSet<u32>,
+    /// Texture slots bound to a texture of `GBGR422` or `BGRG422`, whose image holds the texture's
+    /// bytes as `R8G8_UNORM` (`metal::format::FormatEmulation::ChromaPairs`): each read, sample
+    /// and gather of a `float` 2D sampled image at such a slot under the identity domains takes
+    /// Metal's decoded texels instead of the image's own (`lower::texture::chroma`), the format
+    /// read from the slot's resource ID. A linear sample so records
+    /// `PrecisionNote::BicubicFilterArithmetic`. A slot of another image type or access is ignored.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub chroma_pairs: BTreeSet<SlotRef>,
+    /// The function may reach a texture of `GBGR422` or `BGRG422` through a handle (an argument
+    /// buffer's texture, a resource ID): under the identity domains each texture handle it loads
+    /// carries whether its texture is of such a format, and each read, sample and gather of a
+    /// `float` 2D sampled image through a handle takes Metal's decoded texels where it is, as
+    /// [`chroma_pairs`](Self::chroma_pairs) does at a slot. A function that reaches no such image
+    /// through a handle (`StageInterface::handle_float_images`) compiles as without it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub chroma_handles: bool,
+    /// Texture slots bound to a texture of a format Metal holds in two planes (the formats
+    /// `metal::format::plane_formats` holds as their planes, `RGB10A8_2P_XR10`), each plane an
+    /// image: its first the element of the sampled-image array at the texture's index, its second
+    /// the element there of set 2's array ([`SECOND_PLANE_SET`](crate::pipeline::SECOND_PLANE_SET)).
+    /// At such a slot under the identity domains, where the slot's resource ID's word names a
+    /// format held as its planes, each read, sample, gather and pixel fetch of a `float` 2D sampled
+    /// image takes Metal's texels from both planes, converted by the surface's range and matrix,
+    /// which the word holds, or the codes themselves (`lower::texture::planes`); a sample through a
+    /// sampler that may filter linearly records `PrecisionNote::PlaneSampleConversion`. A bicubic
+    /// sample of a `float` 2D colour texture at such a slot is refused
+    /// (`Feature::TwoPlaneBicubic`). A slot of another image type or access is ignored.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub two_plane_slots: BTreeSet<SlotRef>,
+    /// The function may reach a texture of a format Metal holds in two planes through a handle (an
+    /// argument buffer's texture, a resource ID), as [`two_plane_slots`](Self::two_plane_slots)
+    /// names one at a slot: under the identity domains each texture handle it loads carries
+    /// whether its texture is held as its planes, with its format's shape and the surface's range
+    /// and matrix, and each read, sample, gather and pixel fetch of a `float` 2D sampled image
+    /// through a handle takes Metal's texels where it is; a bicubic sample through a handle is
+    /// refused (`Feature::TwoPlaneBicubic`). A function that reaches no
+    /// such image through a handle (`StageInterface::handle_float_images`) compiles as without it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub two_plane_handles: bool,
+    /// The colour attachments a fragment function's render pass object takes as input attachments
+    /// of their own index (`VariantKey::input_attachments`), each with the numeric class its image
+    /// reads as: those below [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS) whose image is
+    /// of the pixel format's own class (no word attachment, no extended-range format held raw, no
+    /// format of two planes). Under it:
+    ///
+    /// - a `[[color(n)]]` read of such a colour through a 2D element (not one of
+    ///   [`arrayed_fetches`](Self::arrayed_fetches)) tests bit 31 of its pushed word
+    ///   (`PushField::FetchedColor`): set, it reads colour `n`'s input attachment, at the
+    ///   invocation's sample in a multisampled pipeline; clear, its element as without it;
+    /// - a texture slot the function reads only at the fragment's own pixel
+    ///   (`StageInterface::own_pixel_textures`), of a class such a colour has, tests bit 31 of
+    ///   its resource ID's low word: set, each texel read reads the input attachment of the colour
+    ///   bits 24-26 name; set or clear, the slot's element is at the word's bits 0-23
+    ///   (`docs/RESOURCE-ID.md`, the in-place word).
+    ///
+    /// The interface names both (`StageInterface::in_place_colors`,
+    /// `StageInterface::in_place_textures`), and each colour it reads so is binding `c` of
+    /// [`INPUT_ATTACHMENT_SET`](crate::pipeline::INPUT_ATTACHMENT_SET), of input attachment index
+    /// `c`. Any other stage, and a colour past the bound, ignores it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub input_attachments: BTreeMap<u32, SampledType>,
+}
+
+/// How a fragment function writes a color attachment of `BGR10_XR` or `BGRA10_XR`
+/// (`LoweringInputs::extended_unorm_colors`), whose image holds the UNORM codes of the format's
+/// bits: unblended, each channel is the code Metal stores for the output (a `float` output
+/// rounded to `half` first, nearest even, then encoded as a kernel write encodes it) over the
+/// code's maximum, which the device's conversion stores as that code. Where the pipeline blends
+/// there, the output is clamped first as Metal's blend clamps its source; under a blend that stores
+/// the source as it is its codes are written so, and under another Vulkan blends the codes, with a
+/// source factor of one, and the function writes the value that makes that blend Metal's blend of
+/// the values: the source term Metal's source factor gives, less the offset the destination factor
+/// weighs (`lower::stage_io::extended_unorm_color`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ExtendedUnormColor {
+    /// The attachment's format: `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10`.
+    pub pixel_format: metal::PixelFormat,
+    /// Metal's blend at the attachment, its placeholders resolved; `None` where the pipeline
+    /// does not blend there.
+    pub blend: Option<ExtendedUnormBlend>,
+    /// The Vulkan color attachment of an `RGB10A8_2P_XR10` attachment's alpha plane
+    /// (`metal::format::second_plane_attachments`), where the function writes Metal's alpha
+    /// through an output variable of its own beside the color plane's
+    /// (`lower::stage_io::extended_unorm_color`): `None` for every other format.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub plane: Option<u32>,
+}
+
+impl ExtendedUnormColor {
+    /// The unblended write of an attachment of `pixel_format`.
+    pub fn new(pixel_format: metal::PixelFormat) -> ExtendedUnormColor {
+        ExtendedUnormColor {
+            pixel_format,
+            blend: None,
+            plane: None,
+        }
+    }
+
+    /// This write with its alpha plane at Vulkan's color attachment `plane`
+    /// ([`ExtendedUnormColor::plane`]).
+    pub fn with_plane(self, plane: u32) -> ExtendedUnormColor {
+        ExtendedUnormColor {
+            plane: Some(plane),
+            ..self
+        }
+    }
+
+    /// This write under the blend `blend`.
+    pub fn with_blend(self, blend: ExtendedUnormBlend) -> ExtendedUnormColor {
+        ExtendedUnormColor {
+            blend: Some(blend),
+            ..self
+        }
+    }
+}
+
+/// Metal's blend at a color attachment of `BGR10_XR` or `BGRA10_XR`
+/// ([`ExtendedUnormColor::blend`]): its factors and operations, as the pipeline descriptor gives
+/// them with Metal's placeholders resolved.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ExtendedUnormBlend {
+    /// `sourceRGBBlendFactor`.
+    pub source_rgb: metal::BlendFactor,
+    /// `destinationRGBBlendFactor`.
+    pub destination_rgb: metal::BlendFactor,
+    /// `rgbBlendOperation`.
+    pub rgb_operation: metal::BlendOperation,
+    /// `sourceAlphaBlendFactor`.
+    pub source_alpha: metal::BlendFactor,
+    /// `destinationAlphaBlendFactor`.
+    pub destination_alpha: metal::BlendFactor,
+    /// `alphaBlendOperation`.
+    pub alpha_operation: metal::BlendOperation,
+}
+
+impl ExtendedUnormBlend {
+    /// The blend of color attachment `c`, its placeholders resolved
+    /// (`ColorAttachmentDescriptor::specialized`).
+    pub fn of(c: &crate::pipeline::ColorAttachmentDescriptor) -> ExtendedUnormBlend {
+        let c = c.specialized();
+        ExtendedUnormBlend {
+            source_rgb: c.source_rgb_blend_factor,
+            destination_rgb: c.destination_rgb_blend_factor,
+            rgb_operation: c.rgb_blend_operation,
+            source_alpha: c.source_alpha_blend_factor,
+            destination_alpha: c.destination_alpha_blend_factor,
+            alpha_operation: c.alpha_blend_operation,
+        }
+    }
+
+    /// Whether this blend stores its source as it is at an attachment of `pf`: one and zero,
+    /// added, for the color, and for the alpha of `BGRA10_XR` (`BGR10_XR` stores no alpha, and
+    /// `RGB10A8_2P_XR10` its alpha in its alpha plane, [`stores_alpha`](Self::stores_alpha)).
+    pub(crate) fn stores_source(&self, pf: metal::PixelFormat) -> bool {
+        use metal::{BlendFactor as F, BlendOperation as O};
+        let identity = |src, dst, op| (src, dst, op) == (F::One, F::Zero, O::Add);
+        identity(self.source_rgb, self.destination_rgb, self.rgb_operation)
+            && (pf != metal::PixelFormat::BGRA10XR || self.stores_alpha())
+    }
+
+    /// Whether this blend's alpha stores its source as it is: one and zero, added.
+    pub(crate) fn stores_alpha(&self) -> bool {
+        use metal::{BlendFactor as F, BlendOperation as O};
+        (
+            self.source_alpha,
+            self.destination_alpha,
+            self.alpha_operation,
+        ) == (F::One, F::Zero, O::Add)
+    }
 }
 
 /// One channel of the second output a fragment function writes for an attachment held with its
@@ -757,8 +956,10 @@ pub enum FactorLane {
 /// (`LoweringInputs::extended_range_colors`), as Metal stores its output there (measured on an
 /// Apple M3 Max and an M4): a `float` output is rounded to `half` (nearest
 /// even), a `half` one is taken as it is, and the value is stored as a kernel write stores it.
-/// A padded form's output Metal blends unclamped; a blend into one of Apple's extended-range forms
-/// is not implemented (`lower::fragment::fetch::codes_round_the_tile`).
+/// A padded form's output Metal blends unclamped; a blend into an `_sRGB` twin of Apple's
+/// extended-range forms, held raw, is not implemented
+/// (`lower::fragment::fetch::codes_round_the_tile`). `BGR10_XR`, `BGRA10_XR` and
+/// `RGB10A8_2P_XR10` are `LoweringInputs::extended_unorm_colors`' attachments, not these.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -768,7 +969,8 @@ pub struct ExtendedRangeColor {
     /// The pipeline enables blending at the attachment: the fragment function computes a padded
     /// form's blend over an ordered read of the attachment (`lower::fragment`). A blend into a
     /// bfloat attachment is Metal's pipeline error (`InvalidDescriptor(ColorAttachment)`), and one
-    /// into one of Apple's extended-range forms is not implemented (`Unsupported(Format)`).
+    /// into an `_sRGB` twin of Apple's extended-range forms is not implemented
+    /// (`Unsupported(Format)`).
     pub blended: bool,
     /// A bfloat attachment of a pipeline whose `textureWriteRoundingMode` is
     /// `metal::TextureWriteRoundingMode::NearestEven`: a `float` output rounds to `half` to

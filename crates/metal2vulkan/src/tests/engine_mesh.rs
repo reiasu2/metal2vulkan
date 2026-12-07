@@ -3,9 +3,11 @@
 //! The owned fixtures `engine/mesh_order` and `engine/mesh_outputs` hold the object, mesh
 //! and fragment functions the Metal probes ran; `engine/mesh_gated` and
 //! `engine/mesh_amplified` what Apple's VFX particle meshes declare (members and an
-//! amplification id under function constants, a primitive's render target slice and viewport).
+//! amplification id under function constants, a primitive's render target slice and viewport);
+//! `engine/mesh_simd` object and mesh functions of SIMD-group and quad-group operations.
 //! Each mesh function that lowers compiles, on every committed profile whose device lists
-//! `VK_EXT_mesh_shader` (which enables it with `taskShader` and `meshShader`), to a `MeshEXT`
+//! `VK_EXT_mesh_shader` (which enables it with `taskShader` and `meshShader`, beside
+//! `multiDrawIndirect`), to a `MeshEXT`
 //! entry that passes L3 (`spirv-val` and requirements within the profile); the entry states its
 //! counts and topology, initializes its outputs and culls past its count, its threadgroup memory
 //! is its workgroup's, and its stage interface lists its user outputs, per vertex or per
@@ -85,30 +87,31 @@ fn refusing_profiles() -> Vec<(String, DeviceProfile)> {
 }
 
 /// Without the extension a mesh or object function is refused (`Unsupported{MeshShading}`), needing
-/// `VK_EXT_mesh_shader` and the stage's feature (`meshShader`, an object function's `taskShader`)
-/// where the profile lacks them.
+/// `VK_EXT_mesh_shader` and each of [`MESH_FEATURES`] the profile lacks.
 #[test]
 fn without_the_extension_mesh_and_object_functions_are_refused() {
     let (Some(order), Some(outputs)) = (fixture("mesh_order"), fixture("mesh_outputs")) else {
         return;
     };
     for (stem, p) in refusing_profiles() {
-        for (bc, entry, feature) in [
-            (&order, "mesh_order_solo", VkFeature::MeshShader),
-            (&outputs, "mesh_outputs_lines", VkFeature::MeshShader),
-            (&outputs, "mesh_outputs_points", VkFeature::MeshShader),
-            (&order, "mesh_order_object", VkFeature::TaskShader),
-            (&order, "mesh_order_mesh", VkFeature::MeshShader),
-        ] {
-            let what = format!("{stem} {entry}");
-            let mut missing = vec![Capability::Extension(VkExtension::ExtMeshShader)];
+        let mut missing = vec![Capability::Extension(VkExtension::ExtMeshShader)];
+        for feature in MESH_FEATURES {
             if !p.enabled().features.contains(&feature) {
                 missing.push(Capability::Feature(feature));
             }
+        }
+        for (bc, entry) in [
+            (&order, "mesh_order_solo"),
+            (&outputs, "mesh_outputs_lines"),
+            (&outputs, "mesh_outputs_points"),
+            (&order, "mesh_order_object"),
+            (&order, "mesh_order_mesh"),
+        ] {
+            let what = format!("{stem} {entry}");
             match compile(bc, entry, &p) {
                 Err(Error::Unsupported(u)) => assert_eq!(
                     (u.feature, &u.needs),
-                    (Feature::MeshShading, &Needs::AnyOf(vec![missing])),
+                    (Feature::MeshShading, &Needs::AnyOf(vec![missing.clone()])),
                     "{what}"
                 ),
                 other => panic!("{what}: {:?}", other.map(|_| ())),
@@ -160,4 +163,522 @@ fn without_the_extension_a_mesh_pipeline_is_refused() {
             }
         }
     }
+}
+
+/// The features a device enables with `VK_EXT_mesh_shader` for object and mesh functions, needed
+/// all together: `taskShader` and `meshShader`, and `multiDrawIndirect`, which an object grid's
+/// pieces take.
+const MESH_FEATURES: [VkFeature; 3] = [
+    VkFeature::TaskShader,
+    VkFeature::MeshShader,
+    VkFeature::MultiDrawIndirect,
+];
+
+/// The device of committed profile `stem` without `feature`.
+fn device_without(stem: &str, feature: VkFeature) -> crate::device::Device {
+    let mut desc = crate::pipeline::testing::description(stem).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        desc.features.remove(&feature),
+        "{stem} lists no {feature:?}"
+    );
+    crate::device::Device::from_queries(desc).unwrap_or_else(|e| panic!("{stem}: {e}"))
+}
+
+/// On every committed profile whose device lists `VK_EXT_mesh_shader`, a device without any one of
+/// [`MESH_FEATURES`] refuses every object function, every mesh function and every mesh render
+/// pipeline, with or without an object function (`Unsupported{MeshShading}`), needing the one it
+/// lacks.
+#[test]
+fn without_any_one_mesh_feature_mesh_stages_are_refused_naming_it() {
+    use crate::budget::Budget;
+    use crate::library::Library;
+    use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
+    let (Some(order), Some(outputs), Some(draws)) = (
+        fixture("mesh_order"),
+        fixture("mesh_outputs"),
+        fixture("mesh_draws"),
+    ) else {
+        return;
+    };
+    let library = Library::from_air(&draws).expect("library");
+    let stage = |name: &str| {
+        StageSource::Function(FunctionDescriptor::new(
+            library.function(name).expect("function"),
+        ))
+    };
+    let stems: Vec<String> = threadgroup_profiles()
+        .expect("committed profiles")
+        .into_iter()
+        .map(|(stem, _)| stem)
+        .filter(|stem| lists_mesh_shader(stem))
+        .collect();
+    assert!(
+        !stems.is_empty(),
+        "no committed profile lists the extension"
+    );
+    for stem in &stems {
+        for feature in MESH_FEATURES {
+            let dev = device_without(stem, feature);
+            let want = Needs::AnyOf(vec![vec![Capability::Feature(feature)]]);
+            for (bc, entry) in [
+                (&order, "mesh_order_solo"),
+                (&order, "mesh_order_object"),
+                (&order, "mesh_order_mesh"),
+                (&outputs, "mesh_outputs_lines"),
+            ] {
+                let what = format!("{stem} without {feature:?}: {entry}");
+                match compile(bc, entry, dev.profile()) {
+                    Err(Error::Unsupported(u)) => assert_eq!(
+                        (u.feature, &u.needs),
+                        (Feature::MeshShading, &want),
+                        "{what}"
+                    ),
+                    other => panic!("{what}: {:?}", other.map(|_| ())),
+                }
+            }
+            for object in [None, Some("mesh_draws_object")] {
+                let what = format!("{stem} without {feature:?}: pipeline, object {object:?}");
+                let mut d = MeshPipelineDescriptor::new(stage(match object {
+                    Some(_) => "mesh_draws_mesh",
+                    None => "mesh_draws_grid",
+                }));
+                d.object = object.map(stage);
+                d.rasterization_enabled = false;
+                match dev.compile_mesh_pipeline(&d, &Budget::standard()) {
+                    Err(Error::Unsupported(u)) => assert_eq!(
+                        (u.feature, &u.needs),
+                        (Feature::MeshShading, &want),
+                        "{what}"
+                    ),
+                    other => panic!("{what}: {:?}", other.map(|_| ())),
+                }
+            }
+        }
+    }
+}
+
+/// On every committed profile whose device lists `VK_EXT_mesh_shader`, a device without
+/// `drawIndirectCount` compiles every object function, every mesh function and every mesh render
+/// pipeline, with or without an object function: no mesh draw reads a GPU-written draw count (an
+/// indirect draw of an object function is the runtime's refusal, a mesh-only one is the launcher's
+/// one workgroup, and pieces take a host count).
+#[test]
+fn a_device_without_draw_indirect_count_takes_mesh_stages() {
+    use crate::budget::Budget;
+    use crate::library::Library;
+    use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
+    let (Some(order), Some(outputs), Some(draws)) = (
+        fixture("mesh_order"),
+        fixture("mesh_outputs"),
+        fixture("mesh_draws"),
+    ) else {
+        return;
+    };
+    let library = Library::from_air(&draws).expect("library");
+    let stage = |name: &str| {
+        StageSource::Function(FunctionDescriptor::new(
+            library.function(name).expect("function"),
+        ))
+    };
+    let stems: Vec<String> = threadgroup_profiles()
+        .expect("committed profiles")
+        .into_iter()
+        .map(|(stem, _)| stem)
+        .filter(|stem| lists_mesh_shader(stem))
+        .collect();
+    assert!(
+        !stems.is_empty(),
+        "no committed profile lists the extension"
+    );
+    for stem in &stems {
+        let dev = device_without(stem, VkFeature::DrawIndirectCount);
+        for (bc, entry) in [
+            (&order, "mesh_order_solo"),
+            (&order, "mesh_order_object"),
+            (&order, "mesh_order_mesh"),
+            (&outputs, "mesh_outputs_lines"),
+        ] {
+            let compiled = compile(bc, entry, dev.profile());
+            assert!(compiled.is_ok(), "{stem}: {entry}: {:?}", compiled.err());
+        }
+        for object in [None, Some("mesh_draws_object")] {
+            let mut d = MeshPipelineDescriptor::new(stage(match object {
+                Some(_) => "mesh_draws_mesh",
+                None => "mesh_draws_grid",
+            }));
+            d.object = object.map(stage);
+            d.rasterization_enabled = false;
+            let compiled = dev.compile_mesh_pipeline(&d, &Budget::standard());
+            assert!(
+                compiled.is_ok(),
+                "{stem}: pipeline, object {object:?}: {:?}",
+                compiled.err()
+            );
+        }
+    }
+}
+
+/// mesh_draws' mesh render pipeline on every committed profile whose device lists
+/// `VK_EXT_mesh_shader` with all of [`MESH_FEATURES`], with and without its object function,
+/// rasterizing into two `RGBA32Uint` colors: each profile's stem, the object function's name where
+/// the pipeline has one, the device and the pipeline. `None` where `llvm-as` is missing.
+fn mesh_draws_pipelines() -> Option<
+    Vec<(
+        String,
+        Option<&'static str>,
+        crate::device::Device,
+        crate::pipeline::RenderPipeline,
+    )>,
+> {
+    use crate::budget::Budget;
+    use crate::library::Library;
+    use crate::pipeline::descriptor::{
+        ColorAttachmentDescriptor, FunctionDescriptor, MeshPipelineDescriptor, StageSource,
+    };
+    let draws = fixture("mesh_draws")?;
+    let library = Library::from_air(&draws).expect("library");
+    let stage = |name: &str| {
+        StageSource::Function(FunctionDescriptor::new(
+            library.function(name).expect("function"),
+        ))
+    };
+    let stems: Vec<String> = threadgroup_profiles()
+        .expect("committed profiles")
+        .into_iter()
+        .map(|(stem, _)| stem)
+        .filter(|stem| lists_mesh_shader(stem))
+        .collect();
+    assert!(
+        !stems.is_empty(),
+        "no committed profile lists the extension"
+    );
+    let mut out = Vec::new();
+    for stem in &stems {
+        for object in [None, Some("mesh_draws_object")] {
+            let dev = device(stem);
+            let mut d = MeshPipelineDescriptor::new(stage(match object {
+                Some(_) => "mesh_draws_mesh",
+                None => "mesh_draws_grid",
+            }));
+            d.object = object.map(stage);
+            d.fragment = Some(stage("mesh_draws_fragment"));
+            for slot in d.color_attachments.iter_mut().take(2) {
+                *slot = Some(ColorAttachmentDescriptor::new(
+                    crate::metal::PixelFormat::RGBA32Uint,
+                ));
+            }
+            let p = dev
+                .compile_mesh_pipeline(&d, &Budget::standard())
+                .unwrap_or_else(|e| panic!("{stem} object {object:?}: {e}"));
+            out.push((stem.clone(), object, dev, p));
+        }
+    }
+    Some(out)
+}
+
+/// On every committed profile whose device lists `VK_EXT_mesh_shader` with all of
+/// [`MESH_FEATURES`], mesh_draws' mesh render pipeline compiles under the identity domains, with
+/// and without its object function, rasterizing into two `RGBA32Uint` colors, and each of its
+/// stages passes L3 (`spirv-val` and requirements within the profile).
+#[test]
+fn a_mesh_pipeline_compiles_under_the_identity_domains() {
+    use crate::spirv::testing::check_words_valid;
+    let Some(pipelines) = mesh_draws_pipelines() else {
+        return;
+    };
+    for (stem, object, dev, p) in &pipelines {
+        for m in &p.stages {
+            check_words_valid(&m.spirv, &p.requirements, dev.profile())
+                .unwrap_or_else(|e| panic!("{stem} object {object:?} {:?}: L3: {e}", m.stage));
+        }
+    }
+}
+
+/// The names of the push fields pipeline `p` places for `stage`.
+fn pushed(p: &crate::pipeline::RenderPipeline, stage: crate::pipeline::sym::Stage) -> Vec<String> {
+    (p.interface.push.iter())
+        .filter(|placement| placement.stage == stage)
+        .flat_map(|placement| placement.fields.iter())
+        .map(|placed| format!("{:?}", placed.field))
+        .collect()
+}
+
+/// An object function reads its draw's three group counts, Metal's
+/// `MTLDispatchThreadgroupsIndirectArguments`, at the address its draw pushes
+/// (`PushField::GroupCountsAddress`), and its threadgroup size, threads per grid and partial flag
+/// from its pushed region (`PushField::DispatchRegion`): no 32-byte record holds them
+/// (`PushField::ReplayRegionAddress`), so the counts need nothing beside them, as an indirect
+/// buffer holds them. On every committed profile with the mesh stages.
+#[test]
+fn an_object_function_reads_its_group_counts_at_an_address() {
+    let Some(pipelines) = mesh_draws_pipelines() else {
+        return;
+    };
+    for (stem, object, _, p) in &pipelines {
+        if object.is_none() {
+            continue;
+        }
+        let fields = pushed(p, crate::pipeline::sym::Stage::Object);
+        for (field, held) in [
+            ("GroupCountsAddress", true),
+            ("DispatchRegion", true),
+            ("ReplayRegionAddress", false),
+        ] {
+            assert_eq!(
+                fields.iter().any(|f| f == field),
+                held,
+                "{stem}: {field} in {fields:?}"
+            );
+        }
+    }
+}
+
+/// A mesh render pipeline without an object function draws through a launcher: its first stage is
+/// a task stage (`TASK_EXT`) the pipeline adds, which reads the draw's three group counts at the
+/// address its draw pushes (`PushField::GroupCountsAddress`, placed as the object stage's) and
+/// launches that mesh grid, so one form serves a direct draw and an indirect one, whose counts
+/// are the guest's buffer. On every committed profile with the mesh stages, mesh_draws' pipeline
+/// without its object function has the launcher, the mesh stage and the fragment stage, in that
+/// order; the identity-domains test checks each stage.
+#[test]
+fn a_mesh_pipeline_without_an_object_function_draws_through_a_launcher() {
+    use crate::vk::ShaderStage;
+    let Some(pipelines) = mesh_draws_pipelines() else {
+        return;
+    };
+    for (stem, object, _, p) in &pipelines {
+        if object.is_some() {
+            continue;
+        }
+        let stages: Vec<ShaderStage> = p.stages.iter().map(|m| m.stage).collect();
+        assert_eq!(
+            stages,
+            [
+                ShaderStage::TASK_EXT,
+                ShaderStage::MESH_EXT,
+                ShaderStage::FRAGMENT
+            ],
+            "{stem}"
+        );
+        let fields = pushed(p, crate::pipeline::sym::Stage::Object);
+        assert_eq!(fields, ["GroupCountsAddress"], "{stem}");
+    }
+}
+
+/// A mesh render pipeline states each stage's thread maximum by Metal's rule, before any device
+/// limit (`GraphicsState::max_total_threads_per_object_threadgroup` and
+/// `max_total_threads_per_mesh_threadgroup`): the threads of the descriptor's required size where
+/// it states one, else its maximum where it states one, else the function's
+/// `[[max_total_threads_per_threadgroup(n)]]`, else 1024, and none for the object stage of a
+/// pipeline without an object function, each as the conformance probe `mesh_pipeline_limits.m`
+/// measured on an M3 Max. On the first committed profile whose device lists the mesh stages, of
+/// `engine/mesh_pipeline_limits` (no function maximum) and `engine/mesh_outputs` (an object
+/// function's 64, a mesh function's 32), rasterization disabled.
+#[test]
+fn a_mesh_pipeline_states_its_thread_maxima_by_metal_s_rule() {
+    use crate::budget::Budget;
+    use crate::library::Library;
+    use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
+    let (Some(limits), Some(outputs)) = (fixture("mesh_pipeline_limits"), fixture("mesh_outputs"))
+    else {
+        return;
+    };
+    let stem = (threadgroup_profiles()
+        .expect("committed profiles")
+        .into_iter())
+    .map(|(stem, _)| stem)
+    .find(|stem| lists_mesh_shader(stem))
+    .expect("a committed profile lists the extension");
+    let dev = device(&stem);
+    let limits = Library::from_air(&limits).expect("library");
+    let outputs = Library::from_air(&outputs).expect("library");
+    let stage = |library: &Library, name: &str| {
+        StageSource::Function(FunctionDescriptor::new(
+            library.function(name).expect("function"),
+        ))
+    };
+    let (object, mesh) = (
+        Some("mesh_pipeline_limits_object"),
+        "mesh_pipeline_limits_mesh",
+    );
+    let (outputs_object, outputs_mesh) = (Some("mesh_outputs_object"), "mesh_outputs_triangles");
+    // The library, the object and the mesh function, the descriptor's two required sizes and two
+    // maxima, and the stated maxima.
+    let rows = [
+        (
+            &limits,
+            object,
+            mesh,
+            (None, None),
+            (None, None),
+            (Some(1024), Some(1024)),
+        ),
+        (
+            &limits,
+            object,
+            mesh,
+            (None, None),
+            (Some(64), Some(32)),
+            (Some(64), Some(32)),
+        ),
+        (
+            &limits,
+            None,
+            "mesh_pipeline_limits_mesh_alone",
+            (None, None),
+            (None, None),
+            (None, Some(1024)),
+        ),
+        (
+            &limits,
+            object,
+            mesh,
+            (Some([32, 2, 1]), None),
+            (None, None),
+            (Some(64), Some(1024)),
+        ),
+        (
+            &limits,
+            object,
+            mesh,
+            (None, Some([16, 2, 1])),
+            (None, None),
+            (Some(1024), Some(32)),
+        ),
+        (
+            &outputs,
+            outputs_object,
+            outputs_mesh,
+            (None, None),
+            (None, None),
+            (Some(64), Some(32)),
+        ),
+        (
+            &outputs,
+            outputs_object,
+            outputs_mesh,
+            (Some([32, 1, 1]), None),
+            (None, None),
+            (Some(32), Some(32)),
+        ),
+    ];
+    for (library, object, mesh, required, maxima, stated) in rows {
+        let mut d = MeshPipelineDescriptor::new(stage(library, mesh));
+        d.object = object.map(|o| stage(library, o));
+        d.rasterization_enabled = false;
+        (
+            d.required_threads_per_object_threadgroup,
+            d.required_threads_per_mesh_threadgroup,
+        ) = required;
+        (
+            d.max_total_threads_per_object_threadgroup,
+            d.max_total_threads_per_mesh_threadgroup,
+        ) = maxima;
+        let p = (dev.compile_mesh_pipeline(&d, &Budget::standard()))
+            .unwrap_or_else(|e| panic!("{stem} {object:?} {mesh}: {e}"));
+        let g = &p.graphics;
+        assert_eq!(
+            (
+                g.max_total_threads_per_object_threadgroup,
+                g.max_total_threads_per_mesh_threadgroup
+            ),
+            stated,
+            "{stem} {object:?} {mesh} required {required:?} maxima {maxima:?}"
+        );
+    }
+}
+
+/// The opcodes of module `words`, after its header.
+fn opcodes(words: &[u32]) -> Vec<u32> {
+    let mut ops = Vec::new();
+    let mut at = 5;
+    while let Some(&first) = words.get(at) {
+        ops.push(first & 0xffff);
+        at += ((first >> 16) as usize).max(1);
+    }
+    ops
+}
+
+/// An object or mesh function's simdgroups run on its stage's own subgroups (`engine/mesh_simd`),
+/// as a kernel's do on the compute stage's: on every committed profile whose device lists the mesh
+/// extension, an object or mesh function of SIMD-group operations compiles to a module that
+/// passes L3 and states full subgroups and a local size multiple of at least 32
+/// (`RuntimeFact::LocalSizeConstraint`), and a quad-only object function the same at the size its
+/// stage gives, except where its stage pins no size and runs subgroups below 32, which refuses the
+/// SIMD-group functions as `Unsupported{SimdWidth}` naming the stage's size control and size
+/// (lavapipe; an object or mesh function has no emulated tier). No object or mesh module holds a
+/// quad instruction, which Vulkan gives those stages only with
+/// `subgroupQuadOperationsInAllStages`: their quads are shuffles.
+#[test]
+fn object_and_mesh_simdgroups_run_on_their_stages_subgroups() {
+    use crate::device::requirements::{VkLimit, VkProperty};
+    use crate::pipeline::sym::Stage;
+    use crate::pipeline::testing::link_and_validate;
+    use crate::pipeline::RuntimeFact;
+    let Some(bc) = fixture("mesh_simd") else {
+        return;
+    };
+    let quads = [
+        crate::spv::Op::GroupNonUniformQuadBroadcast as u32,
+        crate::spv::Op::GroupNonUniformQuadSwap as u32,
+    ];
+    let mut refused = Vec::new();
+    let mut compiled = 0;
+    for (stem, p) in threadgroup_profiles().expect("committed profiles") {
+        if !lists_mesh_shader(&stem) {
+            continue;
+        }
+        for (entry, stage, simd) in [
+            ("mesh_simd_object", Stage::Object, true),
+            ("mesh_simd_mesh", Stage::Mesh, true),
+            ("mesh_simd_quads_object", Stage::Object, false),
+        ] {
+            let what = format!("{stem} {entry}");
+            let st = *p.fields().subgroup.stage(stage);
+            if simd && !st.pinnable && st.api_size < 32 {
+                let u = match compile(&bc, entry, &p) {
+                    Err(Error::Unsupported(u)) => u,
+                    other => panic!("{what}: {:?}", other.map(|_| ())),
+                };
+                assert_eq!(u.feature, Feature::SimdWidth, "{what}");
+                assert_eq!(
+                    u.needs,
+                    Needs::AnyOf(vec![vec![
+                        Capability::Feature(VkFeature::SubgroupSizeControl),
+                        Capability::Property(VkProperty::RequiredSubgroupSizeStage(stage)),
+                        Capability::Limit {
+                            limit: VkLimit::MaxSubgroupSize,
+                            required: 32,
+                            available: u64::from(st.api_size),
+                        },
+                    ]]),
+                    "{what}"
+                );
+                refused.push(what);
+                continue;
+            }
+            let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let multiple = a.subgroup.local_size_multiple;
+            assert!(a.subgroup.full_subgroups, "{what}");
+            assert!(
+                a.facts
+                    .contains(&RuntimeFact::LocalSizeConstraint { multiple }),
+                "{what}: {:?}",
+                a.facts
+            );
+            if simd {
+                assert!(multiple >= 32, "{what}: {multiple}");
+            }
+            let (_, words) =
+                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            assert!(
+                !opcodes(&words).iter().any(|op| quads.contains(op)),
+                "{what}: a quad instruction"
+            );
+            compiled += 1;
+        }
+    }
+    assert!(compiled > 0, "no committed profile compiled them");
+    let lavapipe = |s: &String| s.contains("lavapipe");
+    assert!(refused.iter().all(lavapipe), "{refused:?}");
 }

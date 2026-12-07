@@ -85,7 +85,7 @@ use crate::air::abi::{AddressMode, BorderColor, Filter, SamplerState};
 use crate::air::intrinsics::ImageDim;
 use crate::error::{Error, Feature, Unsupported};
 use crate::lower::emit::EmitCx;
-use crate::lower::texture::{OffsetBase, TexelConv};
+use crate::lower::texture::TexelConv;
 use crate::metal::bicubic::BicubicTexels;
 use crate::metal::sampler::SamplerWord;
 use crate::metal::{SamplerAddressMode, SamplerBorderColor};
@@ -278,7 +278,7 @@ pub(super) fn plan(
 /// Scalar and vector types and constants the emission uses.
 pub(super) struct Tys {
     pub(super) f32_: TypeId,
-    i32_: TypeId,
+    pub(super) i32_: TypeId,
     pub(super) u32_: TypeId,
     pub(super) vec4: TypeId,
 }
@@ -323,7 +323,7 @@ fn f32_value(fb: &mut FunctionBuilder<'_>, t: &Tys, x: f32) -> BResult<SValue> {
     value(fb, c)
 }
 
-fn i32_value(fb: &mut FunctionBuilder<'_>, t: &Tys, x: i32) -> BResult<SValue> {
+pub(super) fn i32_value(fb: &mut FunctionBuilder<'_>, t: &Tys, x: i32) -> BResult<SValue> {
     let c = scalar(fb, t.i32_, u64::from(x as u32))?;
     value(fb, c)
 }
@@ -388,15 +388,14 @@ struct Axis {
 ///   coordinate itself where the word states pixel coordinates.
 ///
 /// A constant texel `offset` moves the base tap as Metal places it ([`placed_offset`]), on a
-/// level of size `n` whose base level's size is `base` (`None`: `n` is the base level's), by the
-/// axis's `texture::OffsetBase` test `parent`; a sampling routine's offset is its call's value,
-/// placed by the same rule, so a 0 adds nothing.
+/// level of size `n` whose base level's size is `base` (`None`: `n` is the base level's); a
+/// sampling routine's offset is its call's value, placed by the same rule, so a 0 adds nothing.
 fn axis(
     fb: &mut FunctionBuilder<'_>,
     t: &Tys,
     (c, n, base): (SValue, SValue, Option<SValue>),
     (address, from): (AxisAddress, TapBase),
-    (offset, parent): (Option<TapOffset>, Option<SValue>),
+    offset: Option<TapOffset>,
 ) -> BResult<Axis> {
     let x = match address {
         AxisAddress::Mode { pixel: true, .. } => c,
@@ -408,7 +407,7 @@ fn axis(
     };
     let offset = match offset {
         None | Some(TapOffset::Const(0)) => None,
-        Some(o) => Some(placed_offset(fb, t, o, (address, n, base), parent)?),
+        Some(o) => Some(placed_offset(fb, t, o, (address, n, base))?),
     };
     let (base, k) = match from {
         TapBase::Quantized => quantize(fb, t, x, offset)?,
@@ -426,14 +425,12 @@ fn axis(
 /// `o` itself, added before the taps are addressed, but 0 on a repeating or mirrored axis whose
 /// sizes drop it (`position::offset_dropped`; the linear and bicubic filters, gathers and nearest
 /// samples alike), a runtime sampler's axis by the mode its word states, under which a
-/// `MirrorClampToEdge` axis's sizes drop it too, its pixel coordinates' as its normalized ones'; by
-/// the parent's base-level size where `parent` holds.
+/// `MirrorClampToEdge` axis's sizes drop it too, its pixel coordinates' as its normalized ones'.
 fn placed_offset(
     fb: &mut FunctionBuilder<'_>,
     t: &Tys,
     o: TapOffset,
     (address, n, base): (AxisAddress, SValue, Option<SValue>),
-    parent: Option<SValue>,
 ) -> BResult<SValue> {
     let v = match o {
         TapOffset::Const(o) => i32_value(fb, t, o)?,
@@ -459,7 +456,7 @@ fn placed_offset(
             Some(fb.binary(BinOp::LogicalOr, wraps, clamps_once)?)
         }
     };
-    let dropped = super::position::offset_dropped(fb, n, base, parent)?;
+    let dropped = super::position::offset_dropped(fb, n, base)?;
     let dropped = match wraps {
         Some(w) => fb.binary(BinOp::LogicalAnd, w, dropped)?,
         None => dropped,
@@ -471,7 +468,7 @@ fn placed_offset(
 /// A nearest filter's texel `floor(x)` plus `offset` (an `int` value) of texel-space position
 /// `x` (an `f32`), its floor clamped into `±(2^31 - 128)` before the conversion as [`quantize`]'s
 /// is (a position past it, or a non-finite one, reads an unspecified texel within the level).
-fn floor_index(
+pub(super) fn floor_index(
     fb: &mut FunctionBuilder<'_>,
     t: &Tys,
     x: SValue,
@@ -850,12 +847,14 @@ impl Footprint {
 
 /// Where an emulation reads its taps: the image of its own binding, or, in the shared emulation of
 /// a switch-at-use, each candidate's image in its own arm, or an extended-range
-/// texture's raw texels, each decoded (`super::extended`).
+/// texture's raw texels, each decoded (`super::extended`), or a 4:2:2 texture's bytes, each tap
+/// decoded (`super::chroma`).
 #[derive(Clone, Copy)]
 pub(super) enum Texels<'a> {
     Own(SValue),
     Candidates(&'a super::Candidates<'a>),
     Extended(&'a super::extended::Texture),
+    Chroma(&'a crate::lower::texture::chroma::Image),
 }
 
 impl Texels<'_> {
@@ -886,18 +885,26 @@ impl Texels<'_> {
                     out.push(post(cx, fb, v)?);
                 }
             }
+            Texels::Chroma(im) => {
+                for site in sites {
+                    let v = super::chroma::tap(fb, fp, im, site.as_ref())?;
+                    out.push(post(cx, fb, v)?);
+                }
+            }
             Texels::Candidates(c) => {
                 let mut at = Vec::with_capacity(sites.len());
                 for site in sites {
                     at.push(fp.site(fb, site.as_ref())?);
                 }
+                let coords: Vec<SValue> = at.iter().map(|&(a, _)| a).collect();
                 let read = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, s: &Sampling| {
                     let img = c.image(cx, fb, s)?;
                     let mut v = Vec::with_capacity(at.len());
                     for (a, _) in &at {
                         v.push(fp.read(fb, img, *a)?);
                     }
-                    Ok(v)
+                    // A 4:2:2 candidate's taps decoded, where the stage decodes one.
+                    super::chroma::candidate_taps(cx, fb, s, img, &coords, v)
                 };
                 let vec4 = t.vec4;
                 let n = at.len();
@@ -927,9 +934,6 @@ pub(super) struct At {
     pub(super) coord: SValue,
     /// The array layer (an integer).
     pub(super) layer: Option<SValue>,
-    /// The slot's `SpecKey::OffsetBaseAxes` tests, by which an offset is placed, where the access
-    /// reads them (`position::offset_dropped`).
-    pub(super) parent: Option<OffsetBase>,
     /// A sampling routine's texel offset, its call's value (an `int` or `ivecN` of `N` plane axes),
     /// which the routine places in place of its taps' constant one (`None`: the taps' own).
     pub(super) offset: Option<(SValue, u8)>,
@@ -944,8 +948,7 @@ enum TapOffset {
 }
 
 impl At {
-    /// The plain data of sample `s` in the open block: its coordinate's and layer's values, and
-    /// its slot's offset tests where it reads them.
+    /// The plain data of sample `s` in the open block: its coordinate's and layer's values.
     pub(super) fn of(
         cx: &mut EmitCx<'_>,
         fb: &mut FunctionBuilder<'_>,
@@ -956,11 +959,9 @@ impl At {
             Some(l) => Some(cx.operand(fb, l)?),
             None => None,
         };
-        let parent = super::emit::offset_base(cx, s)?;
         Ok(At {
             coord,
             layer,
-            parent,
             offset: None,
         })
     }
@@ -971,20 +972,19 @@ impl At {
 /// border color seen through the channels of the format's treatment `bits`: an extended-range
 /// texture's emulated sample (`super::extended`), which reads its slot's own image, its offset
 /// (its taps' constant one, or a sampling routine's call's value `offset`, as [`At::offset`])
-/// placed by the slot's `SpecKey::OffsetBaseAxes` tests `parent` where it reads them (a level's
-/// taps read its size, and the offset rule the base level's too).
+/// placed by Metal's rule (a level's taps read its size, and the offset rule the base level's
+/// too).
 pub(super) fn footprint_of_image(
     fb: &mut FunctionBuilder<'_>,
     t: &Tys,
     (coord, layer, offset): (SValue, Option<SValue>, Option<(SValue, u8)>),
     (img, image): (SValue, CombinedImage),
     bits: Bits,
-    (taps, parent): (&Taps<'_>, Option<OffsetBase>),
+    taps: &Taps<'_>,
 ) -> BResult<Footprint> {
     let at = At {
         coord,
         layer,
-        parent,
         offset,
     };
     let zero_u = fb.u32_const(0)?;
@@ -1028,7 +1028,7 @@ fn footprint_at(
     let zero_u = fb.u32_const(0)?;
     let zero_u = value(fb, zero_u)?;
     let size_lanes = image.plane + u8::from(image.arrayed);
-    let (coord, parent) = (at.coord, at.parent);
+    let coord = at.coord;
     let axes = taps.addressing.axes();
     // A runtime sampler's coordinates and each plane axis's address mode, from its word.
     let (pixel, modes) = match taps.addressing {
@@ -1086,7 +1086,6 @@ fn footprint_at(
                 .map(TapOffset::Const),
         };
         let read = (address, taps.base);
-        let off = (off, OffsetBase::axis(parent, a as u32));
         ax.push((axis(fb, t, (c, n, nb), read, off)?, address));
     }
     // The layer, clamped into the array as sampling clamps it.
@@ -1216,7 +1215,7 @@ pub(super) fn emit_shared(
 }
 
 /// Whether the bicubic sample `s` has a `half` result.
-fn half_result(cx: &mut EmitCx<'_>, s: &Sampling) -> BResult<bool> {
+pub(super) fn half_result(cx: &mut EmitCx<'_>, s: &Sampling) -> BResult<bool> {
     match s.texel.map(|f| f.conv) {
         Some(TexelConv::F32) => Ok(false),
         Some(TexelConv::F16) => Ok(true),

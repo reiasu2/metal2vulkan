@@ -3436,6 +3436,95 @@ fn static_samplers_decode_from_their_globals() {
     );
 }
 
+/// The converter's module flags (`agx.allow_mismatched_component_counts`, `irc.version_*`) are
+/// checked for their shapes, and a module with no entry decodes as without them: `irc.version_*`
+/// is kept nowhere, and the agx flag only on producing entries (the next test).
+#[test]
+fn converter_module_flags_are_checked_and_dropped() {
+    let flags = |nodes: &[(u64, &'static str, u64)]| {
+        let nodes = nodes.to_vec();
+        module_with(move |b| {
+            let ids: Vec<MdId> = nodes
+                .iter()
+                .map(|&(behavior, key, value)| node(b, &[I(behavior), S(key), I(value)]))
+                .collect();
+            b.named_md("llvm.module.flags", &ids);
+        })
+    };
+    let plain = flags(&[(7, "air.max_textures", 128)]).unwrap();
+    let with = flags(&[
+        (7, "air.max_textures", 128),
+        (7, "agx.allow_mismatched_component_counts", 1),
+        (1, "irc.version_major", 3),
+        (1, "irc.version_minor", 1),
+        (1, "irc.version_patch", 4),
+    ])
+    .unwrap();
+    assert_eq!(with.limits, plain.limits);
+    assert_eq!(with.compile, plain.compile);
+    flags(&[(7, "agx.allow_mismatched_component_counts", 0)]).unwrap();
+    flags(&[(1, "irc.version_major", 3)]).unwrap();
+    for refused in [
+        &[(1, "irc.version_major", 3), (1, "irc.version_major", 3)][..],
+        &[
+            (7, "agx.allow_mismatched_component_counts", 1),
+            (7, "agx.allow_mismatched_component_counts", 1),
+        ][..],
+        &[(7, "agx.allow_mismatched_component_counts", 2)][..],
+    ] {
+        expect_abi(flags(refused), AbiError::BadValue);
+    }
+    expect_abi(flags(&[(7, "agx.something_else", 1)]), AbiError::UnknownKey);
+}
+
+/// `agx.allow_mismatched_component_counts` stated as 1 is the module's, kept on each vertex and
+/// mesh function it defines (`EntryPoint::mismatched_component_counts`); its fragment, kernel and
+/// object functions never carry it, and a module stating 0 or nothing keeps it off everywhere.
+#[test]
+fn the_agx_flag_is_kept_on_the_module_s_producing_functions() {
+    let lists: [(&str, &[&str]); 5] = [
+        ("air.vertex", &["v", "v2"]),
+        ("air.fragment", &["f"]),
+        ("air.kernel", &["k"]),
+        ("air.object", &["o"]),
+        ("air.mesh", &["m"]),
+    ];
+    let decoded = |flag: Option<u64>| {
+        module_with(move |b| {
+            if let Some(v) = flag {
+                let n = node(b, &[I(7), S("agx.allow_mismatched_component_counts"), I(v)]);
+                b.named_md("llvm.module.flags", &[n]);
+            }
+            let void = b.void();
+            for (list, names) in lists {
+                let entries: Vec<MdId> = (names.iter())
+                    .map(|name| {
+                        let f = entry_fn(b, name, void, &[]);
+                        let (outputs, inputs) = (node(b, &[]), node(b, &[]));
+                        node(b, &[F(f), N(outputs), N(inputs)])
+                    })
+                    .collect();
+                b.named_md(list, &entries);
+            }
+        })
+        .unwrap()
+    };
+    let flagged = |abi: &AirAbi| {
+        let mut on: Vec<String> = (abi.entries.iter())
+            .filter(|e| e.mismatched_component_counts)
+            .map(|e| e.name.to_string())
+            .collect();
+        on.sort_unstable();
+        on
+    };
+    let abi = decoded(Some(1));
+    assert_eq!(abi.entries.len(), 6);
+    assert_eq!(flagged(&abi), ["m", "v", "v2"]);
+    for off in [Some(0), None] {
+        assert!(flagged(&decoded(off)).is_empty(), "{off:?}");
+    }
+}
+
 #[test]
 fn visible_function_references_and_signatures() {
     let abi = module_with(|b| {
@@ -4579,6 +4668,118 @@ fn control_point_fetches_are_exposed() {
     );
 }
 
+/// A post-tessellation vertex function whose `air.patch_input` location, and each control-point
+/// field's, is followed by the attribute's user key (`generated(__air_placeholder__)`), as
+/// metalfe-32023.35 writes it, as a vertex input's is. The attribute binds by its location, so the
+/// key is read and not kept: the keyed function decodes to the unkeyed one's ABI. A second string
+/// after the location, and the string after the attribute's name, stay unknown keys.
+#[test]
+fn a_patch_input_s_and_a_control_point_field_s_location_may_carry_its_user_key() {
+    // `patch` and `field` are what follows each location (the key, or more); `patch_tail` and
+    // `field_tail` follow the argument's name.
+    let post = |patch: &[O<'static>],
+                patch_tail: &[O<'static>],
+                field: &[O<'static>],
+                field_tail: &[O<'static>]| {
+        let (patch, patch_tail, field, field_tail) = (
+            patch.to_vec(),
+            patch_tail.to_vec(),
+            field.to_vec(),
+            field_tail.to_vec(),
+        );
+        module_with(move |b| {
+            let ptr = b.ptr(AddrSpace::Thread);
+            let void = b.void();
+            let i32t = b.int(32);
+            let f32t = b.float();
+            let float4 = b.vector(f32t, 4);
+            let point = b.struct_ty(&[float4]);
+            let fetch_ty = b.fn_ty(point, &[i32t, ptr]);
+            let fetch = b.declare("fetch", fetch_ty);
+            let f = entry_fn(b, "post", void, &[float4, ptr]);
+            let function = node(b, &[S("air.patch_control_point_function"), F(fetch)]);
+            let mut field_ops = vec![S("air.location_index"), I(0), I(1)];
+            field_ops.extend(field.iter().copied());
+            field_ops.extend([
+                S("air.arg_type_name"),
+                S("float4"),
+                S("air.arg_name"),
+                S("p"),
+            ]);
+            field_ops.extend(field_tail.iter().copied());
+            let field = node(b, &field_ops);
+            let mut patch_ops = vec![
+                I(0),
+                S("air.patch_input"),
+                S("air.location_index"),
+                I(6),
+                I(1),
+            ];
+            patch_ops.extend(patch.iter().copied());
+            patch_ops.extend([
+                S("air.arg_type_name"),
+                S("float4"),
+                S("air.arg_name"),
+                S("q"),
+            ]);
+            patch_ops.extend(patch_tail.iter().copied());
+            let patch_input = node(b, &patch_ops);
+            let input = node(
+                b,
+                &[
+                    I(1),
+                    S("air.patch_control_point_input"),
+                    N(function),
+                    N(field),
+                ],
+            );
+            let inputs = node(b, &[N(patch_input), N(input)]);
+            let outputs = node(b, &[]);
+            let patch = node(
+                b,
+                &[
+                    S("air.patch"),
+                    S("triangle"),
+                    S("air.patch_control_point"),
+                    I(3),
+                ],
+            );
+            let e = node(b, &[F(f), N(outputs), N(inputs), N(patch)]);
+            b.named_md("air.vertex", &[e]);
+        })
+    };
+    let key = S("generated(__air_placeholder__)");
+    let unkeyed = post(&[], &[], &[], &[]).unwrap();
+    for keyed in [
+        post(&[key], &[], &[key], &[]).unwrap(),
+        post(&[key], &[], &[], &[]).unwrap(),
+        post(&[], &[], &[key], &[]).unwrap(),
+    ] {
+        assert_eq!(keyed, unkeyed);
+    }
+    assert!(matches!(
+        unkeyed.entries[0].params[1].role,
+        ParamRole::PatchInput(PatchInput::ControlPoints { .. })
+    ));
+    assert_eq!(
+        unkeyed.entries[0].params[0].role,
+        ParamRole::PatchInput(PatchInput::Patch {
+            location: Slot {
+                index: AbiInt::Const(6),
+                count: AbiInt::Const(1),
+            }
+        })
+    );
+    for refused in [
+        post(&[key, key], &[], &[], &[]),
+        post(&[], &[], &[key, key], &[]),
+        post(&[], &[key], &[], &[]),
+        post(&[], &[], &[], &[key]),
+    ] {
+        expect_abi(refused, AbiError::UnknownKey);
+    }
+}
+
 /// A patch control-point input belongs to a post-tessellation vertex function alone. Metal's
 /// compiler writes `air.patch_control_point_input` for no kernel, and Metal makes no compute
 /// pipeline of a kernel that takes one: an M3 Max under macOS 27.0.1 makes the library and the
@@ -5340,6 +5541,7 @@ fn reach_entry(roles: Vec<ParamRole>) -> EntryPoint {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }
 }
 

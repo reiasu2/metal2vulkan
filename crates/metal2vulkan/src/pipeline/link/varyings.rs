@@ -7,8 +7,22 @@
 //! - **Varyings** match across the stages by user key, never by ordinal. The vertex function's
 //!   outputs are numbered densely in output order, one location each at component 0, and each
 //!   fragment input takes the number of its key; a fragment input without a vertex output of its
-//!   key and type is a Metal link error (`UnmatchedVarying`). Unmatched vertex outputs stay (legal
-//!   in both APIs). A fragment function alone numbers its inputs densely in declaration order.
+//!   key and type is a Metal link error (`UnmatchedVarying`, `NotRepresentable`). Each such
+//!   refusal names how the input differs (`VaryingCause`): no output writes its key
+//!   (`KeyUnwritten`), or the output of its key differs first in numeric class (`NumericClass`),
+//!   in bit width (`BitWidth`) or in component count alone (`ComponentCount`). Behind a vertex
+//!   or mesh function of `StageIo::mismatched_component_counts`, Metal links an input that differs
+//!   from its output in component count alone. Behind a vertex function, an input of fewer
+//!   components reads the output's first lanes, as Metal's does (measured), and takes the
+//!   output's location and component: Vulkan matches it there under `maintenance4`, which the
+//!   runtime's floor enables, and a description without it is this translator's gap
+//!   (`UnmatchedVarying`, `NotImplemented`, `ComponentCount`). An input of more components never
+//!   reaches link from a render pipeline's compile, whose vertex function declares such an output
+//!   at the input's count, 0 in the lanes past its own (`LoweringInputs::widened_varyings`);
+//!   behind a vertex function compiled without that, and any behind a mesh function, it is that
+//!   gap too.
+//!   Unmatched vertex outputs stay (legal in both APIs). A fragment function alone numbers its
+//!   inputs densely in declaration order.
 //!   The raw viewport index (`IoRole::ViewportIndex`) is such a varying, of its own key, which the
 //!   fragment stage reads flat: one more flat input component under the limits below. A fragment
 //!   function reads it exactly when compiled for a vertex function that writes
@@ -28,7 +42,8 @@
 //!   `geometryShader` or `tessellationShader`.
 //! - **Mesh outputs**, per vertex and per primitive alike, are numbered densely in output order,
 //!   one location each at component 0, within `maxMeshOutputComponents / 4` locations. In a mesh render pipeline each fragment input takes the
-//!   number of the mesh output of its key and type (`UnmatchedVarying` without one), below
+//!   number of the mesh output of its key and type (`UnmatchedVarying` without one, its cause
+//!   named as behind a vertex function), below
 //!   `maxFragmentInputComponents / 4`; the raw indices follow the vertex rule above. The fragment
 //!   function reads per primitive exactly the inputs whose keys the mesh function writes per
 //!   primitive (`StageIo::primitive_inputs`), and a render pipeline's fragment function none:
@@ -59,10 +74,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::device::requirements::VkLimit;
+use crate::device::requirements::{VkFeature, VkLimit};
 use crate::device::DeviceProfile;
 use crate::error::{
-    Capability, Error, Feature, InternalError, InternalKind, RuntimeInput, Unsupported,
+    Capability, Cause, Error, Feature, InternalError, InternalKind, RuntimeInput, Unsupported,
+    VaryingCause,
 };
 use crate::library::FunctionArtifact;
 use crate::pipeline::stage_io::{Interpolation, IoNumeric, IoRole, IoType, StageBuiltin, StageIo};
@@ -76,6 +92,58 @@ fn invariant(detail: &str) -> Error {
         InternalKind::Invariant,
         format!("stage interface: {detail}"),
     ))
+}
+
+/// The refusal of a fragment input of type `read` whose producer `producer` writes its key as
+/// `written` (`None`: not at all), naming how they differ ([`varying_cause`]): Metal's link
+/// error, but for a type that differs in component count alone behind a producer of
+/// [`StageIo::mismatched_component_counts`], which Metal links and this translator does not here
+/// (see the module docs).
+fn unmatched(producer: &StageIo, written: Option<IoType>, read: IoType) -> Error {
+    let cause = Some(Cause::UnmatchedVarying(varying_cause(written, read)));
+    if written.is_some_and(|w| counts_alone(w, read)) && producer.mismatched_component_counts {
+        Unsupported {
+            cause,
+            ..Unsupported::not_implemented(Feature::UnmatchedVarying)
+        }
+        .into()
+    } else {
+        Unsupported {
+            cause,
+            ..Unsupported::not_representable(Feature::UnmatchedVarying)
+        }
+        .into()
+    }
+}
+
+/// How fragment input type `read` differs from output type `written` (`None`: no output of its
+/// key): the first of numeric class, bit width and component count that differs.
+fn varying_cause(written: Option<IoType>, read: IoType) -> VaryingCause {
+    match written {
+        None => VaryingCause::KeyUnwritten,
+        Some(w) if w.numeric != read.numeric => VaryingCause::NumericClass,
+        Some(w) if w.source_bits != read.source_bits => VaryingCause::BitWidth,
+        Some(_) => VaryingCause::ComponentCount,
+    }
+}
+
+/// Types `written` and `read` differ in component count alone.
+fn counts_alone(written: IoType, read: IoType) -> bool {
+    written.numeric == read.numeric
+        && written.source_bits == read.source_bits
+        && written.components != read.components
+}
+
+/// Fragment input type `read` reads the first lanes of vertex output type `written` (see the
+/// module docs): `read` has fewer components of the same class, the vertex function `v` is of
+/// [`StageIo::mismatched_component_counts`], and the description states `maintenance4`, under
+/// which Vulkan matches an input of fewer components than its output at the output's location
+/// and component.
+fn reads_first_lanes(v: &StageIo, written: IoType, read: IoType, p: &DeviceProfile) -> bool {
+    counts_alone(written, read)
+        && read.components < written.components
+        && v.mismatched_component_counts
+        && (p.fields().enabled.features).contains(&VkFeature::Maintenance4)
 }
 
 fn limit_error(limit: VkLimit, locations: u64, max_components: u32) -> Error {
@@ -296,7 +364,7 @@ fn mesh_fragment(
                 .get(&x.key)
                 .copied()
                 .ok_or_else(|| invariant("a mesh output without its location"))?,
-            _ => return Err(Unsupported::not_representable(Feature::UnmatchedVarying).into()),
+            o => return Err(unmatched(m, o.map(|o| o.ty), x.ty)),
         };
         end = end.max(u64::from(at.0) + 1);
     }
@@ -399,7 +467,7 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
             }
         }
     }
-    let varyings = varyings(vertex, fragment)?;
+    let varyings = varyings(vertex, fragment, p)?;
     let output = output_limit(stages, p);
     let dense: Vec<(u32, u32)> = (0..varyings.len()).map(|i| (i as u32, 0)).collect();
     let placed = match check_limits(&varyings, &dense, output, p) {
@@ -432,6 +500,7 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
 fn varyings<'a>(
     vertex: Option<&'a StageIo>,
     fragment: Option<&'a StageIo>,
+    p: &DeviceProfile,
 ) -> Result<Vec<Varying<'a>>, Error> {
     let interpolation = |x: &crate::pipeline::stage_io::IoVariable| match &x.role {
         IoRole::Varying { interpolation, .. } => *interpolation,
@@ -469,11 +538,11 @@ fn varyings<'a>(
     let mut matched = BTreeSet::new();
     for x in &v.outputs {
         let read = match reads.get(&x.key) {
-            Some((ty, interp)) if *ty == x.ty => {
+            Some((ty, interp)) if *ty == x.ty || reads_first_lanes(v, x.ty, *ty, p) => {
                 matched.insert(&x.key);
                 *interp
             }
-            Some(_) => return Err(Unsupported::not_representable(Feature::UnmatchedVarying).into()),
+            Some((ty, _)) => return Err(unmatched(v, Some(x.ty), *ty)),
             None => None,
         };
         out.push(Varying {
@@ -483,8 +552,8 @@ fn varyings<'a>(
             read,
         });
     }
-    if matched.len() != reads.len() {
-        return Err(Unsupported::not_representable(Feature::UnmatchedVarying).into());
+    if let Some((_, (ty, _))) = reads.iter().find(|(k, _)| !matched.contains(*k)) {
+        return Err(unmatched(v, None, *ty));
     }
     Ok(out)
 }

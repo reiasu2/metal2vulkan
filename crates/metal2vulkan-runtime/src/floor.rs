@@ -146,9 +146,9 @@ const _: () = {
 /// The device extension of the attachment feedback loop (`VK_EXT_attachment_feedback_loop_layout`),
 /// through which a draw reads, through a texture, an attachment its own pass renders (Metal's
 /// texture read of a render target): its layout, its image usage and its pipeline flag, which every
-/// render pipeline takes. Device creation enables it, with its feature, where the device reads
-/// attachments (`Capabilities::attachment_reads`), lists it and reports the feature, and not
-/// otherwise. A device that reads attachments without it reads through a copy of the image
+/// render pipeline takes. Device creation enables it, with its feature, where the device lists it
+/// and reports the feature, and not otherwise. A device without it reads attachments through a
+/// copy of the image, and renders every pass through a render pass object
 /// (`Capabilities::feedback_loop`).
 pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback_loop_layout::NAME];
 
@@ -174,6 +174,14 @@ pub const BORDER_SWIZZLE_EXTENSIONS: &[&CStr] = &[
 /// `fragmentShaderBarycentric`, where the device lists it and reports the feature, and neither
 /// otherwise, so [`Device::extensions`](crate::Device::extensions) names it only with its feature.
 pub const BARYCENTRIC_EXTENSIONS: &[&CStr] = &[ash::khr::fragment_shader_barycentric::NAME];
+
+/// The device extension of Metal's object and mesh functions (`VK_EXT_mesh_shader`): device
+/// creation enables it, with three features (`taskShader`, `meshShader` and `multiDrawIndirect`),
+/// where the device lists it and reports all three, and none of them otherwise, so
+/// [`Device::extensions`](crate::Device::extensions) names it only with its stages. A device
+/// without them refuses every mesh render pipeline state (the translator's
+/// `Unsupported{MeshShading}`, naming what the device lacks).
+pub const MESH_EXTENSIONS: &[&CStr] = &[ash::ext::mesh_shader::NAME];
 
 /// The device extensions of Metal's indirect command buffers of draws
 /// (`VK_EXT_device_generated_commands`) and of the one structure its preprocess memory takes
@@ -252,6 +260,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtExtendedDynamicState)
     } else if name == ash::ext::sample_locations::NAME {
         Some(VkExtension::ExtSampleLocations)
+    } else if name == ash::ext::mesh_shader::NAME {
+        Some(VkExtension::ExtMeshShader)
     } else {
         None
     }
@@ -289,6 +299,14 @@ pub(crate) const SAMPLER_ELEMENTS: u32 = SAMPLERS + SAMPLER_VARIANTS;
 
 /// Sampler arrays: one per use of a sampler (plain, depth comparison, integer texture).
 pub(crate) const SAMPLER_ARRAYS: u32 = 3;
+
+/// The sampler descriptors of set 1: each array's [`SAMPLER_ELEMENTS`] (`crate::arrays`).
+pub(crate) const SAMPLER_DESCRIPTORS: u32 = SAMPLER_ARRAYS * SAMPLER_ELEMENTS;
+
+/// The sampled images of set 1 against the descriptor limits: the sampled-texture array's
+/// textures and second elements (`crate::arrays::SAMPLED_ELEMENTS`), and the uniform texel
+/// buffers, which count as sampled images.
+const SAMPLED_IMAGES: u32 = crate::arrays::SAMPLED_ELEMENTS + TEXTURES;
 
 /// Threads in one compute workgroup: Metal's most threads per threadgroup.
 pub(crate) const WORKGROUP_INVOCATIONS: u32 = 1024;
@@ -452,6 +470,10 @@ pub struct Features {
     /// `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT`, of `VK_EXT_extended_dynamic_state`: read
     /// and enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
     pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceMeshShaderFeaturesEXT`, of `VK_EXT_mesh_shader`: read where the device
+    /// lists it, and `taskShader` and `meshShader` enabled with `multiDrawIndirect`
+    /// ([`MESH_EXTENSIONS`]); none of its other features.
+    pub mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
 }
 
 /// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
@@ -529,6 +551,9 @@ macro_rules! feature {
     };
     (@structure extended_dynamic_state) => {
         "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT"
+    };
+    (@structure mesh) => {
+        "VkPhysicalDeviceMeshShaderFeaturesEXT"
     };
     (@translator) => {
         None
@@ -757,7 +782,6 @@ pub(crate) const OPTIONAL: &[Feature] = &[
     // the device offers it, else a branch over the offset's values, each with its value as
     // `ConstOffset` (Vulkan 1.0's).
     feature!(maintenance8.maintenance8 => Maintenance8),
-    feature!(core.multi_draw_indirect),
 ];
 
 /// The feature of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): enabled where the
@@ -871,6 +895,16 @@ pub(crate) const PIPELINE_ROBUSTNESS: &[Feature] =
 /// epilog lookup calls through a null pointer.
 pub(crate) const EXTENDED_DYNAMIC_STATE: &[Feature] =
     &[feature!(extended_dynamic_state.extended_dynamic_state => ExtendedDynamicState)];
+/// The features of Metal's object and mesh functions ([`MESH_EXTENSIONS`]): enabled together where
+/// the device lists `VK_EXT_mesh_shader` and reports all three, and none otherwise. An object
+/// function is a task shader and a mesh function a mesh shader, and an object grid past the task
+/// limits runs in pieces of one multi-draw (`multiDrawIndirect`), so a device that lacks any one
+/// of them takes no mesh render pipeline state. No answer chooses a second form.
+pub(crate) const MESH_STAGES: &[Feature] = &[
+    feature!(mesh.task_shader => TaskShader),
+    feature!(mesh.mesh_shader => MeshShader),
+    feature!(core.multi_draw_indirect => MultiDrawIndirect),
+];
 
 /// The features of [`INDIRECT_COMMANDS`]: enabled together where the device offers indirect
 /// command buffers ([`IndirectCommandLimits`]), and neither otherwise. The translator is told of
@@ -905,6 +939,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     PIPELINE_ROBUSTNESS,
     EXTENDED_DYNAMIC_STATE,
     INDIRECT_COMMAND_FEATURES,
+    MESH_STAGES,
 ];
 
 /// Each feature of a table device creation enables ([`ENABLED`]) that the translator names, with
@@ -922,6 +957,7 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
         .chain(BORDER_SWIZZLE_EXTENSIONS)
         .chain(BARYCENTRIC_EXTENSIONS)
         .chain(INDIRECT_COMMANDS)
+        .chain(MESH_EXTENSIONS)
         .copied()
 }
 
@@ -1132,15 +1168,17 @@ pub struct Capabilities {
     /// takes the offset as its own `Offset` operand. Where it is false, the sample branches over
     /// the offset's values, each branch with its value as `ConstOffset`.
     pub texel_offset_operand: bool,
-    /// The device's descriptor limits hold the sampled-texture array's second elements beside the
-    /// floor's arrays: a draw may read, through a texture, an attachment its own pass renders, as
-    /// Metal reads a render target. It reads through the attachment feedback loop where
-    /// [`feedback_loop`](Self::feedback_loop) holds, and through a copy of the image otherwise.
+    /// Always true: the floor's descriptor limits hold the sampled-texture array's second
+    /// elements, so a draw may read, through a texture, an attachment its own pass renders on
+    /// every device, as Metal reads a render target. It reads through the attachment feedback loop
+    /// where [`feedback_loop`](Self::feedback_loop) holds, and through a copy of the image
+    /// otherwise. Kept for the consumers that report it; the runtime reads it nowhere.
     pub attachment_reads: bool,
-    /// The attachment reads hold, and so does the attachment-read feature, with
+    /// The attachment-read feature holds, with
     /// [`ATTACHMENT_READ_EXTENSIONS`]: a draw reads an attachment through the attachment feedback
     /// loop, the feedback layout its image moves to and the colour flag the pipelines of a state
-    /// whose functions can read a texture take.
+    /// whose functions can read a texture take. Where it does not hold, a draw reads through a
+    /// copy of the image, and every pass renders through a render pass object.
     pub feedback_loop: bool,
     /// Whether `bufferDeviceAddressCaptureReplay` is enabled for checkpoint/restore.
     pub buffer_device_address_capture_replay: bool,
@@ -1148,7 +1186,8 @@ pub struct Capabilities {
     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
     /// and fault-report ones the device reports, the attachment-read ones where
     /// [`feedback_loop`](Self::feedback_loop) holds, the border-swizzle ones where the device reports
-    /// both, and the barycentric one where the device lists its extension and reports it.
+    /// both, the barycentric one where the device lists its extension and reports it, and the
+    /// mesh stages' three where the device lists `VK_EXT_mesh_shader` and reports all three.
     pub features: Features,
     /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then each of
     /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
@@ -1156,7 +1195,9 @@ pub struct Capabilities {
     /// device lists them and reports both the border swizzle's features, then
     /// [`BARYCENTRIC_EXTENSIONS`] where the device lists it and reports its feature, then
     /// [`INDIRECT_COMMANDS`] where the device lists both and reports their features
-    /// ([`indirect_commands`](Self::indirect_commands)).
+    /// ([`indirect_commands`](Self::indirect_commands)), then [`MESH_EXTENSIONS`] where the device
+    /// lists it and reports its three features (`taskShader`, `meshShader` and
+    /// `multiDrawIndirect`).
     pub extensions: Vec<&'static CStr>,
     /// The first queue family with graphics and compute, whose timestamps the floor checked.
     pub queue_family: u32,
@@ -1320,6 +1361,7 @@ unsafe fn query(
         let maintenance8_listed = listed(MAINTENANCE8);
         let pipeline_robustness_listed = listed(ash::ext::pipeline_robustness::NAME);
         let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
+        let mesh_listed = listed(ash::ext::mesh_shader::NAME);
 
         let Features {
             core,
@@ -1344,6 +1386,7 @@ unsafe fn query(
             maintenance8,
             pipeline_robustness,
             extended_dynamic_state,
+            mesh,
         } = &mut queried.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut *vulkan11)
@@ -1403,6 +1446,9 @@ unsafe fn query(
         if extended_dynamic_state_listed {
             features = features.push_next(&mut *extended_dynamic_state);
         }
+        if mesh_listed {
+            features = features.push_next(&mut *mesh);
+        }
         instance.get_physical_device_features2(physical, &mut features);
         *core = features.features;
         vulkan11.p_next = std::ptr::null_mut();
@@ -1426,6 +1472,7 @@ unsafe fn query(
         maintenance8.p_next = std::ptr::null_mut();
         pipeline_robustness.p_next = std::ptr::null_mut();
         extended_dynamic_state.p_next = std::ptr::null_mut();
+        mesh.p_next = std::ptr::null_mut();
 
         queried.families = instance.get_physical_device_queue_family_properties(physical);
         queried.memory = instance.get_physical_device_memory_properties(physical);
@@ -1526,9 +1573,10 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     }
     let listed =
         |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
-    let attachment_reads = second_elements_fit(device);
-    let feedback_loop = attachment_reads
-        && ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
+    // The floor's limits hold the sampled-texture array's second elements
+    // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
+    let attachment_reads = true;
+    let feedback_loop = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
         && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
     if feedback_loop {
         for feature in ATTACHMENT_READS {
@@ -1559,7 +1607,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
         }
     }
-    if listed(ash::ext::pipeline_robustness::NAME) && kernel_buffers_fit(device, attachment_reads) {
+    if listed(ash::ext::pipeline_robustness::NAME) && kernel_buffers_fit(device) {
         for feature in PIPELINE_ROBUSTNESS {
             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
         }
@@ -1570,6 +1618,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         }
     }
     let indirect_commands = indirect_commands(device, &mut features);
+    let mesh = MESH_EXTENSIONS.iter().all(|&name| listed(name))
+        && (MESH_STAGES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if mesh {
+        for feature in MESH_STAGES {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
     Ok(Capabilities {
         float16: features.vulkan12.shader_float16 == vk::TRUE,
         storage_read_without_format: features.core.shader_storage_image_read_without_format
@@ -1603,6 +1658,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
                     .iter()
                     .filter(|_| indirect_commands.is_some()),
             )
+            .chain(MESH_EXTENSIONS.iter().filter(|_| mesh))
             .copied()
             .collect(),
         queue_family,
@@ -1615,7 +1671,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
 /// The indirect commands' limits ([`INDIRECT_COMMANDS`]), their features set in `features`, where
 /// the device offers them: both extensions and their features, the Vulkan index buffer token's
 /// input mode, the vertex and fragment stages, and a command of the runtime's largest layout
-/// (`IndirectDrawLayout`'s stride of 544 bytes, and a token at most that far in).
+/// (`IndirectDrawLayout`'s stride of 560 bytes, and a token at most that far in).
 fn indirect_commands(device: &Queried, features: &mut Features) -> Option<IndirectCommandLimits> {
     let listed = |name: &CStr| (device.extensions.iter()).any(|listed| listed.as_c_str() == name);
     let reported = &device.features;
@@ -1756,34 +1812,16 @@ pub(crate) fn flag_names(flags: vk::MemoryPropertyFlags) -> String {
         .join(" | ")
 }
 
-/// Whether the device's descriptor limits hold the sampled-texture array's second elements
-/// (`arrays::sampled_images`) beside the floor's arrays: what the attachment reads take beyond
-/// [`limits`]. A uniform texel buffer counts as a sampled image, and a storage one as a storage
-/// image.
-fn second_elements_fit(device: &Queried) -> bool {
-    let limits = &device.limits;
-    let descriptors = &device.vulkan12;
-    let sampled = 3 * TEXTURES;
-    let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
-    descriptors.max_per_stage_descriptor_update_after_bind_sampled_images >= sampled
-        && descriptors.max_descriptor_set_update_after_bind_sampled_images >= sampled
-        && descriptors.max_per_stage_update_after_bind_resources
-            >= sampled + storage + limits.max_color_attachments
-        && descriptors.max_update_after_bind_descriptors_in_all_pools
-            >= sampled + storage + SAMPLER_ARRAYS * SAMPLER_ELEMENTS
-}
-
 /// Whether `maxPerStageUpdateAfterBindResources` holds the compute stage's descriptors with set 0's
-/// kernel storage buffers (`crate::arrays::buffer_bindings`): set 1's arrays, `seconds` their
-/// second elements' (a uniform texel buffer counting as a sampled image, a storage one as a
-/// storage image), and [`KERNEL_BUFFER_BINDINGS`]. It is the one limit of that layout the
+/// kernel storage buffers (`crate::arrays::buffer_bindings`): set 1's arrays (a uniform texel
+/// buffer counting as a sampled image, a storage one as a storage image), and
+/// [`KERNEL_BUFFER_BINDINGS`]. It is the one limit of that layout the
 /// translator's query (`DeviceProfile::binds_kernel_buffers`) cannot count, as set 1 is the
 /// runtime's: [`PIPELINE_ROBUSTNESS`] is enabled only where it holds.
-fn kernel_buffers_fit(device: &Queried, seconds: bool) -> bool {
-    let sampled = crate::arrays::sampled_images(seconds) + TEXTURES;
+fn kernel_buffers_fit(device: &Queried) -> bool {
     let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
     device.vulkan12.max_per_stage_update_after_bind_resources
-        >= sampled + storage + KERNEL_BUFFER_BINDINGS
+        >= SAMPLED_IMAGES + storage + KERNEL_BUFFER_BINDINGS
 }
 
 /// Each limit the floor sets: its Vulkan name, the device's value, and the least value the runtime
@@ -1798,12 +1836,12 @@ pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
         (
             "maxPerStageDescriptorUpdateAfterBindSampledImages",
             descriptors.max_per_stage_descriptor_update_after_bind_sampled_images,
-            2 * TEXTURES,
+            SAMPLED_IMAGES,
         ),
         (
             "maxDescriptorSetUpdateAfterBindSampledImages",
             descriptors.max_descriptor_set_update_after_bind_sampled_images,
-            2 * TEXTURES,
+            SAMPLED_IMAGES,
         ),
         (
             "maxPerStageDescriptorUpdateAfterBindStorageImages",
@@ -1818,12 +1856,12 @@ pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
         (
             "maxPerStageDescriptorUpdateAfterBindSamplers",
             descriptors.max_per_stage_descriptor_update_after_bind_samplers,
-            SAMPLER_ARRAYS * SAMPLER_ELEMENTS,
+            SAMPLER_DESCRIPTORS,
         ),
         (
             "maxDescriptorSetUpdateAfterBindSamplers",
             descriptors.max_descriptor_set_update_after_bind_samplers,
-            SAMPLER_ARRAYS * SAMPLER_ELEMENTS,
+            SAMPLER_DESCRIPTORS,
         ),
         (
             "maxSamplerAllocationCount",
@@ -1834,12 +1872,12 @@ pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
         (
             "maxPerStageUpdateAfterBindResources",
             descriptors.max_per_stage_update_after_bind_resources,
-            2 * TEXTURES + storage + limits.max_color_attachments,
+            SAMPLED_IMAGES + storage + limits.max_color_attachments,
         ),
         (
             "maxUpdateAfterBindDescriptorsInAllPools",
             descriptors.max_update_after_bind_descriptors_in_all_pools,
-            2 * TEXTURES + storage + SAMPLER_ARRAYS * SAMPLER_ELEMENTS,
+            SAMPLED_IMAGES + storage + SAMPLER_DESCRIPTORS,
         ),
         (
             "maxComputeWorkGroupInvocations",

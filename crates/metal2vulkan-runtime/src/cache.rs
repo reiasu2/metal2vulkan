@@ -67,7 +67,9 @@
 //! **The records.** A render content whose functions a device lowered keeps a record under
 //! `renders/`, named by the hex of the translator's key of its descriptor
 //! (`Device::queried_render_descriptor_key`), which reads no function: the `FunctionCompileKey` of
-//! each of its functions' lowerings ([`Lowerings`]). A state of a content the device does not hold
+//! each of its functions' lowerings, and, on a device without the attachment feedback loop, of
+//! its fragment function's lowering for the no inputs form where it has one ([`Lowerings`]). A
+//! state of a content the device does not hold
 //! reads its record in place of the translator's key of its compile (`Device::render_variant_key`),
 //! which decodes and specializes both functions, and then reads the lowerings the record names. The
 //! record's name covers everything that can change either lowering: every field of the descriptor,
@@ -155,10 +157,13 @@ use std::time::{Duration, Instant, SystemTime};
 /// lowerings fill.
 pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
 /// The most bytes of data a device's `VkPipelineCache` holds when the reaper looks before it is
-/// replaced by a fresh one, and so the most its blob holds: 128 MiB, past the 62.6 MB KosmicKrisp
-/// (the Mac host's driver) writes for a long recorded session's 448 pipelines, against 1.5-11.1 MB
-/// on NVIDIA's, RADV's and ANV's drivers for the same pipelines.
-pub(crate) const PIPELINE_CACHE_BOUND: u64 = 128 << 20;
+/// replaced by a fresh one, and so the most its blob holds: 256 MiB, about one and a half times the
+/// largest set measured, the 177.1 MB ANV (Mesa's Intel driver, on an Iris Xe) holds for the 1022
+/// pipelines of one compute benchmark's boot, against 22.8 MB on NVIDIA's driver and 5.5 MB on RADV
+/// for about as many; and past the 62.6 MB KosmicKrisp (the Mac host's driver) writes for a long
+/// recorded session's 448 pipelines, against 1.5-11.1 MB on NVIDIA's, RADV's and ANV's drivers for
+/// those.
+pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
 /// How long pipeline creation stays quiet, no creation running and none ending, before the
 /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
 const QUIET_NANOS: u64 = 20_000_000;
@@ -224,10 +229,10 @@ const TRANSLATIONS: &str = "translations";
 /// The render contents' records' directory, under a generation.
 const RENDERS: &str = "renders";
 /// The first bytes of a render content's record: its layout's name and version.
-const RECORD: &[u8; 8] = b"m2vrndr1";
+const RECORD: &[u8; 8] = b"m2vrndr2";
 /// The length of a render content's record ([`record_bytes`]): its first bytes, two versions, the
-/// descriptor's key, two stages of a tag and a digest each, and the checksum.
-pub(crate) const RECORD_LEN: usize = 8 + 4 + 4 + 32 + 2 * 33 + 8;
+/// descriptor's key, three stages of a tag and a digest each, and the checksum.
+pub(crate) const RECORD_LEN: usize = 8 + 4 + 4 + 32 + 3 * 33 + 8;
 /// The directory, under a generation, an earlier version kept a file of pipeline data per
 /// `VkPipeline` in: removed where it is found.
 const PIPELINES: &str = "pipelines";
@@ -965,11 +970,15 @@ pub(crate) fn frame(data: &[u8]) -> [u8; 24] {
 }
 
 /// What a render content's record holds: the `FunctionCompileKey` digest of each of its
-/// functions' lowerings, `None` for a stage the descriptor gives compiled, or has not.
+/// functions' lowerings, `None` for a stage the descriptor gives compiled, or has not; and, on a
+/// device without the attachment feedback loop, of its fragment function's lowering for the no
+/// inputs form, where the content's reads an input attachment (`crate::render`'s `Bare`), else
+/// `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Lowerings {
     pub(crate) vertex: Option<Hash256>,
     pub(crate) fragment: Option<Hash256>,
+    pub(crate) bare: Option<Hash256>,
 }
 
 /// The record of the render content of descriptor key digest `content` (the module's doc):
@@ -982,7 +991,7 @@ pub(crate) fn record_bytes(content: &Hash256, lowerings: &Lowerings) -> Vec<u8> 
     bytes.extend_from_slice(&SEMANTICS_VERSION.to_le_bytes());
     bytes.extend_from_slice(&ARTIFACT_FORMAT_VERSION.to_le_bytes());
     bytes.extend_from_slice(content);
-    for stage in [lowerings.vertex, lowerings.fragment] {
+    for stage in [lowerings.vertex, lowerings.fragment, lowerings.bare] {
         bytes.push(u8::from(stage.is_some()));
         bytes.extend_from_slice(&stage.unwrap_or_default());
     }
@@ -1002,13 +1011,18 @@ pub(crate) fn read_record(bytes: &[u8], content: &Hash256) -> Option<Lowerings> 
     let (key, rest) = rest.split_first_chunk::<32>()?;
     let (vertex, rest) = recorded_stage(rest)?;
     let (fragment, rest) = recorded_stage(rest)?;
+    let (bare, rest) = recorded_stage(rest)?;
     (rest.is_empty()
         && magic == RECORD
         && u32::from_le_bytes(*semantics) == SEMANTICS_VERSION
         && u32::from_le_bytes(*format) == ARTIFACT_FORMAT_VERSION
         && key == content
         && u64::from_le_bytes(*sum) == checksum(body))
-    .then_some(Lowerings { vertex, fragment })
+    .then_some(Lowerings {
+        vertex,
+        fragment,
+        bare,
+    })
 }
 
 /// A stage of a record, its tag and digest, and the bytes after it; none for another tag, or a

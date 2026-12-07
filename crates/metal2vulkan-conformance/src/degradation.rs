@@ -32,8 +32,6 @@ pub enum Degradation {
     DepthDenormals,
     /// [`PrecisionNote::F16FmaDoubleRounding`].
     F16FmaDoubleRounding,
-    /// [`PrecisionNote::F16IntConvDoubleRounding`].
-    F16IntConvDoubleRounding,
     /// [`PrecisionNote::GradFromBias`].
     GradFromBias,
     /// [`PrecisionNote::DeviceTranscendentals`].
@@ -174,6 +172,14 @@ pub enum Degradation {
     DeviceHalfDenormals,
     /// [`PrecisionNote::RoundedSampleDepthCopy`].
     RoundedSampleDepthCopy,
+    /// [`PrecisionNote::ExtendedRangeBlend`].
+    ExtendedRangeBlend,
+    /// [`PrecisionNote::ExtendedRangeBlendWindow`].
+    ExtendedRangeBlendWindow,
+    /// [`PrecisionNote::PlaneSampleConversion`].
+    PlaneSampleConversion,
+    /// [`PrecisionNote::ExtendedRangeFetch`].
+    ExtendedRangeFetch,
 }
 
 impl Degradation {
@@ -189,7 +195,6 @@ impl Degradation {
         Degradation::CompressedTexelDecode,
         Degradation::DepthDenormals,
         Degradation::F16FmaDoubleRounding,
-        Degradation::F16IntConvDoubleRounding,
         Degradation::GradFromBias,
         Degradation::DeviceTranscendentals,
         Degradation::ReductionOrder,
@@ -260,6 +265,10 @@ impl Degradation {
         Degradation::StencilOutputOverlap,
         Degradation::DeviceHalfDenormals,
         Degradation::RoundedSampleDepthCopy,
+        Degradation::ExtendedRangeBlend,
+        Degradation::ExtendedRangeBlendWindow,
+        Degradation::PlaneSampleConversion,
+        Degradation::ExtendedRangeFetch,
     ];
 
     /// The kind's code, `metal2vulkan-degrade-<kind>`: its precision note's, which the translator
@@ -281,7 +290,6 @@ impl Degradation {
             Degradation::CompressedTexelDecode => PrecisionNote::CompressedTexelDecode,
             Degradation::DepthDenormals => PrecisionNote::DepthDenormals,
             Degradation::F16FmaDoubleRounding => PrecisionNote::F16FmaDoubleRounding,
-            Degradation::F16IntConvDoubleRounding => PrecisionNote::F16IntConvDoubleRounding,
             Degradation::GradFromBias => PrecisionNote::GradFromBias,
             Degradation::DeviceTranscendentals => PrecisionNote::DeviceTranscendentals,
             Degradation::ReductionOrder => PrecisionNote::ReductionOrder,
@@ -354,6 +362,10 @@ impl Degradation {
             Degradation::StencilOutputOverlap => PrecisionNote::StencilOutputOverlap,
             Degradation::DeviceHalfDenormals => PrecisionNote::DeviceHalfDenormals,
             Degradation::RoundedSampleDepthCopy => PrecisionNote::RoundedSampleDepthCopy,
+            Degradation::ExtendedRangeBlend => PrecisionNote::ExtendedRangeBlend,
+            Degradation::ExtendedRangeBlendWindow => PrecisionNote::ExtendedRangeBlendWindow,
+            Degradation::PlaneSampleConversion => PrecisionNote::PlaneSampleConversion,
+            Degradation::ExtendedRangeFetch => PrecisionNote::ExtendedRangeFetch,
         }
     }
 
@@ -361,7 +373,6 @@ impl Degradation {
     pub const fn from_precision_note(note: PrecisionNote) -> Degradation {
         match note {
             PrecisionNote::F16FmaDoubleRounding => Degradation::F16FmaDoubleRounding,
-            PrecisionNote::F16IntConvDoubleRounding => Degradation::F16IntConvDoubleRounding,
             PrecisionNote::GradFromBias => Degradation::GradFromBias,
             PrecisionNote::DeviceTranscendentals => Degradation::DeviceTranscendentals,
             PrecisionNote::ReductionOrder => Degradation::ReductionOrder,
@@ -443,6 +454,10 @@ impl Degradation {
             PrecisionNote::StencilOutputOverlap => Degradation::StencilOutputOverlap,
             PrecisionNote::DeviceHalfDenormals => Degradation::DeviceHalfDenormals,
             PrecisionNote::RoundedSampleDepthCopy => Degradation::RoundedSampleDepthCopy,
+            PrecisionNote::ExtendedRangeBlend => Degradation::ExtendedRangeBlend,
+            PrecisionNote::ExtendedRangeBlendWindow => Degradation::ExtendedRangeBlendWindow,
+            PrecisionNote::PlaneSampleConversion => Degradation::PlaneSampleConversion,
+            PrecisionNote::ExtendedRangeFetch => Degradation::ExtendedRangeFetch,
         }
     }
 }

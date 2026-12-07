@@ -70,6 +70,11 @@ pub struct PipelineInterface {
     /// (`StageInterface::io`'s `stage_in`), in attribute order.
     #[cfg_attr(feature = "serde", serde(default))]
     pub stage_in: Vec<crate::pipeline::stage_io::StageInFetch>,
+    /// Some stage's function may read, sample or gather a `float` colour image through a handle
+    /// (`StageInterface::handle_float_images`); `false` is proven of every function of the
+    /// pipeline.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub handle_float_images: bool,
 }
 
 /// What one Metal argument slot is and how the shader uses it.
@@ -383,12 +388,33 @@ pub struct StageInterface {
     /// its helper invocations, clamped as the coordinate is. Empty for every other stage.
     #[cfg_attr(feature = "serde", serde(default))]
     pub own_pixel_textures: Vec<u32>,
+    /// A fragment function's colour attachments whose `[[color(n)]]` reads take the input
+    /// attachment of their colour where bit 31 of the pushed word is set
+    /// (`LoweringInputs::input_attachments`), sorted. Empty for every other stage.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub in_place_colors: Vec<u32>,
+    /// A fragment function's texture slots read only at the fragment's own pixel
+    /// ([`own_pixel_textures`](Self::own_pixel_textures)) whose texel reads take the input
+    /// attachment of the colour their resource ID's in-place word names
+    /// (`LoweringInputs::input_attachments`, `docs/RESOURCE-ID.md`), sorted. Empty for every other
+    /// stage.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub in_place_textures: Vec<u32>,
     /// The private memory a thread of the function keeps, in bytes: its `thread` variables and
     /// arrays a run-time index reaches, its call stacks, and the constants it holds per thread so
     /// (`ProfileFields::function_storage` holds it). What
     /// `PrecisionNote::FunctionStorageAssumed`'s announcement names.
     #[cfg_attr(feature = "serde", serde(default))]
     pub private_bytes: u64,
+    /// The function may read, sample or gather a `float` colour image through a handle (an
+    /// argument buffer's texture, a resource ID) without a comparison; `false` only where it
+    /// provably does not. A texture of `GBGR422` or `BGRG422` reached so reads Metal's decoded
+    /// texels only in the function lowered under
+    /// [`LoweringInputs::chroma_handles`](crate::pipeline::LoweringInputs::chroma_handles), and a
+    /// texture held as its planes reads its converted texels only in the function lowered under
+    /// [`LoweringInputs::two_plane_handles`](crate::pipeline::LoweringInputs::two_plane_handles).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub handle_float_images: bool,
 }
 
 /// What a tessellation evaluation module (a post-tessellation vertex function) needs of the
@@ -511,22 +537,12 @@ pub struct StageSpec {
     pub size: u32,
     /// The module's default value, as its low bytes.
     pub default: u64,
-    /// The bits of the value no instruction of the module can read and no specialized note
-    /// tests (`spirv::spec_bits`): a binder clears them, so values that differ only there give
-    /// one program and one pipeline. 0 where every bit may be read.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub unread_bits: u64,
 }
 
 impl StageSpec {
-    /// A constant `key` of `size` bytes with `default`, every bit of it read.
+    /// A constant `key` of `size` bytes with `default`.
     pub fn new(key: SpecKey, size: u32, default: u64) -> StageSpec {
-        StageSpec {
-            key,
-            size,
-            default,
-            unread_bits: 0,
-        }
+        StageSpec { key, size, default }
     }
 }
 

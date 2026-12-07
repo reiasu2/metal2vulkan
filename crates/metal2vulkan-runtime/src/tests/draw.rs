@@ -17,8 +17,10 @@
 //!     viewport that fits lands where Metal puts it; a viewport wider than the device's largest,
 //!     over the target, is refused.
 //!   - a viewport depth range past `[0, 1]` is set, and draws where nothing reads the depth; a
-//!     draw into a depth attachment, or of a fragment function that reads `[[position]]`'s z, is
-//!     refused while it is set, alone or among several, and draws once it is back in `[0, 1]`.
+//!     draw into a depth attachment, or of a fragment function that reads `[[position]]`'s z,
+//!     draws through the state's depth range twin the values Metal draws: `[[position]].z`
+//!     unclamped, the stored and tested depth and a `[[depth]]` output clamped to `[0, 1]`, clip
+//!     space's z bounds kept; under the `Clamp` mode it is refused.
 //!   - 2,000 draws in one encoder move none of the device's counters while it is open; its end
 //!     adds the pass, the push and the 1,999 pushes held.
 //!   - on a GPU, the lock budget (`crate::tests::locks`): 2,000 draws more in a recording, and
@@ -300,6 +302,16 @@ pub(crate) mod on_device {
         d
     }
 
+    /// The `VkPipeline`s a make of one pipeline makes: one on a device with the feedback loop;
+    /// without it, one of each render pass object form, the own inputs and the no inputs
+    /// (`crate::render_pass`).
+    pub(crate) fn forms(device: &Device) -> u64 {
+        match device.core().feedback_loop {
+            true => 1,
+            false => 2,
+        }
+    }
+
     /// `command_buffer` committed and complete with no error.
     pub(crate) fn run(name: &str, command_buffer: &CommandBuffer) {
         command_buffer.commit().expect("a commit");
@@ -557,18 +569,64 @@ pub(crate) mod on_device {
         });
     }
 
+    /// Draws Metal's fullscreen triangle into column `x` of the target alone, at the z of the
+    /// texel `(1, 0)` of `vertex`, the vertex function's texture 0, with `fragment` at the fragment
+    /// function's texture 0 where given.
+    fn column(
+        encoder: &mut crate::RenderCommandEncoder,
+        x: u32,
+        (vertex, fragment): (&Texture, Option<&Texture>),
+    ) -> Result<(), Error> {
+        encoder.set_scissor_rect(ScissorRect {
+            x: u64::from(x),
+            y: 0,
+            width: 1,
+            height: u64::from(SIDE),
+        });
+        encoder.set_vertex_texture(Some(vertex), 0)?;
+        if let Some(fragment) = fragment {
+            encoder.set_fragment_texture(Some(fragment), 0)?;
+        }
+        encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+    }
+
+    /// The first `unit` bytes of each texel of row 0 of `texture`, every row asserted equal to
+    /// it.
+    fn row(name: &str, texture: &Texture, unit: usize) -> Vec<[u8; 4]> {
+        let bytes = read(texture, unit);
+        let rows: Vec<_> = bytes.chunks(SIDE as usize * unit).collect();
+        assert!(rows.iter().all(|r| *r == rows[0]), "{name}: rows alike");
+        (rows[0].chunks(unit))
+            .map(|texel| {
+                let mut first = [0; 4];
+                let n = unit.min(4);
+                first[..n].copy_from_slice(&texel[..n]);
+                first
+            })
+            .collect()
+    }
+
     /// A viewport depth range past `[0, 1]` (OpenGL's `[-1, 1]`) is set on every device, as Metal
-    /// and its API validation take it. A draw through it whose pass has no depth attachment and
-    /// whose fragment function reads no `[[position]]` z or w draws as Metal draws it: the range
-    /// shows nowhere, clipping being in clip space. A draw whose fragment function reads
-    /// `[[position]].z`, which Metal answers with `znear + z * (zfar - znear)` unclamped, is
-    /// refused at the draw, as is a draw into a depth attachment, which Metal stores clamped to
-    /// `[0, 1]` (an Apple M3 Max, macOS 27.0.1: the conformance crate's
-    /// `probes/viewport_depth_past_unit.m`). The refusal follows the state and the viewports as
-    /// they are set: from one function to the other and back, one viewport or several, and the
-    /// range back in `[0, 1]`.
+    /// and its API validation take it, and draws as Metal draws through it (an Apple M3 Max,
+    /// macOS 27.0.1: the conformance crate's `probes/viewport_depth_past_unit.m`). Where its pass
+    /// has no depth attachment and its fragment function reads no `[[position]]` z or w, a draw
+    /// goes through the state's own content: the range shows nowhere, clipping being in clip
+    /// space. Any other draw under the `Clip` mode goes through the state's depth range twin, one
+    /// a content however many draws, passes and encoders take it
+    /// (`Metrics::depth_range_twins`):
+    ///
+    /// - under `[-1, 1]`, a fragment function's `[[position]].z` reads `znear + z * (zfar -
+    ///   znear)` unclamped, a `Depth32Float` attachment stores it clamped to `[0, 1]`, and a
+    ///   triangle past clip space's `0 <= z <= w` is not drawn;
+    /// - under `[0, 2]`, a `[[depth]]` output is stored clamped to `[0, 1]`, and a `Depth16Unorm`
+    ///   attachment stores the clamped depth, through the device's conversion;
+    /// - the depth test compares the clamped depth: `Equal` against a clear of 0 passes where the
+    ///   depth is at or below 0, and `Less` nowhere; `Equal` against a clear of 1 passes where it
+    ///   is at or past 1, and `Greater` nowhere.
+    ///
+    /// Under the `Clamp` mode such a draw is refused, and draws again once the mode is `Clip`.
     #[test]
-    fn every_device_draws_through_a_depth_range_past_zero_to_one_where_nothing_reads_the_depth() {
+    fn every_device_draws_through_a_depth_range_past_zero_to_one_as_metal_does() {
         let (Some(library), Some(linked)) = (
             examples(),
             library(&fixtures_dir().join("examples/icb_linked_arguments.ll")),
@@ -581,20 +639,74 @@ pub(crate) mod on_device {
                 linked.function(name).expect("the function"),
             ))
         };
-        // `depth_fragment` returns its `[[position]].z` in red.
-        let mut position = RenderPipelineDescriptor::new(function("plain_vertex"));
-        position.fragment = Some(function("depth_fragment"));
-        position.color_attachments[0] =
-            Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        let mut with_depth = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        with_depth.depth_format = Some(PixelFormat::Depth32Float);
+        let made = |vertex, fragment, depth| {
+            let mut d = RenderPipelineDescriptor::new(function(vertex));
+            d.fragment = Some(function(fragment));
+            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+            d.depth_format = Some(depth);
+            d
+        };
+        // `position_only_vertex` draws Metal's fullscreen triangle at the z its texture holds, and
+        // `depth_fragment` returns its `[[position]].z` in red; `depth_vertex` likewise, and
+        // `depth_writing_fragment` writes its own texture's value to `[[depth(any)]]`, 0.5 to
+        // every colour channel.
+        let position = made(
+            "position_only_vertex",
+            "depth_fragment",
+            PixelFormat::Depth32Float,
+        );
+        let position16 = made(
+            "position_only_vertex",
+            "depth_fragment",
+            PixelFormat::Depth16Unorm,
+        );
+        let writing = made(
+            "depth_vertex",
+            "depth_writing_fragment",
+            PixelFormat::Depth32Float,
+        );
         each_device("draw_depth_range", |name, _, device| {
             let plain = state(name, &device, &plain);
             let position = state(name, &device, &position);
-            let with_depth = state(name, &device, &with_depth);
+            let position16 = state(name, &device, &position16);
+            let writing = state(name, &device, &writing);
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = vertices(&device, &mut buffers);
+            // One texture for each value a function reads, its texel (1, 0).
+            let values = [
+                0.0, 0.125, 0.25, 0.375, 0.5, 0.75, 1.0, 1.5, 2.0, -0.5, -0.01,
+            ];
+            let count = values.len() as u32;
+            (device.grant_indices(IndexClass::Texture, 4096, count))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let tints: Vec<Texture> = (values.iter().enumerate())
+                .map(|(at, &value): (usize, &f32)| {
+                    let mut d =
+                        TextureDescriptor::new(TextureType::Type2D, PixelFormat::R32Float, 2, 1);
+                    d.usage = TextureUsage::SHADER_READ;
+                    d.storage_mode = StorageMode::Shared;
+                    let tint = (device.new_texture(&d, Some(4096 + at as u32)))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    let region = Region {
+                        origin: [0; 3],
+                        size: [2, 1, 1],
+                    };
+                    let bytes = floats(&[0.0, value]);
+                    (tint.replace_region(region, 0, 0, crate::HostBytes::from(&bytes[..]), 8, 8))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    tint
+                })
+                .collect();
+            let tint = |value: f32| {
+                let at = values.iter().position(|&v| v == value).expect("a value");
+                &tints[at]
+            };
             let color = target(
+                &device,
+                PixelFormat::RGBA32Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let plain_color = target(
                 &device,
                 PixelFormat::RGBA8Unorm,
                 TextureUsage::RENDER_TARGET,
@@ -604,95 +716,252 @@ pub(crate) mod on_device {
                 PixelFormat::Depth32Float,
                 TextureUsage::RENDER_TARGET,
             );
+            let depth16 = target(
+                &device,
+                PixelFormat::Depth16Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let tests = |compare, write| {
+                let mut t = DepthStencilDescriptor::default();
+                t.depth_compare_function = compare;
+                t.depth_write_enabled = write;
+                device.new_depth_stencil_state(&t)
+            };
+            let always = tests(CompareFunction::Always, true);
+            let equal = tests(CompareFunction::Equal, false);
+            let less = tests(CompareFunction::Less, false);
+            let greater = tests(CompareFunction::Greater, false);
             let queue = device.new_command_queue(4).expect("a queue");
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
-            let refused = |result: Result<(), Error>, case: &str| {
-                assert_eq!(
-                    format!("{result:?}"),
-                    format!(
-                        "{:?}",
-                        Err::<(), _>(Error::Unsupported(Gap::Draw {
-                            kind: DrawKind::Viewport
-                        }))
-                    ),
-                    "{name}: {case}"
-                );
-            };
-            let side = f64::from(SIDE);
-            let past = Viewport {
+            let range = |znear, zfar| Viewport {
                 origin_x: 0.0,
                 origin_y: 0.0,
-                width: side,
-                height: side,
-                znear: -1.0,
-                zfar: 1.0,
+                width: f64::from(SIDE),
+                height: f64::from(SIDE),
+                znear,
+                zfar,
             };
-            let inside = Viewport { znear: 0.0, ..past };
-            // The whole of clip space in blue (the second of `vertices`' three) through the range,
-            // which nothing reads; a draw of the function that reads `[[position]].z` is refused
-            // while the range is set, alone or as the second of two viewports, and the plain one
-            // draws again once the state is set back.
+            // A pass into the float colour, cleared to -9, and `depth`, cleared to `clear`.
+            let into = |depth: &Texture, clear: f64| {
+                let mut p = pass(&color, None);
+                p.color_attachments[0].clear_color = crate::ClearColor {
+                    red: -9.0,
+                    green: -9.0,
+                    blue: -9.0,
+                    alpha: -9.0,
+                };
+                let z = &mut p.depth_attachment;
+                z.texture = Some(depth.clone());
+                z.load_action = crate::LoadAction::Clear;
+                z.store_action = crate::StoreAction::Store;
+                z.clear_depth = clear;
+                p
+            };
+            let reds = || -> Vec<f32> {
+                (row(name, &color, 16).iter())
+                    .map(|t| f32::from_le_bytes(*t))
+                    .collect()
+            };
+            let near = |got: &[f32], want: &[f32], case: &str| {
+                let close = (got.iter().zip(want)).all(|(g, w)| (g - w).abs() <= 1e-6);
+                assert!(
+                    close && got.len() == want.len(),
+                    "{name}: {case}: {got:?}, not {want:?}"
+                );
+            };
+            let readable = depth.unit().is_some() && depth16.unit().is_some();
+            let counters = device.counters();
+            settled(&device);
+            let before = counters.metrics();
+            // Nothing reads the depth: the whole of clip space in blue (the second of `vertices`'
+            // three) through the range.
             let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&plain_color, None)))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
             draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
             encoder.set_cull_mode(CullMode::None);
-            draw(encoder.set_viewport(past));
-            draw(encoder.set_render_pipeline_state(&position));
-            refused(
-                encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
-                "a draw whose fragment function reads [[position]].z, through [-1, 1]",
-            );
+            draw(encoder.set_viewport(range(-1.0, 1.0)));
             draw(encoder.set_render_pipeline_state(&plain));
-            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
-            draw(encoder.set_render_pipeline_state(&position));
-            draw(encoder.set_viewports(&[inside, past]));
-            refused(
-                encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
-                "a draw whose fragment function reads [[position]].z, [-1, 1] the second viewport",
-            );
-            draw(encoder.set_viewport(inside));
-            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
-            // `depth_fragment`'s red is its z, 0 at every pixel.
-            draw(encoder.set_render_pipeline_state(&plain));
-            draw(encoder.set_viewport(past));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
             encoder.end_encoding();
             run(name, &command_buffer);
             assert_eq!(
-                read(&color, 4),
+                read(&plain_color, 4),
                 texels(|_, _| BLUE),
                 "{name}: draws through a depth range past [0, 1] that nothing reads"
             );
-            // A pass with a depth attachment stores the range's depths, clamped, as Metal does:
-            // such a draw is refused while the range is past `[0, 1]`, and draws once it is not.
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut p = pass(&color, None);
-            p.depth_attachment.texture = Some(depth.clone());
-            p.depth_attachment.load_action = crate::LoadAction::Clear;
-            p.depth_attachment.clear_depth = 0.5;
-            let mut encoder = (command_buffer.render_command_encoder(&p))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            draw(encoder.set_render_pipeline_state(&with_depth));
-            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
-            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
-            encoder.set_cull_mode(CullMode::None);
-            draw(encoder.set_viewport(past));
-            refused(
-                encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0),
-                "a draw into a depth attachment, through [-1, 1]",
+            assert_eq!(
+                counters.metrics().depth_range_twins - before.depth_range_twins,
+                0,
+                "{name}: no twin where nothing reads the depth"
             );
-            draw(encoder.set_viewport(inside));
-            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            // [-1, 1], `[[position]].z` and a Depth32Float attachment, written: the last three
+            // columns lie past clip space's z bounds.
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&into(&depth, 0.5)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.set_cull_mode(CullMode::None);
+            draw(encoder.set_render_pipeline_state(&position));
+            draw(encoder.set_depth_stencil_state(Some(&always)));
+            draw(encoder.set_viewport(range(-1.0, 1.0)));
+            let zs = [0.0, 0.25, 0.5, 0.75, 1.0, -0.5, 1.5, -0.01];
+            // The first draw makes the twin and its pipeline: the stall the README records.
+            let began = std::time::Instant::now();
+            draw(column(&mut encoder, 0, (tint(zs[0]), None)));
+            let stall = began.elapsed();
+            for (x, &z) in zs.iter().enumerate().skip(1) {
+                draw(column(&mut encoder, x as u32, (tint(z), None)));
+            }
+            // Under the `Clamp` mode the draw is refused, and draws again under `Clip`.
+            draw(encoder.set_depth_clip_mode(crate::DepthClipMode::Clamp));
+            assert_eq!(
+                format!("{:?}", column(&mut encoder, 0, (tint(0.0), None))),
+                format!(
+                    "{:?}",
+                    Err::<(), _>(Error::Unsupported(Gap::Draw {
+                        kind: DrawKind::Viewport
+                    }))
+                ),
+                "{name}: a draw through [-1, 1] that reads the depth, under the Clamp mode"
+            );
+            draw(encoder.set_depth_clip_mode(crate::DepthClipMode::Clip));
+            draw(column(&mut encoder, 0, (tint(0.0), None)));
             encoder.end_encoding();
             run(name, &command_buffer);
-            assert_eq!(
-                read(&color, 4),
-                texels(|_, _| BLUE),
-                "{name}: a draw into a depth attachment through [0, 1]"
+            let unset = -9.0;
+            near(
+                &reds(),
+                &[-1.0, -0.5, 0.0, 0.5, 1.0, unset, unset, unset],
+                "[[position]].z through [-1, 1]",
             );
-            println!("{name}: a depth range past [0, 1] drew where nothing read the depth");
+            let depths = |texture: &Texture| -> Vec<f32> {
+                (row(name, texture, 4).iter())
+                    .map(|t| f32::from_le_bytes(*t))
+                    .collect()
+            };
+            if readable {
+                near(
+                    &depths(&depth),
+                    &[0.0, 0.0, 0.0, 0.5, 1.0, 0.5, 0.5, 0.5],
+                    "Depth32Float through [-1, 1]",
+                );
+            }
+            // [0, 2], a `[[depth]]` output of its texture's value, at clip z 0.5.
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&into(&depth, 0.5)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.set_cull_mode(CullMode::None);
+            draw(encoder.set_render_pipeline_state(&writing));
+            draw(encoder.set_depth_stencil_state(Some(&always)));
+            draw(encoder.set_viewport(range(0.0, 2.0)));
+            let written = [-0.5, 0.0, 0.25, 0.75, 1.0, 1.5, 2.0, 0.5];
+            for (x, &d) in written.iter().enumerate() {
+                draw(column(&mut encoder, x as u32, (tint(0.5), Some(tint(d)))));
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            near(&reds(), &[0.5; 8], "the colour of [[depth]]'s draws");
+            if readable {
+                near(
+                    &depths(&depth),
+                    &[0.0, 0.0, 0.25, 0.75, 1.0, 1.0, 1.0, 0.5],
+                    "[[depth]] through [0, 2]",
+                );
+            }
+            // [0, 2] into a Depth16Unorm attachment, written: the last two columns lie past clip
+            // space's z bounds.
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&into(&depth16, 0.0)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.set_cull_mode(CullMode::None);
+            draw(encoder.set_render_pipeline_state(&position16));
+            draw(encoder.set_depth_stencil_state(Some(&always)));
+            draw(encoder.set_viewport(range(0.0, 2.0)));
+            let zs = [0.0, 0.125, 0.375, 0.5, 0.75, 1.0, 1.5, -0.5];
+            for (x, &z) in zs.iter().enumerate() {
+                draw(column(&mut encoder, x as u32, (tint(z), None)));
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            near(
+                &reds(),
+                &[0.0, 0.25, 0.75, 1.0, 1.5, 2.0, unset, unset],
+                "[[position]].z through [0, 2]",
+            );
+            if readable {
+                // The device's conversion rounds 0.25 and 0.75 of 65535 to either neighbour.
+                let got: Vec<u16> = (row(name, &depth16, 2).iter())
+                    .map(|t| u16::from_le_bytes([t[0], t[1]]))
+                    .collect();
+                let want = [0u16, 16384, 49151, 65535, 65535, 65535, 0, 0];
+                let close = (got.iter().zip(want)).all(|(&g, w)| g.abs_diff(w) <= 1);
+                assert!(
+                    close,
+                    "{name}: Depth16Unorm through [0, 2]: {got:?}, not {want:?}"
+                );
+            }
+            // The depth test compares the clamped depth: through [-1, 1] against a clear of 0,
+            // `Equal` passes at -1, -0.5 and 0 and not at 0.5, and `Less` at none.
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&into(&depth, 0.0)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.set_cull_mode(CullMode::None);
+            draw(encoder.set_render_pipeline_state(&position));
+            draw(encoder.set_viewport(range(-1.0, 1.0)));
+            draw(encoder.set_depth_stencil_state(Some(&equal)));
+            for (x, &z) in [0.0, 0.25, 0.5, 0.75].iter().enumerate() {
+                draw(column(&mut encoder, x as u32, (tint(z), None)));
+            }
+            draw(encoder.set_depth_stencil_state(Some(&less)));
+            for (x, &z) in [0.0, 0.25].iter().enumerate() {
+                draw(column(&mut encoder, 4 + x as u32, (tint(z), None)));
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            near(
+                &reds(),
+                &[-1.0, -0.5, 0.0, unset, unset, unset, unset, unset],
+                "Equal and Less against 0 through [-1, 1]",
+            );
+            // Through [0, 2] against a clear of 1, `Equal` passes at 1, 1.5 and 2 and not at
+            // 0.5, and `Greater` at none.
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&into(&depth, 1.0)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.set_cull_mode(CullMode::None);
+            draw(encoder.set_render_pipeline_state(&position));
+            draw(encoder.set_viewport(range(0.0, 2.0)));
+            draw(encoder.set_depth_stencil_state(Some(&equal)));
+            for (x, &z) in [0.25, 0.5, 0.75, 1.0].iter().enumerate() {
+                draw(column(&mut encoder, x as u32, (tint(z), None)));
+            }
+            draw(encoder.set_depth_stencil_state(Some(&greater)));
+            for (x, &z) in [0.75, 1.0].iter().enumerate() {
+                draw(column(&mut encoder, 4 + x as u32, (tint(z), None)));
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            near(
+                &reds(),
+                &[unset, 1.0, 1.5, 2.0, unset, unset, unset, unset],
+                "Equal and Greater against 1 through [0, 2]",
+            );
+            let after = counters.metrics();
+            assert_eq!(
+                after.depth_range_twins - before.depth_range_twins,
+                3,
+                "{name}: one twin for each of the three contents that read the depth"
+            );
+            if !readable {
+                println!("{name}: the depth's bytes are not copied on this device");
+            }
+            println!(
+                "{name}: a depth range past [0, 1] drew as Metal draws it, through 3 twins; the \
+                 first draw through a twin took {} us, the longest make at encode {} us",
+                stall.as_micros(),
+                after.translation_at_encode_max_nanos / 1000
+            );
         });
     }
 
@@ -895,7 +1164,7 @@ pub(crate) mod on_device {
                         after.pipelines_created - before.pipelines_created,
                         after.first_use_waits - before.first_use_waits,
                     ),
-                    (made, made),
+                    (made * forms(&device), made),
                     "{name}: round {round}: pipelines made, first-use waits"
                 );
                 let texels = read(&color, 4);
@@ -1008,7 +1277,7 @@ pub(crate) mod on_device {
             let created = counters.metrics();
             assert_eq!(
                 created.pipelines_created - made.pipelines_created,
-                2,
+                2 * forms(&device),
                 "{name}: the triangle and the line pipelines, made by finish_pipeline"
             );
             // A line across row 2's centres, Metal's y up.
@@ -1140,7 +1409,7 @@ pub(crate) mod on_device {
             let finished_at = counters.metrics();
             assert_eq!(
                 moved(&answered, &finished_at),
-                (1, 1, 0, 0),
+                (forms(&device), 1, 0, 0),
                 "{name}: the triangle class's pipeline, made after the answer"
             );
             assert!(
@@ -1162,7 +1431,7 @@ pub(crate) mod on_device {
             let drawn_at = counters.metrics();
             assert_eq!(
                 moved(&before, &drawn_at),
-                (1, 0, 0, 1),
+                (forms(&device), 0, 0, 1),
                 "{name}: the draw made the unfinished pipeline and waited for it"
             );
             never.finish_pipeline().expect("finished after the draw");
@@ -1315,7 +1584,7 @@ pub(crate) mod on_device {
             let created = counters.metrics();
             assert_eq!(
                 created.pipelines_created - made.pipelines_created,
-                2,
+                2 * forms(&device),
                 "{name}: the point class's state: the triangle and the point pipelines"
             );
             let mut buffers = Buffers::new(&device);
@@ -1361,7 +1630,7 @@ pub(crate) mod on_device {
                         after.pipelines_created - before.pipelines_created,
                         after.first_use_point_waits - before.first_use_point_waits,
                     ),
-                    (made, made),
+                    (made * forms(&device), made),
                     "{name}: round {round}: pipelines made, first-use point waits"
                 );
                 for y in 0..SIDE {
@@ -3325,10 +3594,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
     /// the pass's first such draw, the pass's first draw, clears the image's shadow to the pass's
     /// clear colour, and the one after the memory barrier copies what it reads into the shadow,
     /// each between two barriers of their own, and the memory barrier records nothing. Either way
-    /// the rendering ends and begins again twice (`Metrics::rendering_interrupts`); the
-    /// copies, their bytes and the live shadows are printed. A device without the
-    /// attachment reads refuses the draw, `Gap::Draw { AttachmentRead }`, and records nothing for
-    /// it.
+    /// the rendering ends and begins again twice (`Metrics::rendering_interrupts`). In place, on a
+    /// device without the loop whose target takes the input usage, the read at the fragment's own
+    /// pixel goes through the pass's input attachment: nothing ends the rendering or is copied,
+    /// and the memory barrier's one barrier is inside the subpass. The copies, their bytes and the
+    /// live shadows are printed.
     #[test]
     fn every_device_reads_its_attachment_through_a_texture_after_a_memory_barrier() {
         let Some(library) = examples() else {
@@ -3340,7 +3610,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         each_device("attachment_reads", |name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let reads = device.core().attachment_reads;
             let looped = device.core().feedback_loop;
             let plain = state(name, &device, &plain);
             let mut buffers = Buffers::new(&device);
@@ -3358,6 +3627,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             {
                 let reading = state(name, &device, reading);
                 let color = readable(&device, PixelFormat::RGBA8Unorm, 1, index);
+                let in_place = !looped && case == "own pixel" && color.takes_input();
                 // The upload that moves the new target to its home layout, in a submission apart.
                 let upload = queue.command_buffer().expect("a command buffer");
                 (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
@@ -3376,23 +3646,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 draw(encoder.set_fragment_texture(Some(&color), 0));
                 draw(encoder.set_render_pipeline_state(&reading));
                 // The pass's first read of its attachment: the clear's black, and none added.
-                let moved = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
-                if !reads {
-                    assert_eq!(
-                        format!("{moved:?}"),
-                        format!(
-                            "{:?}",
-                            Err::<(), _>(Error::Unsupported(Gap::Draw {
-                                kind: DrawKind::AttachmentRead
-                            }))
-                        ),
-                        "{name} {case}: a device without the attachment reads"
-                    );
-                    encoder.end_encoding();
-                    run(name, &command_buffer);
-                    continue;
-                }
-                draw(moved);
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 // Blue over every pixel, then the barrier, then each pixel read plus green.
                 draw(encoder.set_render_pipeline_state(&plain));
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
@@ -3408,10 +3662,12 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // around the copy, the segment's end, and the upload's two, which the submission
                 // records ahead of the pass: the one that moves the new shadow home, from
                 // undefined to shader-read-only, where the copies' barriers take it from, and the
-                // upload's end.
-                let barriers = match looped {
-                    true => 5,
-                    false => 9,
+                // upload's end. In place: the pass's two, the memory barrier's inside the subpass,
+                // the segment's end.
+                let barriers = match (looped, in_place) {
+                    (true, _) => 5,
+                    (false, true) => 4,
+                    (false, false) => 9,
                 };
                 assert_eq!(
                     (
@@ -3438,17 +3694,23 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     .zip(causes(&before))
                     .map(|(after, before)| after - before)
                     .collect();
-                let expected = match looped {
-                    true => [1, 1, 0, 0, 1, 0, 2],
-                    false => [1, 1, 0, 0, 1, 2, 4],
+                let expected = match (looped, in_place) {
+                    (true, _) => [1, 1, 0, 0, 1, 0, 2],
+                    (false, true) => [1, 1, 0, 0, 1, 0, 1],
+                    (false, false) => [1, 1, 0, 0, 1, 2, 4],
                 };
                 assert_eq!(grown, expected, "{name} {case}: barriers by cause");
+                assert_eq!(
+                    after.in_pass_barriers - before.in_pass_barriers,
+                    u64::from(in_place),
+                    "{name} {case}: barriers inside the subpass"
+                );
                 // The rendering ended and began again twice inside the one pass: through the
                 // loop, around the move and around the memory barrier's barrier; through a copy,
-                // around the shadow's clear and around its copy.
+                // around the shadow's clear and around its copy. In place, never.
                 assert_eq!(
                     after.rendering_interrupts - before.rendering_interrupts,
-                    2,
+                    if in_place { 0 } else { 2 },
                     "{name} {case}: renderings ended and begun again in the encoder"
                 );
                 // The whole target, after the memory barrier: its own pixels under a scissor over
@@ -3459,7 +3721,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     after.attachment_read_copy_bytes - before.attachment_read_copy_bytes,
                     after.bytes_copied - before.bytes_copied,
                 );
-                let want = match looped {
+                let want = match looped || in_place {
                     true => (0, 0, 0),
                     false => (1, bytes, bytes),
                 };
@@ -3469,14 +3731,20 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 );
                 assert_eq!(
                     shadows.shadows > 0,
-                    !looped,
+                    !looped && !in_place,
                     "{name} {case}: the target's shadow, live with it"
                 );
-                // Through the loop, both reading draws count; through a copy, neither.
+                // Through the loop, both reading draws count; in place, both count as such;
+                // through a copy, neither.
                 assert_eq!(
                     after.attachment_loop_reads - before.attachment_loop_reads,
                     if looped { 2 } else { 0 },
                     "{name} {case}: draws that read an attachment through the loop"
+                );
+                assert_eq!(
+                    after.attachment_in_place_reads - before.attachment_in_place_reads,
+                    if in_place { 2 } else { 0 },
+                    "{name} {case}: draws that read an attachment in place"
                 );
                 println!(
                     "{name} {case}: attachment_read_copies {}, attachment_read_copy_bytes {}; \
@@ -3490,16 +3758,16 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     "{name} {case}: every pixel blue read plus green"
                 );
             }
-            match (reads, looped) {
-                (true, true) => println!(
+            match looped {
+                true => println!(
                     "{name}: an attachment read after a memory barrier, at its own pixel and at \
                      another, through the feedback loop"
                 ),
-                (true, false) => println!(
-                    "{name}: an attachment read after a memory barrier, at its own pixel and at \
-                     another, through copies into its shadow"
+                false => println!(
+                    "{name}: an attachment read after a memory barrier, at its own pixel (in place \
+                     where the target takes the input usage) and at another, through copies into \
+                     its shadow"
                 ),
-                (false, _) => println!("{name}: no attachment reads; the reading draw refused"),
             }
         });
     }
@@ -3525,10 +3793,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
         each_device("loop_flags", |name, _, device| {
-            if !device.core().attachment_reads {
-                println!("{name}: no attachment reads");
-                return;
-            }
             let looped = device.core().feedback_loop;
             (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -3736,7 +4000,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
     /// copy, on a device without the feedback loop, a clear of the image's shadow to the pass's
     /// clear colour stands for the copy, which no copy counts, and every pixel reads the clear
     /// colour; after one draw of the pass, of a pipeline that reads no texture, the reading draw
-    /// copies the whole target. Through the feedback loop, neither copies.
+    /// copies the whole target. Through the feedback loop, neither copies; nor in place, on a
+    /// device without the loop whose target takes the input usage, where the read is the pass's
+    /// input attachment and no shadow is made.
     #[test]
     fn every_device_reads_its_cleared_attachment_at_its_pass_first_draw() {
         let Some(library) = examples() else {
@@ -3745,10 +4011,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
         each_device("attachment_clear", |name, _, device| {
-            if !device.core().attachment_reads {
-                println!("{name}: no attachment reads");
-                return;
-            }
             (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let looped = device.core().feedback_loop;
@@ -3766,6 +4028,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             let colors = buffers.of(&device, &floats(&colors));
             let queue = device.new_command_queue(4).expect("a queue");
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+            let in_place = !looped && color.takes_input();
             let counters = device.counters();
             for (case, drawn) in [("no draw before", false), ("one draw before", true)] {
                 settled(&device);
@@ -3794,7 +4057,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     after.attachment_read_copies - before.attachment_read_copies,
                     after.attachment_read_copy_bytes - before.attachment_read_copy_bytes,
                 );
-                let want = match (looped, drawn) {
+                let want = match (looped || in_place, drawn) {
                     (false, true) => (1, u64::from(SIDE * SIDE * 4)),
                     _ => (0, 0),
                 };
@@ -3804,8 +4067,13 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 );
                 assert_eq!(
                     counters.gauges().shadows > 0,
-                    !looped,
+                    !looped && !in_place,
                     "{name} {case}: the target's shadow"
+                );
+                assert_eq!(
+                    after.attachment_in_place_reads - before.attachment_in_place_reads,
+                    u64::from(in_place),
+                    "{name} {case}: the draw's read in place"
                 );
                 println!(
                     "{name} {case}: attachment_read_copies {}, attachment_read_copy_bytes {}",
@@ -3835,10 +4103,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         };
         let d = descriptor(&library, "first_level_fragment", PixelFormat::RGBA8Unorm);
         each_device("attachment_levels", |name, _, device| {
-            if !device.core().attachment_reads {
-                println!("{name}: no attachment reads");
-                return;
-            }
             let looped = device.core().feedback_loop;
             let counters = device.counters();
             let before = counters.metrics();

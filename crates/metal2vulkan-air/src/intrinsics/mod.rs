@@ -30,7 +30,8 @@
 //! queries, ray intersection (`air.intersect`), tensor descriptors, indirect commands, OpenCL C's
 //! vector data loads and stores, MSL 4.1's generic-pointer space queries, and the
 //! closed `llvm.*` set with the AGX family. Every other `air.*` name (names whose declarations have not been observed) stays
-//! unknown. [`UNDECODED`] lists the known families among them, and the intrinsic census of the
+//! unknown, as does every other `llvm.*` name. [`UNDECODED`] lists the known families and names
+//! among them (`llvm.trap` the one `llvm.*` name), and the intrinsic census of the
 //! `bitcode-reader` audit reports every unknown name with row counts. [`UNDECODED_FEATURES`] names
 //! the undecoded families that belong to a typed feature not implemented yet (intersection function
 //! tables), so their calls are refused as that feature.
@@ -299,9 +300,10 @@ impl AirIntrinsic {
     }
 }
 
-/// The `air.*` families the decoder knows of but does not decode, each with the reason: their
-/// calls stay `Callee::UnknownIntrinsic`. This is the "listed" half of the census contract: every
-/// corpus name decodes or matches an entry here. Each entry is a name prefix.
+/// The `air.*` families, and the `llvm.*` names, the decoder knows of but does not decode, each
+/// with the reason: their calls stay `Callee::UnknownIntrinsic`. This is the "listed" half of the
+/// census contract: every corpus name decodes or matches an entry here. Each entry is a name
+/// prefix.
 pub const UNDECODED: &[(&str, &str)] = &[
     (
         "air.function_constant_predicate",
@@ -332,7 +334,13 @@ pub const UNDECODED: &[(&str, &str)] = &[
         "air.store.implicit_imageblock.mask.",
         MULTISAMPLE_IMAGEBLOCK,
     ),
+    // MSL's `__builtin_trap`: a call, then `unreachable`.
+    ("llvm.trap", TRAP),
 ];
+
+/// The reason `llvm.trap` is [`UNDECODED`].
+const TRAP: &str = "MSL and Metal's headers do not define a reached trap; a trap that survives \
+                    canonicalization is refused as an unknown intrinsic";
 
 /// The reason a multisample imageblock's operations are [`UNDECODED`].
 const MULTISAMPLE_IMAGEBLOCK: &str = "a multisample imageblock's sample count, colors, coverage \
@@ -466,7 +474,14 @@ pub fn classify(name: &[u8], sym: Sym, fn_ty: TypeId, types: &TypeTable) -> Opti
         match llvm::parse(rest, sym, types, fn_ty) {
             Ok(llvm::Parsed::Dropped(d)) => DeclClass::Drop(d),
             Ok(llvm::Parsed::Kept(op)) => match op.signature() {
-                Some(sig) if !sig.matches(types, fn_ty) => DeclClass::Mismatch,
+                Some(sig)
+                    if !sig.matches(types, fn_ty)
+                        && !op
+                            .legacy_signature()
+                            .is_some_and(|legacy| legacy.matches(types, fn_ty)) =>
+                {
+                    DeclClass::Mismatch
+                }
                 _ => DeclClass::Llvm(op),
             },
             Err(llvm::Fail::Unknown) => DeclClass::Unknown,
@@ -549,4 +564,68 @@ pub fn bind(
         DeclClass::Mismatch => Err(IntrinsicError::SignatureMismatch),
         DeclClass::Drop(_) | DeclClass::Unknown => Ok(Bound::Unknown),
     }
+}
+
+/// What upgrading a legacy memory intrinsic's call removed: the alignment it stated, and the
+/// operand position it held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyAlignment {
+    /// The alignment; `None` for an alignment of 0, which states none.
+    pub align: Option<crate::ir::Align>,
+    /// The position of the removed operand (3), whose attributes go with it.
+    pub removed: usize,
+    /// The pointer operands it applies to: the destination, and the source of a copy.
+    pub pointers: usize,
+}
+
+/// Why a legacy memory intrinsic's call is not upgraded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyAlignmentError {
+    /// The alignment is not a constant ([`IntrinsicError::ImmediateNotConstant`]).
+    Intrinsic(IntrinsicError),
+    /// The alignment is a constant that is not a power of two, or is above 2^32: a malformed
+    /// record, as an `align` attribute of that value is.
+    Malformed,
+}
+
+/// Upgrade a call of a memory intrinsic declared with an `i32` alignment before the volatile flag
+/// (`llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i32, i1)`) to the current form, as LLVM's reader
+/// upgrades it (`UpgradeIntrinsicCall`): the alignment operand is removed from `args` and returned,
+/// and the caller removes that position's attributes and sets the pointer operands' `align` to it
+/// (`setDestAlignment`, `setSourceAlignment`: replacing any the call states, and removing it for
+/// an alignment of 0). `Ok(None)` for any other call. An alignment that is not a constant is
+/// [`IntrinsicError::ImmediateNotConstant`], and a malformed one (not a power of two, or above
+/// 2^32), which LLVM's verifier refuses, is [`LegacyAlignmentError::Malformed`].
+pub(crate) fn upgrade_legacy_memory(
+    class: DeclClass,
+    args: &mut Vec<Value>,
+    consts: &ConstTable,
+) -> Result<Option<LegacyAlignment>, LegacyAlignmentError> {
+    let DeclClass::Llvm(op) = class else {
+        return Ok(None);
+    };
+    let Some(legacy) = op
+        .legacy_signature()
+        .filter(|legacy| legacy.params().len() == args.len())
+    else {
+        return Ok(None);
+    };
+    let removed = args.len().saturating_sub(2);
+    let bytes = Immediates::new(legacy, args, consts)
+        .get(removed)
+        .map_err(LegacyAlignmentError::Intrinsic)?;
+    let align = match bytes {
+        0 => None,
+        bytes => Some(crate::ir::Align::from_bytes(bytes).ok_or(LegacyAlignmentError::Malformed)?),
+    };
+    args.remove(removed);
+    let pointers = match op {
+        LlvmIntrinsic::Memset { .. } => 1,
+        _ => 2,
+    };
+    Ok(Some(LegacyAlignment {
+        align,
+        removed,
+        pointers,
+    }))
 }

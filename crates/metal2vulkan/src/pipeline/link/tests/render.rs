@@ -706,6 +706,13 @@ fn the_format_class_must_match_the_declared_type() {
             (Want::Refused, Err(Error::Unsupported(u))) => {
                 assert_eq!(u.feature, Feature::Lowering(LowerFamily::StageIo));
                 assert_eq!(u.needs, Needs::NotImplemented);
+                assert_eq!(
+                    u.cause,
+                    Some(crate::error::Cause::StageIo(
+                        crate::error::StageIoCause::AttributeClass
+                    )),
+                    "{format:?}"
+                );
             }
             (
                 Want::Invalid,
@@ -1779,6 +1786,18 @@ fn alpha_to_coverage_reads_a_four_component_float_output_at_attachment_0() {
             metal: MetalAnswer::EndsProcess,
         }))
     );
+    // Over an attachment 0 of an extended-range form, which a function writes as raw texels or
+    // codes, it is refused naming its own cause, apart from a read of the attachment's: before
+    // the outputs are looked at, so with no fragment function too.
+    for pf in [
+        PixelFormat::RGB10A82PXR10,
+        PixelFormat::BGRA10XR,
+        PixelFormat::BGR10XRSRGB,
+    ] {
+        let refused = Unsupported::format_use(crate::error::FormatCause::ExtendedRangeCoverage)
+            .at_attachment(Attachment::Color(0));
+        assert_eq!(coverage(&[(0, pf)], None), Err(refused.into()), "{pf:?}");
+    }
 }
 
 /// A raster sample count above 1 must be one the device's framebuffer sample counts list for

@@ -117,11 +117,10 @@
 //! a compressed format samples its decoded twin through an `R8G8B8A8_SRGB` view of the twin's
 //! codes (`bind::AstcDecode`, `bind::PvrtcDecode`, `bind::EtcDecode`), its own decode again.
 //!
-//! A device that cannot sample an 8-bit sRGB format holds a sampled texture of it as the format's
-//! UNORM twin (`metal::format::srgb_raw_twin`: `R8Unorm_sRGB` and
-//! `RG8Unorm_sRGB` on lavapipe, `RG8Unorm_sRGB` on ANV and NVIDIA among the committed profiles),
-//! whose views read the codes as `c / 255`. The translator builds no decode of a sampled texture
-//! held so.
+//! A device that cannot sample an 8-bit sRGB format (`R8Unorm_sRGB` and `RG8Unorm_sRGB` on
+//! lavapipe, `RG8Unorm_sRGB` on ANV and NVIDIA among the committed profiles) holds no sampled
+//! texture of it: the format's image is of its own Vulkan format, and its UNORM twin
+//! (`metal::format::srgb_raw_twin`) is only a storage view's format.
 //!
 //! **Depth formats**. A depth texture has no `half` result, and no linear filter is emulated on
 //! one, so its class is read by a read, plain gather or sample of one texel with a `float` result
@@ -596,13 +595,16 @@ fn heap_layout() -> &'static HeapLayout {
 /// texture under its cross-class variant, and a heap group's
 /// read of another class reads it in its own class ([`heap_numeric`]).
 pub fn crosses_classes(pf: PixelFormat) -> bool {
-    use crate::metal::format::{is_depth_stencil, sampled_type, ycbcr_format, ExtendedRange};
+    use crate::metal::format::{
+        extended_unorm, is_depth_stencil, sampled_type, ycbcr_format, ExtendedRange,
+    };
     use crate::pipeline::sym::SampledType;
     matches!(
         sampled_type(pf),
         Some(SampledType::Float | SampledType::Sint | SampledType::Uint)
     ) && !is_depth_stencil(pf)
         && ExtendedRange::of(pf).is_none()
+        && !extended_unorm(pf)
         && ycbcr_format(pf).is_none()
 }
 
@@ -881,16 +883,14 @@ mod tests {
         }
     }
 
-    /// The heap classes are few enough for a handle-table entry's class field, `OTHER` first; each
-    /// unswizzled format's index names its slot class with its border texels, and a swizzled
-    /// texture's names `OTHER`. An unswizzled texture of a form a heap reads names that form past
-    /// the base, an `OTHER` entry; a swizzled one `OTHER`'s. An integer color format names its
-    /// numeric marker; a format a read of another class does not take, its class past the own-only
-    /// base, so only a crossing float format's texture names an own class (below the extended
-    /// base).
+    /// The heap classes start with `OTHER`; each unswizzled format's index names its slot class
+    /// with its border texels, and a swizzled texture's names `OTHER`. An unswizzled texture of a
+    /// form a heap reads names that form past the base, an `OTHER` entry; a swizzled one
+    /// `OTHER`'s. An integer color format names its numeric marker; a format a read of another
+    /// class does not take, its class past the own-only base, so only a crossing float format's
+    /// texture names an own class (below the extended base).
     #[test]
     fn a_heap_texture_names_its_class_by_index() {
-        use crate::memory::handles::FLAG_TEXEL_CLASS;
         use crate::metal::format::ExtendedRange;
         let classes = &heap_layout().classes;
         let base = heap_layout().extended as usize;
@@ -905,12 +905,6 @@ mod tests {
             .all(|&c| c == TexelFormat::OTHER.0));
         assert_eq!(classes.get(own_only), Some(&TexelFormat::OTHER.0));
         assert!(classes[own_only..].windows(2).all(|w| w[0] < w[1]));
-        let field = FLAG_TEXEL_CLASS >> FLAG_TEXEL_CLASS.trailing_zeros();
-        assert!(
-            classes.len() <= field as usize + 1,
-            "{} classes",
-            classes.len()
-        );
         let swizzle = TextureSwizzleChannels::new(
             crate::metal::TextureSwizzle::Blue,
             crate::metal::TextureSwizzle::Green,

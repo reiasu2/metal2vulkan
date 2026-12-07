@@ -237,6 +237,11 @@ pub(crate) struct Work {
 pub(crate) struct WorkState {
     /// The queues with command buffers enqueued, committed, held or in flight.
     fifos: Vec<Fifo>,
+    /// The device's queues made, those dropped since the last was made left out: whose last
+    /// command buffers a lost device's fault report names (`crate::fault::recent`).
+    queues: Vec<Weak<QueueInner>>,
+    /// The queues made so far, which numbers the next.
+    queues_made: u64,
     /// The next command buffer's place in the commit order.
     next_seq: u64,
     /// The next FIFO entry's place in its queue's order.
@@ -810,6 +815,8 @@ impl Work {
         Work {
             state: Mutex::new(WorkState {
                 fifos: Vec::new(),
+                queues: Vec::new(),
+                queues_made: 0,
                 next_seq: 0,
                 next_place: 0,
                 progress: 0,
@@ -1756,6 +1763,24 @@ impl WorkState {
         self.loss.clone()
     }
 
+    /// A queue is made, of the number `make` takes, the next from 1: kept for the fault report,
+    /// and the queues dropped since the last was made let go.
+    pub(crate) fn queue_made(
+        &mut self,
+        make: impl FnOnce(u64) -> Arc<QueueInner>,
+    ) -> Arc<QueueInner> {
+        self.queues_made += 1;
+        let queue = make(self.queues_made);
+        self.queues.retain(|queue| queue.strong_count() > 0);
+        self.queues.push(Arc::downgrade(&queue));
+        queue
+    }
+
+    /// The device's live queues, in the order made.
+    pub(crate) fn queues(&self) -> impl Iterator<Item = Arc<QueueInner>> + '_ {
+        self.queues.iter().filter_map(Weak::upgrade)
+    }
+
     /// The next place in the commit order.
     pub(crate) fn seq(&mut self) -> u64 {
         self.next_seq += 1;
@@ -2420,11 +2445,19 @@ impl WorkState {
         // their ranges by writes submitted before, which its upload makes first
         // (`crate::capture`).
         let taken = self.changes.captured.take(&batch.leads);
-        for (_, copy_in) in &taken {
+        for (lead, copy_in) in &taken {
             copy_in.backs(&mut batch.backs);
             if let Some(coherence) = &core.coherence {
                 let flushes = batch.flushes.get_or_insert_with(Box::default);
                 flushes.copied.extend(copy_in.shared_ranges(coherence.atom));
+            }
+            // A taker with nothing for the GPU has the copy-in as its submission
+            // (`Gpu::copy_in_only`). It has one segment, so its group finished it.
+            let seq = batch.leads[*lead];
+            if let Some((_, pending, _)) = (batch.finished.iter_mut())
+                .find(|(_, pending, _)| pending.seq == seq && pending.gpu.is_empty())
+            {
+                pending.gpu.copy_in_only = true;
             }
         }
         // The copies back owed by writes submitted before it to the Managed buffers its segments

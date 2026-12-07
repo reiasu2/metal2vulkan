@@ -18,6 +18,14 @@
 //!   buffers, a texture and a heap, with read, read and sample, and read and write usage, a draw
 //!   plays, nothing refused or skipped. A skipped texture they name is a skipped call, alone or in
 //!   a list, and binds nothing: the draw after them plays.
+//! - A texture over a surface's planes that reads across them, whose make the recording's run
+//!   refused (its result 0), makes nothing and skips nothing: the draw after it plays.
+//! - A pipeline state the recording's run refused (its result 0) that the runtime makes is
+//!   dropped and counted by its selector: the draw after it plays.
+//! - An indirect command buffer the recording's run refused (its result 0) makes nothing and is
+//!   counted, and a nil in a residency list uses nothing: the draw after them plays.
+//! - A texture buffer the device makes is a skipped texture, counted by its cause: the draw
+//!   after it plays.
 //! - `setLineWidth:` plays: at width 1 a draw of lines after it plays; at width 2 a draw of
 //!   triangles plays and one of lines is the runtime's gap, skipped and counted, and the report
 //!   says the play is no verdict past it: its gap, frame and call.
@@ -36,6 +44,11 @@
 //!   dispatch plays, nothing refused or skipped.
 //! - A compute pipeline state the runtime answers with a typed gap is skipped and counted by the
 //!   gap, and a dispatch of it is skipped, and the play goes on.
+//! - A texture make the runtime answers with a typed gap (an `Unspecialized` texture) makes a
+//!   skipped object, counted by the gap, and a draw while it is bound is skipped; a make the
+//!   recording's run refused (result 0) is counted as refused there too where the runtime answers
+//!   a gap, and is dropped and counted by its pixel format where the runtime makes it. The play
+//!   goes on.
 //! - A compute pipeline state made in OpenCL mode (`openClMode`) plays as the runtime makes one:
 //!   its kernel, in the shape Apple's OpenCL compiler writes, reads the dispatch's global offset
 //!   from the first hidden buffer, its arguments passed by value 3 past their indices, and writes
@@ -103,7 +116,8 @@
 //!   backend's end quiesces it and drops every handle, and the gauges read zero.
 //! - A buffer's linear texture (the SPI `newLinearTextureWithDescriptor:offset:bytesPerRow:
 //!   bytesPerImage:`) of a 2D descriptor plays as the public texture over the buffer, and one of a
-//!   2D array, whose slices Metal lays out itself, is refused.
+//!   2D array, whose slices Metal lays out itself, as the runtime's typed gap of it: an ordinary
+//!   texture in its place, counted, or nothing where the recording's run refused it.
 //! - A no-copy buffer plays by its creator. A bytes-form one is made over host pages the player
 //!   imports: a texture over it is the runtime's counted copy (one copy of its 64 bytes, on the
 //!   imported side), a blit of the texture reads the stream's bytes, and the imports end with the
@@ -1829,6 +1843,28 @@ fn an_accumulate_pass_s_visibility_results_play_as_a_reset_pass_s() {
     assert_eq!(report.first_skip, None);
 }
 
+/// `--live-texture` of a format the runtime holds as its planes (`RGB8_420_2P`) holds a texture
+/// held as its planes, which the device counts live (`rt::Gauges::two_plane_textures`), so a play
+/// runs the contents it chooses beside one; a device whose limits hold no second-plane array
+/// refuses it as `Gap::YCbCrPlanes`. Ending the play drops it.
+#[test]
+fn a_live_two_plane_texture_counts_live_through_the_play() {
+    use metal2vulkan_runtime as rt;
+    let cache = ScratchCache::new().unwrap();
+    let device = rt_device(&cache);
+    let counters = device.counters();
+    let backend = NewRuntime::new(device, gpu::TEST_DEVICE).unwrap();
+    match backend.with_live_texture(rt::PixelFormat::RGB84202P) {
+        Ok(backend) => {
+            assert_eq!(counters.gauges().two_plane_textures, 1);
+            let ended = backend.end();
+            assert!(ended.zero, "{:?}", ended.gauges);
+        }
+        Err(rt::Error::Unsupported(rt::Gap::YCbCrPlanes { .. })) => {}
+        Err(error) => panic!("{error}"),
+    }
+}
+
 #[test]
 fn the_host_s_library_from_source_is_made_of_its_display_library() {
     let dir = ScratchDir::new("rt-replay-display").unwrap();
@@ -2065,6 +2101,11 @@ fn fragment_buffers_bound_through_a_range_fill_the_slots_from_its_location() {
 /// A texture the play skips (#16): RGB10A8_2P_XR10 over a surface of two planes (buffer #15's),
 /// which reads across them.
 fn across_planes(w: &mut StreamWriter<File>) -> std::io::Result<()> {
+    across_planes_as(w, 16)
+}
+
+/// [`across_planes`]'s make, its result `result` (0: the recording's run refused it).
+fn across_planes_as(w: &mut StreamWriter<File>, result: u64) -> std::io::Result<()> {
     let pages = [Value::Uint(4096), Value::Uint(0)];
     w.call("newBufferWithLength:options:", 1, 15, &pages, &[])?;
     let texture = uints(&[
@@ -2095,7 +2136,118 @@ fn across_planes(w: &mut StreamWriter<File>) -> std::io::Result<()> {
         ("facts".into(), facts),
     ]);
     let surface = "newTextureWithDescriptor:iosurface:plane:";
-    w.call(surface, 15, 16, &[texture, plane], &[])
+    w.call(surface, 15, result, &[texture, plane], &[])
+}
+
+/// A texture over a surface's planes that reads across them, whose make the recording's run
+/// refused (its result 0: the program got nil), makes nothing and skips nothing: the play goes
+/// on past it, and the draw after it plays.
+#[test]
+fn a_refused_texture_across_a_surface_s_planes_makes_nothing() {
+    let dir = ScratchDir::new("rt-replay-across-planes-refused").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let refused = |w: &mut StreamWriter<File>| across_planes_as(w, 0);
+    let path = range_draw(&dir, "colored_fragment", &green, refused, |w| {
+        vertices(w)?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, _) = play("across-planes-refused", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let executed = &report.total.executed;
+    assert_eq!(
+        executed["skipped_surfaces_across_planes"], 0,
+        "{executed:?}"
+    );
+    assert_eq!(executed["skipped_draws"], 0, "{executed:?}");
+}
+
+/// A pipeline state the recording's run refused (its result 0: the program got nil) that the
+/// runtime makes is dropped at once and counted by its selector: the play goes on, and the draw
+/// after it, of the state the recording made, plays.
+#[test]
+fn a_state_the_recording_refused_is_made_dropped_and_counted() {
+    let dir = ScratchDir::new("rt-replay-refused-state").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let refused = |w: &mut StreamWriter<File>| {
+        let pipeline = Value::Map(vec![
+            ("vertex".into(), Value::Object(4)),
+            ("fragment".into(), Value::Object(5)),
+            ("color0PixelFormat".into(), Value::Uint(70)),
+        ]);
+        w.call(
+            "newRenderPipelineStateWithDescriptor:error:",
+            1,
+            0,
+            &[pipeline],
+            &[],
+        )
+    };
+    let path = range_draw(&dir, "colored_fragment", &green, refused, |w| {
+        vertices(w)?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, lines) = play("refused-state", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let line = "made where the recording's run refused them, dropped \
+                newRenderPipelineStateWithDescriptor:error: 1, the first at frame 0, call ";
+    assert!(lines.iter().any(|l| l.starts_with(line)), "{lines:?}");
+    assert_eq!(report.total.executed["skipped_draws"], 0);
+}
+
+/// An indirect command buffer the recording's run refused (its result 0) makes nothing, counted,
+/// and the program's nil in a residency list uses nothing: the draw after them plays.
+#[test]
+fn a_refused_indirect_command_buffer_makes_nothing_and_its_nil_uses_nothing() {
+    let dir = ScratchDir::new("rt-replay-refused-icb").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let refused = |w: &mut StreamWriter<File>| {
+        let descriptor = uints(&[("commandTypes", 15), ("maxVertexBufferBindCount", 31)]);
+        let at = [descriptor, Value::Uint(64), Value::Uint(0)];
+        let made = "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
+        w.call(made, 1, 0, &at, &[])
+    };
+    let path = range_draw(&dir, "colored_fragment", &green, refused, |w| {
+        let uses = [Value::List(vec![Value::Nil]), Value::Uint(3)];
+        w.call("useResources:count:usage:", 13, 0, &uses, &[])?;
+        vertices(w)?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, lines) = play("refused-icb", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let line = "not made, as the recording's run refused them, \
+                newIndirectCommandBufferWithDescriptor:maxCommandCount:options: 1, the first at \
+                frame 0, call ";
+    assert!(lines.iter().any(|l| l.starts_with(line)), "{lines:?}");
+    let executed = &report.total.executed;
+    assert_eq!(executed["skipped_draws"], 0, "{executed:?}");
+}
+
+/// A texture buffer the device makes (`newTextureWithDescriptor:` of `MTLTextureTypeTextureBuffer`)
+/// is a skipped texture, counted by its cause, and the play goes on: the draw after it plays.
+#[test]
+fn a_device_s_texture_buffer_is_a_skipped_texture() {
+    let dir = ScratchDir::new("rt-replay-device-texture-buffer").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let made = |w: &mut StreamWriter<File>| {
+        let texture = uints(&[
+            ("textureType", 9),
+            ("pixelFormat", 70),
+            ("width", 4),
+            ("height", 1),
+            ("usage", 1),
+            ("storageMode", 0),
+        ]);
+        w.call("newTextureWithDescriptor:", 1, 16, &[texture], &[])
+    };
+    let path = range_draw(&dir, "colored_fragment", &green, made, |w| {
+        vertices(w)?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, lines) = play("device-texture-buffer", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let line = "skipped textures TextureBuffer of the device's own bytes 1, the first at frame 0";
+    assert!(lines.iter().any(|l| l.starts_with(line)), "{lines:?}");
+    assert_eq!(report.total.executed["skipped_draws"], 0);
 }
 
 /// A render encoder's residency declarations of a skipped object count it as a skipped call, as
@@ -2167,6 +2319,71 @@ fn a_skipped_texture_bound_to_the_vertex_stage_through_a_range_skips_draws_while
         "{executed:?}"
     );
     assert_eq!(executed["skipped_draws"], 1, "{executed:?}");
+}
+
+/// A texture make the runtime answers with a typed gap on every device, a texture of
+/// `MTLPixelFormatUnspecialized` (`Gap::TextureFormat`), makes a skipped object (#15), counted by
+/// the gap with its frame and call, and the play goes on: the draw while #15 is bound to fragment
+/// slot 0 is skipped, and the one after a nil takes it off covers the target green. The same make where the recording's run
+/// refused it too (result 0: the program got nil) skips nothing and is counted as refused there
+/// too; an ordinary texture's make the recording's run refused, which the runtime makes, is
+/// dropped at once and counted by its pixel format.
+#[test]
+fn a_texture_make_the_runtime_answers_with_a_gap_is_a_skipped_object_and_the_play_goes_on() {
+    let dir = ScratchDir::new("rt-replay-texture-gap").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let texture = |pixel_format| {
+        uints(&[
+            ("textureType", 2),
+            ("pixelFormat", pixel_format),
+            ("width", 4),
+            ("height", 4),
+            ("usage", 4),
+            ("storageMode", 2),
+        ])
+    };
+    let make = |w: &mut StreamWriter<File>| {
+        // MTLPixelFormatUnspecialized; MTLPixelFormatRGBA8Unorm.
+        let (unspecialized, plain) = (texture(263), texture(70));
+        let made = "newTextureWithDescriptor:";
+        w.call(made, 1, 15, std::slice::from_ref(&unspecialized), &[])?;
+        w.call(made, 1, 0, &[unspecialized], &[])?;
+        w.call(made, 1, 0, &[plain], &[])
+    };
+    let path = range_draw(&dir, "colored_fragment", &green, make, |w| {
+        vertices(w)?;
+        let bind = "setFragmentTexture:atIndex:";
+        w.call(bind, 13, 0, &[Value::Object(15), Value::Uint(0)], &[])?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])?;
+        w.call(bind, 13, 0, &[Value::Nil, Value::Uint(0)], &[])?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, lines) = play("texture-gap", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let executed = &report.total.executed;
+    for (counted, expected) in [
+        ("skipped_textures", 1),
+        ("textures_refused_as_recorded", 1),
+        ("textures_dropped_where_recorded_refused", 1),
+        ("skipped_draws", 1),
+    ] {
+        assert_eq!(executed[counted], expected, "{counted}: {executed:?}");
+    }
+    let gap =
+        "TextureFormat { pixel_format: Unspecialized, cause: Word } 1, the first at frame 0, call ";
+    let skipped = format!("skipped textures {gap}");
+    let refused = format!("textures refused as the recording's run refused them {gap}");
+    let dropped = "textures made where the recording's run refused them, dropped RGBA8Unorm 1, \
+                   the first at frame 0, call ";
+    for line in [skipped.as_str(), refused.as_str(), dropped] {
+        assert!(
+            lines.iter().any(|l| l.starts_with(line)),
+            "{line}: {lines:?}"
+        );
+    }
+    let sum = "textures made 1, skipped 1, refused as the recording's run refused 1, made where \
+               it refused them and dropped 1";
+    assert!(lines.iter().any(|l| l == sum), "{lines:?}");
 }
 
 /// `setFragmentTextures:withRange:` binds from the range's location: of a red texel's texture
@@ -4670,11 +4887,11 @@ fn a_command_buffer_naming_an_object_after_a_later_one_took_its_index_owes_it_no
 }
 
 #[test]
-fn a_linear_texture_over_a_buffer_plays_where_2d_and_is_refused_as_an_array() {
+fn a_linear_texture_over_a_buffer_plays_where_2d_and_as_a_substitute_where_an_array() {
     let dir = ScratchDir::new("rt-replay-linear").unwrap();
     // An RGBA8Unorm 4 by 4 texture of `fields`, shader-read, over Shared buffer #2's first 1 KiB,
-    // 256 bytes a row.
-    let linear = |fields: &[(&str, u64)]| {
+    // 256 bytes a row; the recording's run answered #4, or nil where `result` is 0.
+    let linear = |fields: &[(&str, u64)], result| {
         written(&dir, |w| {
             w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
             let made = [Value::Uint(4096), Value::Uint(0)];
@@ -4691,26 +4908,30 @@ fn a_linear_texture_over_a_buffer_plays_where_2d_and_is_refused_as_an_array() {
                 Value::Object(3),
                 Value::Uint(0),
                 Value::Uint(256),
-                Value::Uint(0),
+                Value::Uint(1024),
             ];
             let selector = "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:";
-            w.call(selector, 2, 4, &at, &[])
+            w.call(selector, 2, result, &at, &[])
         })
     };
-    let (report, _) = play("linear", &linear(&[("textureType", 2)]));
-    let executed = &report.total.executed;
-    assert_eq!(executed["skipped_objects"], 0, "{executed:?}");
-    let array = linear(&[("textureType", 3), ("arrayLength", 2)]);
-    let cache = ScratchCache::new().unwrap();
-    let mut backend = NewRuntime::new(rt_device(&cache), gpu::TEST_DEVICE).unwrap();
-    let mut reader = StreamReader::open(&[array], None).unwrap();
-    let (_, ended) = Player::new(&mut backend).play(&mut reader);
-    match ended {
-        Err(PlayError::Refused { why, .. }) => {
-            assert_eq!(why, "a linear texture of a type other than 2D");
-        }
-        other => panic!("a linear 2D array's refusal: {other:?}"),
-    }
+    let counts = |fields: &[(&str, u64)], result| {
+        let (report, _) = play("linear", &linear(fields, result));
+        let executed = &report.total.executed;
+        let counted = |key: &str| executed.get(key).copied().unwrap_or(0);
+        let keys = [
+            "skipped_objects",
+            "substituted_gap_textures",
+            "textures_refused_as_recorded",
+        ];
+        keys.map(counted)
+    };
+    assert_eq!(counts(&[("textureType", 2)], 4), [0, 0, 0]);
+    // A 2D array over a buffer is the runtime's typed gap, as it is of
+    // `newTextureWithDescriptor:offset:bytesPerRow:`: an ordinary texture in its place, or
+    // nothing where the recording's run refused it.
+    let array = [("textureType", 3), ("arrayLength", 2)];
+    assert_eq!(counts(&array, 4), [0, 1, 0]);
+    assert_eq!(counts(&array, 0), [0, 0, 1]);
 }
 
 /// A bytes-form no-copy buffer is an import: a texture over it, which a blit of the texture reads

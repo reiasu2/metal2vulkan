@@ -17,7 +17,6 @@ feature	DynamicCall	rare	function pointers and function tables
 feature	InlineAsm	none	inline assembly other than the empty asm("") decode drops, which MSL refuses to compile
 feature	Linking	rare	dynamic libraries and linked functions
 feature	SimdWidth	app	simdgroup functions on a device whose subgroups cannot run 32 wide for the use
-feature	LocalSize	app	a threadgroup size past a smaller device's limit
 feature	PartialThreadgroups	app	a dispatchThreads grid that is not whole threadgroups, of a kernel whose partial-threadgroups variant cannot be made
 feature	IrreducibleConvergent	rare	irreducible loops around barriers or simd operations
 feature	ComputeDerivativesWithSimd	rare	derivatives in a kernel
@@ -43,6 +42,7 @@ feature	ImplicitLodOutsideFragment	rare	implicit-LOD sampling outside fragment f
 feature	MinLodClamp	rare	min_lod_clamp on a device without shaderResourceMinLod
 feature	TexelOffset	app	texel offsets a device cannot apply
 feature	GatherExtended	rare	gathers with dynamic offsets or components
+feature	TwoPlaneBicubic	rare	bicubic samples of a texture of a two-plane format (YCBCR10_420_2P, RGB10A8_2P_XR10)
 feature	StorageImageMultisample	rare	writable multisampled textures
 feature	StorageTextureInVertexStage	rare	writable textures in vertex functions
 feature	CubeArray	rare	cube arrays on a device without imageCubeArray
@@ -51,7 +51,6 @@ feature	SamplerBorderColor	app	border colors a device cannot express
 feature	SamplerLodBias	app	constexpr samplers with an LOD bias
 feature	SamplerCompare	app	compare samplers a device cannot apply to the image
 feature	PixelSamplerCompare	none	Apple's compiler rejects it
-feature	TexelBuffer	app	texture buffers past a device's texel-buffer limits
 feature	RasterOrderGroups	rare	raster order groups
 feature	FramebufferFetch	system	programmable blending (framebuffer fetch); macOS 26.6.2's login reaches it (two WindowServer and RenderBox pipelines fetch RGB10A8_2P_XR10 attachments, the consumer's boots)
 feature	PrimitiveId	rare	primitive_id on a device without geometry or tessellation shaders, in an indexed draw or behind a mesh function
@@ -64,10 +63,10 @@ feature	Barycentrics	rare	barycentric coordinates
 feature	StencilExport	rare	stencil from the shader
 feature	SampleRateShading	rare	per-sample shading
 feature	PullModelInterpolation	rare	interpolant inputs read at the centroid, a sample or an offset
-feature	DivergentInterpolation	rare	an interpolant read at a sample or an offset in a branch, a loop or after a discard
+feature	DivergentInterpolation	rare	an interpolant read at a run-time offset in a branch, a loop or after a discard
 feature	PixelCoverageAtSampleRate	rare	coverage read at sample rate
 feature	InterfaceComponents	rare	too many varyings or attachments for a device
-feature	UnmatchedVarying	none	a Metal link error
+feature	UnmatchedVarying	rare	a varying read wider than written behind a vertex function compiled alone, or at another component count behind a mesh function, under agx.allow_mismatched_component_counts as 1 (seen in modules Apple's Metal shader converter wrote); otherwise a Metal link error, measured on the M3 Max (conformance case unmatched-varyings), whose Error::basis is MetalMeasured
 feature	VertexStepRate	app	instanced vertex layouts stepped at a rate above 1
 feature	VertexInputLayout	rare	vertex offsets or strides off their format's alignment, or past a device's limits
 feature	Tessellation	rare	tessellation
@@ -94,7 +93,6 @@ feature	AlphaToOne	rare	alphaToOneEnabled on a device without alphaToOne
 feature	StageStoresAndAtomics	app	stores or atomics in vertex or fragment functions on a device without the feature
 feature	FunctionConstantArgument	rare	a function-constant-removed argument read
 feature	SamplerBicubicFilter	system	bicubic filtering forms Metal does not establish, through a constexpr sampler of filter::bicubic (a runtime sampler of MTLSamplerMinMagFilterCubic filters as nearest)
-feature	GroupCount	rare	more threadgroups than a device dispatches, past the binder's split
 feature	IntersectionFunctionTable	rare	ray tracing (out of scope by ruling)
 feature	IndependentBlending	rare	per-attachment blending on a device without independentBlend
 feature	RasterSampleCount	app	a sample count a device lacks for the attachments

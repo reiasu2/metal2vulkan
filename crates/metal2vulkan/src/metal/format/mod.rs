@@ -36,10 +36,12 @@ pub(crate) mod extended_srgb;
 mod footprint;
 mod packed_codes;
 pub(crate) mod padded_srgb;
+mod planes;
 mod texel_words;
 mod word;
 pub use footprint::{footprint, Footprint};
 pub(crate) use packed_codes::packed_codes;
+pub use planes::{plane_formats, YCbCrMatrix, YCbCrRange};
 pub use texel_words::{
     required_storage_texel_buffer, texel_buffer_form, texel_buffer_read_write, texel_buffer_words,
     texel_words, word_format, FieldKind, TexelBufferForm, TexelField, TexelWords, WordLayout,
@@ -136,6 +138,21 @@ pub enum FormatEmulation {
     /// (`LoweringInputs::extended_range_colors`); admitted for those usages only (no filter, blend,
     /// or texel buffer).
     ExtendedRange,
+    /// `BGR10_XR` or `BGRA10_XR` ([`ExtendedRange`]'s bytes), held in the UNORM format of the
+    /// same bits: `A2R10G10B10_UNORM_PACK32`, its alpha read as one (Metal reads `BGR10_XR`'s
+    /// alpha as 1), and `R16G16B16A16_UNORM`, viewed with red and blue exchanged (its fields are
+    /// blue, green, red and alpha from the lowest). The sampled view reads each channel's field
+    /// over its maximum; under the identity domains a function's `float` sample, gather and read
+    /// of a sampled image maps that to Metal's value where the texture's word names one of these
+    /// formats (`lower::texture::extended_unorm`): exact for a texel read and gathered, the
+    /// device's filter of the codes for a sample. Copies and blits move the bytes unchanged. A
+    /// color attachment of either is the image itself, which a fragment function writes as the
+    /// codes Metal stores over their maximum, red and blue exchanged in `BGRA10_XR`'s
+    /// (`LoweringInputs::extended_unorm_colors`), and a pass clears and resolves as codes.
+    /// Admitted for sampling, whose filters and reductions the map keeps (it is increasing and
+    /// affine), and for rendering and blending; a device whose format query lacks the usage is
+    /// refused the texture.
+    ExtendedRangeUnorm,
     /// Apple's two-plane YCbCr formats this crate holds ([`ycbcr`]), which Metal makes only over
     /// an IOSurface's two planes and reads as RGB: held as texels of exactly Metal's values,
     /// which the consumer computes from the planes' bytes (Metal's conversion,
@@ -196,14 +213,13 @@ pub enum FormatEmulation {
     /// and a blend are not admitted.
     Bfloat,
     /// A compressed format the device has no format for, today an ASTC (LDR, `_sRGB` or `_HDR`),
-    /// a PVRTC, an ETC2 or an EAC one (or its `_sRGB` form), or a 4:2:2 one (`GBGR422`, `BGRG422`,
-    /// whose Vulkan formats reconstruct chroma by the implementation's rules): the texture's blocks
+    /// a PVRTC, an ETC2 or an EAC one (or its `_sRGB` form): the texture's blocks
     /// are held for copies alone, and its sampled views present a decoded twin, an image of Metal's
     /// decode of them ([`AstcDecode`](crate::bind::AstcDecode),
     /// [`PvrtcDecode`](crate::bind::PvrtcDecode), [`EtcDecode`](crate::bind::EtcDecode)), which
     /// the consumer decodes after each write. The candidate's format is the twin's view of compact
     /// texels, `R8G8B8A8_UNORM` (an `_sRGB` form's `R8G8B8A8_SRGB`), whose texels are 8-bit codes
-    /// of Metal's values (a PVRTC, ETC2, EAC or 4:2:2 format's own codes, an sRGB one's decoded by
+    /// of Metal's values (a PVRTC, ETC2 or EAC format's own codes, an sRGB one's decoded by
     /// the device through that view, `texel_format::srgb_coded`), an ASTC HDR format's
     /// half-precision values, Metal's exactly (`R16G16B16A16_SFLOAT`), or an EAC 11-bit
     /// format's 16-bit normalized codes nearest Metal's values (`R16_UNORM`, `R16_SNORM` and their
@@ -213,6 +229,16 @@ pub enum FormatEmulation {
     /// Admitted for sampling only: Metal's functions do not write a compressed texture, and no
     /// pass renders into one.
     Decoded,
+    /// A 4:2:2 format (`GBGR422`, `BGRG422`), whose Vulkan formats reconstruct chroma by the
+    /// implementation's rules behind a sampler Y′CbCr conversion: its bytes held in `R8G8_UNORM` at
+    /// the texture's full width, a texel's two bytes (its luma and one of its pair's chroma) in
+    /// each, which copies move unchanged. A function lowered for such a texture
+    /// (`LoweringInputs::chroma_pairs` at a slot, `LoweringInputs::chroma_handles` through a
+    /// handle) decodes them in its read, sample and gather of a `float` 2D sampled image as Metal
+    /// does (`lower::texture::chroma`), so the device's own reading of the view is never a result.
+    /// Admitted for sampling only: Metal's render pipelines refuse the format as a colour
+    /// attachment and its textures refuse a view, and a function's write of one is not built.
+    ChromaPairs,
     /// A format whose texture Metal makes and whose host copies and blits move its texels' bytes,
     /// but whose reads, writes and renders this crate does not model ([`copies_only`]): each
     /// texel's bytes held in the unsigned integer format of their size (`R16_UINT` or
@@ -255,6 +281,14 @@ impl FormatEmulation {
                     U::SampledImage | U::StorageImage | U::ColorAttachment
                 )
             }
+            FormatEmulation::ExtendedRangeUnorm => matches!(
+                usage,
+                U::SampledImage
+                    | U::SampledImageFilterLinear
+                    | U::SampledImageFilterMinmax
+                    | U::ColorAttachment
+                    | U::ColorAttachmentBlend
+            ),
             FormatEmulation::YCbCr => {
                 matches!(usage, U::SampledImage | U::SampledImageFilterLinear)
             }
@@ -279,6 +313,9 @@ impl FormatEmulation {
                 usage,
                 U::SampledImage | U::SampledImageFilterLinear | U::SampledImageFilterMinmax
             ),
+            FormatEmulation::ChromaPairs => {
+                matches!(usage, U::SampledImage | U::SampledImageFilterLinear)
+            }
             FormatEmulation::CopiesOnly => false,
             FormatEmulation::StencilInCombined
             | FormatEmulation::DepthInCombined
@@ -294,8 +331,10 @@ impl FormatEmulation {
 }
 
 /// One of Apple's extended-range pixel formats, as a texture slot bound in it reads and writes
-/// its raw texels. Metal's answers, measured on an Apple M3 Max (macOS 26.7) and an Apple M4 (macOS
-/// 27.0.1) alike, every code and channel:
+/// its raw texels. A texture of `BGR10_XR` or `BGRA10_XR` is not held so but as the UNORM codes
+/// of its bits ([`FormatEmulation::ExtendedRangeUnorm`]); their forms here are a texture buffer's
+/// words (`texel_words`). Metal's answers, measured on an Apple M3 Max (macOS
+/// 26.7) and an Apple M4 (macOS 27.0.1) alike, every code and channel:
 ///
 /// - **Codes.** A channel's 10-bit code `c` is the value `(c - 384) / 510` correctly rounded to
 ///   `f32`, `[-0.752941, 1.252941]`; an `_sRGB` format's color channel is that value through the
@@ -313,12 +352,14 @@ impl FormatEmulation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExtendedRange {
-    /// `BGR10_XR`, or `BGR10_XR_sRGB` where `srgb`: held as `R32_UINT`.
+    /// `BGR10_XR_sRGB` where `srgb`, held as `R32_UINT`; `BGR10_XR` (not `srgb`) as a texture
+    /// buffer's words and a color attachment's raw texels alone.
     Bgr10 {
         /// The `_sRGB` twin.
         srgb: bool,
     },
-    /// `BGRA10_XR`, or `BGRA10_XR_sRGB` where `srgb`: held as `R16G16B16A16_UINT`.
+    /// `BGRA10_XR_sRGB` where `srgb`, held as `R16G16B16A16_UINT`; `BGRA10_XR` (not `srgb`) as a
+    /// texture buffer's words and a color attachment's raw texels alone.
     Bgra10 {
         /// The `_sRGB` twin.
         srgb: bool,
@@ -385,14 +426,13 @@ pub enum ExtendedRange {
 }
 
 impl ExtendedRange {
-    /// The extended-range format `pf` is, if it is one held in one image.
+    /// The extended-range format `pf` is, if it is one held raw in one image: `None` for
+    /// `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10`, held as the UNORM codes of their bits
+    /// ([`FormatEmulation::ExtendedRangeUnorm`]).
     pub fn of(pf: PixelFormat) -> Option<ExtendedRange> {
         match pf {
-            PixelFormat::BGR10XR => Some(ExtendedRange::Bgr10 { srgb: false }),
             PixelFormat::BGR10XRSRGB => Some(ExtendedRange::Bgr10 { srgb: true }),
-            PixelFormat::BGRA10XR => Some(ExtendedRange::Bgra10 { srgb: false }),
             PixelFormat::BGRA10XRSRGB => Some(ExtendedRange::Bgra10 { srgb: true }),
-            PixelFormat::RGB10A82PXR10 => Some(ExtendedRange::Planes { srgb: false }),
             PixelFormat::RGB10A82PXR10SRGB => Some(ExtendedRange::Planes { srgb: true }),
             PixelFormat::R10UnormX6 => Some(ExtendedRange::R10X6),
             PixelFormat::RG10UnormX12 => Some(ExtendedRange::Rg10X12),
@@ -474,8 +514,8 @@ impl ExtendedRange {
     }
 
     /// Whether Metal's linear mip filter of the form's samples is built as a blend of two levels'
-    /// samples (`lower::sampler::extended`), measured on an Apple M3 Max: `BGR10_XR`'s and
-    /// `BGRA10_XR`'s, the padded forms' `R10Unorm_X6` and `RG10Unorm_X12`, and their `_sRGB`
+    /// samples (`lower::sampler::extended`), measured on an Apple M3 Max: `BGR10_XR_sRGB`'s and
+    /// `BGRA10_XR_sRGB`'s, the padded forms' `R10Unorm_X6` and `RG10Unorm_X12`, and their `_sRGB`
     /// twins'. A bfloat form's linear mip filter reads the one level its nearest mip filter reads,
     /// and a two-plane form's and `RGB10A2Unorm_sRGB`'s (not measured) are refused.
     pub(crate) fn blends_levels(self) -> bool {
@@ -494,10 +534,9 @@ impl ExtendedRange {
     /// class indices follow (`metal::texel_format::heap_extended_base`): a function decodes such a
     /// texture's raw texels, read through the heap's unsigned integer array. A heap holds no
     /// `_sRGB` form (their heap classes are not built) and no two-plane form, which is held in two
-    /// planes.
-    pub const HEAP_READ: [ExtendedRange; 7] = [
-        ExtendedRange::Bgr10 { srgb: false },
-        ExtendedRange::Bgra10 { srgb: false },
+    /// planes. A `BGR10_XR` or `BGRA10_XR` texture is an element of the heap's sampled float class
+    /// ([`FormatEmulation::ExtendedRangeUnorm`]).
+    pub const HEAP_READ: [ExtendedRange; 5] = [
         ExtendedRange::R10X6,
         ExtendedRange::Rg10X12,
         ExtendedRange::R16Bfloat,
@@ -1342,17 +1381,46 @@ fn make_repr(pf: PixelFormat) -> Repr {
             red_blue_twin(F::A2B10G10R10_UNORM_PACK32),
         ]),
         // Apple's extended-range formats: 10-bit codes `c` of the value `(c - 384) / 510`
-        // (sRGB-encoded in the `_sRGB` twins), which no Vulkan format has, held raw in the
-        // integer format of their bytes.
-        P::BGR10XR | P::BGR10XRSRGB => color(vec![combined(F::R32_UINT, E::ExtendedRange)]),
-        P::BGRA10XR | P::BGRA10XRSRGB => {
-            color(vec![combined(F::R16G16B16A16_UINT, E::ExtendedRange)])
-        }
-        // Two planes, the extended-range color word and an alpha byte, held side by side in one
-        // image.
-        P::RGB10A82PXR10 | P::RGB10A82PXR10SRGB => {
-            color(vec![combined(F::R32G32_UINT, E::ExtendedRange)])
-        }
+        // (sRGB-encoded in the `_sRGB` twins), which no Vulkan format has. The `_sRGB` twins are
+        // held raw in the integer format of their bytes.
+        // `BGR10_XR` and `BGRA10_XR` in the UNORM format of their bits, whose fields a function
+        // maps to Metal's values ([`FormatEmulation::ExtendedRangeUnorm`]).
+        P::BGR10XR => color(vec![Candidate {
+            format: F::A2R10G10B10_UNORM_PACK32,
+            components: vk::ComponentMapping {
+                r: S::IDENTITY,
+                g: S::IDENTITY,
+                b: S::IDENTITY,
+                a: S::ONE,
+            },
+            emulation: E::ExtendedRangeUnorm,
+        }]),
+        P::BGRA10XR => color(vec![Candidate {
+            format: F::R16G16B16A16_UNORM,
+            components: vk::ComponentMapping {
+                r: S::B,
+                g: S::G,
+                b: S::R,
+                a: S::A,
+            },
+            emulation: E::ExtendedRangeUnorm,
+        }]),
+        P::BGR10XRSRGB => color(vec![combined(F::R32_UINT, E::ExtendedRange)]),
+        P::BGRA10XRSRGB => color(vec![combined(F::R16G16B16A16_UINT, E::ExtendedRange)]),
+        // `RGB10A8_2P_XR10`'s color plane in the UNORM format of its words, `BGR10_XR`'s, and its
+        // alpha plane in an image of its own ([`second_plane`]); its `_sRGB` twin's two planes
+        // side by side in one image, raw.
+        P::RGB10A82PXR10 => color(vec![Candidate {
+            format: F::A2R10G10B10_UNORM_PACK32,
+            components: vk::ComponentMapping {
+                r: S::IDENTITY,
+                g: S::IDENTITY,
+                b: S::IDENTITY,
+                a: S::ONE,
+            },
+            emulation: E::ExtendedRangeUnorm,
+        }]),
+        P::RGB10A82PXR10SRGB => color(vec![combined(F::R32G32_UINT, E::ExtendedRange)]),
         // The padded 10-bit formats: each code in a 16-bit word's top bits, held raw in the
         // integer format of the words ([`ExtendedRange::R10X6`]).
         P::R10UnormX6 | P::R10UnormX6SRGB => color(vec![combined(F::R16_UINT, E::ExtendedRange)]),
@@ -1480,10 +1548,10 @@ fn make_repr(pf: PixelFormat) -> Repr {
         P::ASTC12x12HDR => decoded(F::ASTC_12X12_SFLOAT_BLOCK, F::R16G16B16A16_SFLOAT),
         // 4:2:2: `G8B8G8R8_422_UNORM`/`B8G8R8G8_422_UNORM` exist (core 1.1), but a view of them
         // needs a sampler Y′CbCr conversion (VUID-VkImageViewCreateInfo-format-06415), whose
-        // chroma reconstruction is the implementation's. The decoded twin's view
-        // (`FormatEmulation::Decoded`) holds Metal's texels instead.
+        // chroma reconstruction is the implementation's. The bytes are held as `R8G8_UNORM`
+        // texels, which a function decodes as Metal does (`FormatEmulation::ChromaPairs`).
         P::GBGR422 | P::BGRG422 => {
-            color(vec![combined(F::R8G8B8A8_UNORM, FormatEmulation::Decoded)])
+            color(vec![combined(F::R8G8_UNORM, FormatEmulation::ChromaPairs)])
         }
         two_plane_ycbcr!() => ycbcr_repr(pf),
         // Formats Metal makes no texture of from a descriptor alone; one over
@@ -1571,12 +1639,20 @@ pub fn vk_format(
         ));
     }
     let mut alternatives = Vec::new();
-    for c in candidates
-        .iter()
-        .filter(|c| usages.iter().all(|&u| c.emulation.admits(u)))
-    {
+    for c in candidates.iter().filter(|c| {
+        usages
+            .iter()
+            .all(|&u| c.emulation.admits(u) && planes_admit(pf, u))
+    }) {
+        // A format with a second plane that shaders sample, where the device's limits hold no
+        // second-plane array.
+        let sampled = usages.contains(&FormatUsage::SampledImage);
         let missing: Vec<Capability> = exposure_gap(c.format, profile)
             .into_iter()
+            .chain(
+                second_plane(pf)
+                    .and_then(|_| sampled.then(|| profile.second_plane_limit()).flatten()),
+            )
             .chain(
                 usages
                     .iter()
@@ -1603,6 +1679,14 @@ pub fn vk_format(
         return Err(Unsupported::not_implemented(Feature::Format).into());
     }
     Err(Unsupported::needs_any_of(Feature::Format, alternatives).into())
+}
+
+/// Whether a texture of `pf` serves `usage` as far as its second plane goes ([`second_plane`]): a
+/// format with one is sampled, rendered (its second plane a color attachment of its own,
+/// [`second_plane_attachments`]) and copied; a storage image's write of its second plane is not
+/// built, so that usage is not admitted. Every other format's usages are its candidates'.
+fn planes_admit(pf: PixelFormat, usage: FormatUsage) -> bool {
+    second_plane(pf).is_none() || usage != FormatUsage::StorageImage
 }
 
 /// What `profile` lacks to make an image view whose component mapping is `components`:
@@ -1658,10 +1742,10 @@ fn candidates(pf: PixelFormat) -> Result<(vk::ImageAspectFlags, &'static [Candid
 /// The UNORM format of an 8-bit sRGB format (`R8Unorm_sRGB`, `RG8Unorm_sRGB`, `RGBA8Unorm_sRGB`,
 /// `BGRA8Unorm_sRGB`, `RGBX8Unorm_sRGB`; a BC, PVRTC, ETC2 or EAC sRGB format's unorm form, the
 /// same blocks): the same channels and bits, its texels the sRGB format's codes read as `c / 255`.
-/// A device that cannot sample the sRGB format holds a sampled texture of it in this format
-/// (`texel_format::srgb_twin_on`), and a pipeline reads the codes through its view and decodes
-/// them by the MSL transfer through the device's `Pow`, having no sRGB view to decode them. `None`
-/// for any other format.
+/// It is the format of an 8-bit sRGB texture's storage view, as Vulkan stores no sRGB format
+/// through a storage image (`StorageImageClass::SrgbEncode`); the texture's image is of the sRGB
+/// format itself, so a device that does not sample that format holds no sampled texture of it.
+/// `None` for any other format.
 pub fn srgb_raw_twin(pf: PixelFormat) -> Option<PixelFormat> {
     use PixelFormat as P;
     Some(match pf {
@@ -1795,8 +1879,7 @@ pub fn integer_channels_word(pf: PixelFormat) -> u32 {
 ///
 /// `None` for a format of no measured family (compressed, YUV, stencil, integer and
 /// extended-range formats), whose bicubic sample Metal does not establish, and for a format of
-/// 8-bit sRGB codes, whose decode before the sum the identity domains do not establish (the
-/// binder's form of a texture held as its UNORM twin decodes the codes a UNORM view reads): a
+/// 8-bit sRGB codes, whose decode before the sum the identity domains do not establish: a
 /// consumer refuses a bicubic sample of such a texture.
 pub fn bicubic_texels_word(pf: PixelFormat, swizzle: TextureSwizzleChannels) -> Option<u32> {
     if crate::metal::texel_format::srgb_coded(pf) {
@@ -1857,6 +1940,125 @@ pub fn ycbcr(pf: PixelFormat) -> bool {
         repr(pf),
         Repr::Candidates(_, c) if c.first().is_some_and(|c| c.emulation == FormatEmulation::YCbCr)
     )
+}
+
+/// Whether `pf` is held as the UNORM codes of its bits
+/// ([`FormatEmulation::ExtendedRangeUnorm`]): `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10`'s
+/// color plane, Apple's extended-range formats that [`ExtendedRange::of`] does not name, whose
+/// storage elements and reads in another numeric class are refused as a raw-held form's are.
+pub(crate) fn extended_unorm(pf: PixelFormat) -> bool {
+    matches!(
+        repr(pf),
+        Repr::Candidates(_, c)
+            if c.first().is_some_and(|c| c.emulation == FormatEmulation::ExtendedRangeUnorm)
+    )
+}
+
+/// The second image a texture of `pf` holds, its second plane, and the component mapping of its
+/// views: for `RGB10A8_2P_XR10`, whose texels Metal holds in two planes, a color word as
+/// `BGR10_XR`'s (the texture's own image, [`FormatEmulation::ExtendedRangeUnorm`]) and an alpha
+/// byte read as `byte / 255`, an `R8_UNORM` image read with its byte in every lane. A function
+/// lowered for the texture reads the second plane through set 2's array
+/// (`pipeline::SECOND_PLANE_SET`), at the texture's index, where the device's limits hold it
+/// ([`DeviceProfile::second_planes`](crate::device::DeviceProfile::second_planes)); a pass
+/// renders it as a color attachment of its own ([`second_plane_attachments`]); a copy, a blit,
+/// `getBytes:` and `replaceRegion:` move the color words alone, as Metal's do. `None` for every
+/// other format.
+pub fn second_plane(pf: PixelFormat) -> Option<(vk::Format, vk::ComponentMapping)> {
+    use vk::ComponentSwizzle as S;
+    match pf {
+        PixelFormat::RGB10A82PXR10 => Some((
+            vk::Format::R8_UNORM,
+            vk::ComponentMapping {
+                r: S::R,
+                g: S::R,
+                b: S::R,
+                a: S::R,
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// How a channel of the image of `BGRA10_XR` (`sixteen`, its 16-bit fields) or `BGR10_XR`
+/// ([`extended_unorm`]) takes a code `c` as a value the device converts: `(c * scale + offset) /
+/// max`, its field's value (the code, or the code times 64 in a 16-bit field) a little up, over
+/// the field's maximum (65535 or 1023). Vulkan's conversion of a value whose field is not an
+/// integer may store either neighbour (`convertFloatToUint`), so the offset is chosen to store the
+/// code under each conversion a device makes of it: a quarter in a 16-bit field, which rounding to
+/// nearest and toward zero store as the code; 1/2000 of a code in a 10-bit field, which those two,
+/// a conversion through 16 bits that drops the low six (lavapipe's, measured: a quarter stores the
+/// next code above code 771 there) and `floor(x * 1024)` all store as the code, from `f32`
+/// arithmetic.
+pub(crate) fn extended_unorm_field(sixteen: bool) -> (f32, f32, f32) {
+    match sixteen {
+        true => (64.0, 65535.0, 0.25),
+        false => (1.0, 1023.0, 0.0005),
+    }
+}
+
+/// The clear value, in the image's channels, of a color attachment of `pf`, `BGR10_XR`,
+/// `BGRA10_XR` or `RGB10A8_2P_XR10`'s color plane (held as the UNORM codes of its bits), that Metal
+/// clears to the color `rgba` (red first): each channel's value rounded to `float`, then to `half`
+/// (nearest even), stored as the code a write of it stores ([`ExtendedRange::write_code`]; a NaN
+/// is code 384), as its field's value (a little above the code, over the field's maximum);
+/// `BGRA10_XR`'s red and blue exchanged, `BGR10_XR`'s alpha 1, `RGB10A8_2P_XR10`'s 0. Metal clears
+/// a plain private target of 16 by 16 in a pass with no draw from the `float` instead, which
+/// stores another code at a tie between codes and at a NaN (an Apple M3 Max, macOS 27.0.1): this is
+/// the route its smaller, `ShaderWrite` and drawn targets take. `None` for another format.
+pub fn extended_unorm_clear(pf: PixelFormat, rgba: [f64; 4]) -> Option<[f32; 4]> {
+    let sixteen = match pf {
+        PixelFormat::BGRA10XR => true,
+        PixelFormat::BGR10XR | PixelFormat::RGB10A82PXR10 => false,
+        _ => return None,
+    };
+    let (scale, max, offset) = extended_unorm_field(sixteen);
+    let codes = ExtendedRange::Bgra10 { srgb: false };
+    let fraction = |c: usize| {
+        let half = crate::float16::f16_bits_to_f32(crate::float16::f32_to_f16_bits(rgba[c] as f32));
+        let code = codes.write_code(half, c == 3).unwrap_or(384);
+        (code as f32 * scale + offset) * (1.0 / max)
+    };
+    Some(match (sixteen, pf) {
+        (true, _) => [fraction(2), fraction(1), fraction(0), fraction(3)],
+        // The color plane's two top bits are zeros, as Metal writes them
+        // (`lower::arith::extended_range::pack`); its alpha is the second plane's
+        // ([`second_plane_clear`]).
+        (false, PixelFormat::RGB10A82PXR10) => [fraction(0), fraction(1), fraction(2), 0.0],
+        (false, _) => [fraction(0), fraction(1), fraction(2), 1.0],
+    })
+}
+
+/// The clear value of the second plane ([`second_plane`]) of a color attachment of `pf` that
+/// Metal clears to the color `rgba` (red first): `RGB10A8_2P_XR10`'s alpha byte, the alpha rounded
+/// to `float`, then to `half` (nearest even), stored as the byte a write of it stores
+/// ([`ExtendedRange::write_code`]: clamped to `[0, 1]`, a NaN 0, `RoundHalfEven(a * 255)`), over
+/// 255, in every channel of its `R8_UNORM` image. `None` for a format without a second plane.
+pub fn second_plane_clear(pf: PixelFormat, rgba: [f64; 4]) -> Option<[f32; 4]> {
+    second_plane(pf)?;
+    let half = crate::float16::f16_bits_to_f32(crate::float16::f32_to_f16_bits(rgba[3] as f32));
+    let byte = (ExtendedRange::Planes { srgb: false })
+        .write_code(half, true)
+        .unwrap_or(0);
+    Some([byte as f32 / 255.0; 4])
+}
+
+/// Where the second planes ([`second_plane`]) of the color attachments of `formats` (by Metal
+/// index, `None` for an absent one) render: each such attachment's index and its second plane's
+/// Vulkan color attachment, in index order, the first past the last attachment of `formats`
+/// and each next one after it. A render pipeline's attachments (link's `GraphicsState`) and a
+/// render pass's take them alike from their formats alone, so that a pass renders through a
+/// pipeline whose formats are its own.
+pub fn second_plane_attachments(formats: &[Option<PixelFormat>]) -> Vec<(u32, u32)> {
+    let used = formats
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |i| i + 1) as u32;
+    (formats.iter().enumerate())
+        .filter(|(_, pf)| pf.is_some_and(|pf| second_plane(pf).is_some()))
+        .enumerate()
+        .map(|(k, (index, _))| (index as u32, used + k as u32))
+        .collect()
 }
 
 /// Whether Metal completes a function's writes to a texture of `pf` and stores nothing: the
@@ -2137,9 +2339,11 @@ pub(crate) enum WriteConversion {
 /// `half` first explains none of those legs: an `ABGR4Unorm` or `BGRA4Unorm` red of 0.0333404541
 /// stores 0, not 1. The only ties these five formats reach round the same to nearest even and away
 /// from zero, so this measurement does not separate the two; `A1BGR5Unorm`'s 1-bit alpha of 0.5,
-/// which stores 0, is what does. `RGB9E5Float` was measured only with equal
-/// channels: its conversion stays unmeasured. `ARGB8Unorm` converts as `RGBA8Unorm` and stores the
-/// codes rotated. `None` for a format that is no color attachment.
+/// which stores 0, is what does. `RGB9E5Float` takes no channel rule, its channels sharing one
+/// exponent: Metal's word is measured (`word`'s module docs), and an attachment the device renders
+/// itself stores the device's conversion of the output (`Unmeasured`), which truncates a `half`
+/// output Metal rounds (`PrecisionNote::DeviceColorConversion`). `ARGB8Unorm` converts as
+/// `RGBA8Unorm` and stores the codes rotated. `None` for a format that is no color attachment.
 pub(crate) fn write_conversion(pf: PixelFormat) -> Option<WriteConversion> {
     use ChannelWrite as C;
     use PixelFormat as P;
@@ -2154,7 +2358,7 @@ pub(crate) fn write_conversion(pf: PixelFormat) -> Option<WriteConversion> {
     let h = f(10, true);
     let hu = |bits| Some(C::HalfUnorm { bits });
     let srgb = Some(C::Srgb);
-    if ExtendedRange::of(pf).is_some() {
+    if ExtendedRange::of(pf).is_some() || extended_unorm(pf) {
         return Some(WriteConversion::Encoded);
     }
     // A two-plane YCbCr attachment a pass renders holds the function's floats
@@ -2204,6 +2408,28 @@ pub(crate) fn write_conversion(pf: PixelFormat) -> Option<WriteConversion> {
         }
     };
     Some(WriteConversion::Rules(rules))
+}
+
+/// Whether a color attachment of `pf` has a unorm, snorm or sRGB channel (a `Unorm`, `HalfUnorm`,
+/// `Snorm` or `Srgb` [`ChannelWrite`] rule of its color writes): one whose stored code a render
+/// pass's clear takes from the device's conversion of the clear colour's `float`, which Vulkan
+/// lets be either code nearest the value (`convertFloatToUint`, `convertFloatToInt`), and, for an
+/// sRGB channel, the device's own encoding. `false` for a float, integer, extended-range, YCbCr,
+/// depth or stencil format, and for one that is no color attachment.
+pub fn normalized_color(pf: PixelFormat) -> bool {
+    let normalized = |rule: &ChannelWrite| {
+        matches!(
+            rule,
+            ChannelWrite::Unorm { .. }
+                | ChannelWrite::HalfUnorm { .. }
+                | ChannelWrite::Snorm { .. }
+                | ChannelWrite::Srgb
+        )
+    };
+    matches!(
+        write_conversion(pf),
+        Some(WriteConversion::Rules(rules)) if rules.iter().flatten().any(normalized)
+    )
 }
 
 /// Whether an out-of-bounds `read` of a texture (or texture buffer) of `pf` reads alpha 1 rather
@@ -2432,6 +2658,47 @@ pub(crate) fn channels(pf: PixelFormat) -> Option<[bool; 4]> {
         _ => color_output_components(pf)?,
     };
     Some([color >= 1, color >= 2, color >= 3, alpha])
+}
+
+/// Whether a read of a colour texture of `pf` through `swizzle` reads what a read through each
+/// channel's own does, at every texel, past the texture's extent included: each channel takes
+/// itself, or, where `pf` lacks it, a source that reads the same constant there: `Zero` or a colour
+/// channel `pf` lacks for a red, green or blue it lacks (each reads 0), `One` for an alpha it lacks
+/// (each reads 1), as Metal reads each channel a format lacks at every texel (MSL 4.1 sections
+/// 2.9.1 and 6.13). For `R32Sint` that is red from red, green and blue each from `Zero`, green or
+/// blue, and alpha from `One` or alpha; for a format of four channels, the identity alone. `false`
+/// for any other swizzle of a format of no stated channels (a depth or stencil format, the
+/// placeholders).
+pub fn swizzle_reads_unchanged(pf: PixelFormat, swizzle: TextureSwizzleChannels) -> bool {
+    use crate::metal::TextureSwizzle as S;
+    if swizzle == TextureSwizzleChannels::DEFAULT {
+        return true;
+    }
+    let Some(present) = channels(pf) else {
+        return false;
+    };
+    // What a source reads: the channel it names where `pf` holds it, else the constant 0 (a colour
+    // channel it lacks, or `Zero`) or 1 (an alpha it lacks, or `One`).
+    let read = |source: S| {
+        let channel = match source {
+            S::Zero => return Err(0),
+            S::One => return Err(1),
+            S::Red => 0,
+            S::Green => 1,
+            S::Blue => 2,
+            S::Alpha => 3,
+        };
+        match (present[channel], channel) {
+            (true, _) => Ok(channel),
+            (false, 3) => Err(1),
+            (false, _) => Err(0),
+        }
+    };
+    let own = [S::Red, S::Green, S::Blue, S::Alpha];
+    let taken = [swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha];
+    own.into_iter()
+        .zip(taken)
+        .all(|(own, taken)| read(own) == read(taken))
 }
 
 /// The non-storage format usages a texture created with Metal `usage` needs: `ShaderRead` →
@@ -2690,10 +2957,11 @@ fn held_storage_choice(
     // into: Metal drops a write-only slot's writes to a 4:2:0 or 4:2:2 format
     // ([`writes_dropped`]); the 4:4:4 formats' writes, which Metal stores into both planes, and a
     // slot that reads and writes any of them, are not modelled.
-    // Nor does a function write a texture held for copies alone ([`copies_only`]).
+    // Nor does a function write a texture held for copies alone ([`copies_only`]), nor one held as
+    // the UNORM codes of an extended-range format's bits, whose writes are not built.
     if matches!(
         candidates[0].emulation,
-        FormatEmulation::YCbCr | FormatEmulation::CopiesOnly
+        FormatEmulation::YCbCr | FormatEmulation::CopiesOnly | FormatEmulation::ExtendedRangeUnorm
     ) {
         return Err(Unsupported::not_implemented(Feature::Format).into());
     }
@@ -2810,18 +3078,6 @@ pub fn storage_view_formats(pf: PixelFormat, profile: &DeviceProfile) -> Vec<vk:
         }
     }
     formats
-}
-
-/// Whether a storage view of a texture of `pf` may be an RGBA-order twin, red and blue exchanged
-/// in the shader ([`storage_choice`]'s `SwizzleBgra` and `SrgbEncodeBgra`): the blue-first
-/// `BGRA8Unorm`, `BGRA8Unorm_sRGB` and `BGR10A2Unorm`, on every device. A heap texture's
-/// handle-table entry carries it (`memory::handles::FLAG_RED_BLUE`), which tells such a member
-/// from the red-first format of the same texel class.
-pub(crate) fn red_blue_exchanged(pf: PixelFormat) -> bool {
-    matches!(
-        pf,
-        PixelFormat::BGRA8Unorm | PixelFormat::BGRA8UnormSRGB | PixelFormat::BGR10A2Unorm
-    )
 }
 
 /// The SPIR-V `Image Format` a storage image of Vulkan format `format` is declared with (Vulkan

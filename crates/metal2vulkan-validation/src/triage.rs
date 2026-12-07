@@ -14,7 +14,7 @@ use std::path::Path;
 /// bumps it says what changed; this comment keeps no history.
 macro_rules! analyzer_version {
     () => {
-        "structural-triage-v86"
+        "structural-triage-v87"
     };
 }
 
@@ -1964,6 +1964,11 @@ entry:
                  reads no depth",
             ),
             (
+                "src/executor_contract/bicubic_texels.rs",
+                "the case checker's bicubic rule over the formats a case binds; classification \
+                 reads no case literal",
+            ),
+            (
                 "src/executor_contract/render_target_array.rs",
                 "the executors' render target array length; classification draws no pass",
             ),
@@ -2301,7 +2306,8 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
     /// An object or mesh row is described by its draw: its stage, its payload, and the stages a row
     /// of it needs that nothing supplies, as the requirement it carries says (the object function
     /// draws with the generated launch observer of its payload, the mesh function with a generated
-    /// object function that writes its payload); any other row has no mesh draw.
+    /// object function that writes its payload); any other row has no mesh draw. Both executors
+    /// draw a mesh render pipeline, so a row whose draw needs no stage carries no requirement.
     #[test]
     fn a_mesh_row_is_described_by_the_stages_it_needs() {
         use crate::case::Stage;
@@ -2313,10 +2319,11 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
                 .contains(&ToolingRequirement::MeshCompanion);
             let draw = classified.mesh_draw.expect("a mesh draw");
             assert_eq!(unresolved, !draw.missing.is_empty(), "{entry}");
-            // The engine's candidate draws no mesh render pipeline.
             assert!(
-                (classified.tooling_requirements).contains(&ToolingRequirement::MeshRenderPipeline),
-                "{entry}"
+                (classified.tooling_requirements.iter())
+                    .all(|requirement| *requirement == ToolingRequirement::MeshCompanion),
+                "{entry}: {:?}",
+                classified.tooling_requirements
             );
             draw
         };
@@ -2349,7 +2356,30 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
         );
         let fragment = classify(&entry_of("engine/mesh_draws.ll", "mesh_draws_fragment")).unwrap();
         assert_eq!(fragment.mesh_draw, None);
-        assert!(!(fragment.tooling_requirements).contains(&ToolingRequirement::MeshRenderPipeline));
+    }
+
+    /// An object row whose function declares `[[threadgroup(n)]]` arguments carries the
+    /// runtime's limit alone (`mesh_threadgroup_memory`), which closes it: the runtime refuses its
+    /// state at its creation, and its draw needs no stage.
+    #[test]
+    fn an_object_row_with_threadgroup_memory_is_the_runtime_s_limit() {
+        for (module, entry) in [
+            ("engine/mesh_object_memory.ll", "mesh_object_memory_sums"),
+            (
+                "engine/icb_object_threadgroup.ll",
+                "icb_object_threadgroup_object",
+            ),
+        ] {
+            let classified = classify(&entry_of(module, entry)).unwrap();
+            assert_eq!(
+                classified.tooling_requirements,
+                [ToolingRequirement::MeshThreadgroupMemory],
+                "{entry}"
+            );
+            assert!(!ToolingRequirement::MeshThreadgroupMemory.blocks_closure());
+            let draw = classified.mesh_draw.expect("a mesh draw");
+            assert!(draw.missing.is_empty(), "{entry}: {:?}", draw.missing);
+        }
     }
 
     /// A vertex function whose only effect is the indexed draw it encodes is observed by executing
@@ -2378,7 +2408,7 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
     /// A mesh function that sets no vertex or primitive and writes nothing (an empty body, or a
     /// primitive count alone, constant or read from its payload) has no effect a stage observes:
     /// its row draws with rasterization off and an empty observation, needs no stage, and carries
-    /// only the requirement every mesh row carries (`mesh_render_pipeline`).
+    /// no requirement: both executors draw it.
     #[test]
     fn an_effect_free_mesh_row_needs_no_stage() {
         for (module, entry) in [
@@ -2401,11 +2431,7 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
             ),
         ] {
             let classified = classify(&entry_of(module, entry)).unwrap();
-            assert_eq!(
-                classified.tooling_requirements,
-                [ToolingRequirement::MeshRenderPipeline],
-                "{entry}"
-            );
+            assert_eq!(classified.tooling_requirements, [], "{entry}");
             let draw = classified.mesh_draw.expect("a mesh draw");
             assert!(draw.missing.is_empty(), "{entry}: {:?}", draw.missing);
         }

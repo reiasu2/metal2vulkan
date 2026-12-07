@@ -1,6 +1,5 @@
 use super::*;
 
-use crate::device::DevicePolicy;
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::testing::{
     compile, compile_with, engine_dir, link_standalone, llvm_assemble, llvm_assemble_text, profile,
@@ -24,7 +23,7 @@ fn assembled(result: Result<Vec<u8>, AssembleError>) -> Option<Vec<u8>> {
 }
 
 fn translated(bitcode: &[u8], name: &str) -> (Vec<u32>, u32, Option<u32>, u32) {
-    let profile = profile("runtime-floor", DevicePolicy::default()).unwrap();
+    let profile = profile("runtime-floor").unwrap();
     let artifact = compile(bitcode, name, &profile).unwrap();
     let mut address = None;
     let mut bounds = None;
@@ -171,7 +170,7 @@ fn dynamic_vertex_reads_both_table_fields_and_preserves_its_tail_fold() {
     };
     let (words, address, bounds, fragment_base) = translated(&bitcode, "cof_device");
     let bounds = Some(bounds.expect("dynamic buffer access needs bounds"));
-    let profile = profile("runtime-floor", DevicePolicy::default()).unwrap();
+    let profile = profile("runtime-floor").unwrap();
     let mut inputs = LoweringInputs::new();
     inputs.push_base = fragment_base;
     let fragment = compile_with(&bitcode, "cof_flat", &profile, &inputs).unwrap();

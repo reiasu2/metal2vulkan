@@ -76,7 +76,13 @@ pub(crate) enum Free {
         backing: Backing,
     },
     /// A dropped texture view's image views; the textures gauge falls with them.
-    Views([Option<vk::ImageView>; 2]),
+    Views([Option<vk::ImageView>; 3]),
+    /// A render pass object no pipeline or command buffer holds any longer
+    /// (`crate::render_pass`); the render passes gauge falls with it.
+    RenderPass(vk::RenderPass),
+    /// A pass's framebuffer, once its command buffer retired (`crate::render_pass`); the
+    /// framebuffers gauge falls with it.
+    Framebuffer(vk::Framebuffer),
     /// A dropped image's shadow (`crate::shadow`), its image and memory of `bytes`, freed as a
     /// texture's are; the shadow gauges fall with it.
     Shadow {
@@ -86,6 +92,9 @@ pub(crate) enum Free {
     },
     /// A dropped texture's view of its image's shadow.
     ShadowView(vk::ImageView),
+    /// A dropped texture's view of its alpha plane over a surface, its element of set 2
+    /// (`crate::texture`'s `Planes`).
+    PlaneView(vk::ImageView),
     /// A released texture's run of set 1's level elements, by its first element
     /// (`Arrays::vacate_levels`).
     LevelElements(u32),
@@ -198,7 +207,7 @@ impl Reaper {
 /// # Safety
 ///
 /// The image bound to it is destroyed.
-unsafe fn free_backing(core: &Core, backing: Backing) {
+pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
     match backing {
         Backing::Own(memory, bytes, spilled) => {
             let loose = Loose::Texture {
@@ -262,13 +271,25 @@ pub(crate) fn free(core: &Core, object: Free) {
         }
         Free::Views(views) => {
             // SAFETY: no pending work uses them: every command buffer that used the view held it
-            // until it retired, and its elements of set 1 are null.
+            // until it retired, and its elements of sets 1 and 2 are null.
             unsafe {
                 for view in views.into_iter().flatten() {
                     device.destroy_image_view(view, None);
                 }
             }
             core.counters.fall(Gauge::Textures);
+        }
+        Free::RenderPass(pass) => {
+            // SAFETY: no pipeline made against it and no pending command buffer that began it is
+            // left: each held it until it went, and a pipeline's free comes before it.
+            unsafe { device.destroy_render_pass(pass, None) };
+            core.counters.fall(Gauge::RenderPasses);
+        }
+        Free::Framebuffer(framebuffer) => {
+            // SAFETY: no pending command buffer that began a pass through it is left: each held
+            // it until it retired.
+            unsafe { device.destroy_framebuffer(framebuffer, None) };
+            core.counters.fall(Gauge::Framebuffers);
         }
         Free::Shadow {
             image,
@@ -288,6 +309,9 @@ pub(crate) fn free(core: &Core, object: Free) {
         // SAFETY: no pending work uses it: every command buffer that read through it held its
         // texture until it retired, and its element of set 1 is null or another texture's.
         Free::ShadowView(view) => unsafe { device.destroy_image_view(view, None) },
+        // SAFETY: no pending work uses it: every command buffer that read through it held its
+        // texture until it retired, and its element of set 2 is null or another texture's.
+        Free::PlaneView(view) => unsafe { device.destroy_image_view(view, None) },
         // SAFETY: no pending work reads the run: every command buffer that bound the texture held
         // it until it retired, and no resource ID reaches the run.
         Free::LevelElements(first) => unsafe {

@@ -1,7 +1,7 @@
 //! Linking tests over IR built with the typed test builder: a kernel calls visible functions
 //! through reference stubs, and linked modules define them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::*;
 use crate::abi::{
@@ -144,6 +144,7 @@ fn caller(dead: bool) -> (Module, AirAbi) {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }];
     abi.visible_function_refs = vec![reference(stub, "f")];
     (module, abi)
@@ -216,6 +217,7 @@ fn callee(name: &str, calls: &[&str]) -> LinkedModule {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     );
     let mut v = f.bin(BinOp::Add, x3, word);
@@ -255,7 +257,6 @@ fn request() -> SpecRequest {
     SpecRequest {
         call_stack_depth: 1,
         open_cl_mode: false,
-        open_cl_lines: BTreeSet::new(),
         entry: "k".into(),
         constants: BTreeMap::new(),
     }
@@ -550,6 +551,7 @@ fn constant_callee() -> LinkedCode {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         )
     };
@@ -1311,6 +1313,7 @@ fn a_difference_no_adapter_passes_is_not_implemented() {
                             volatile: false,
                             atomic: None,
                             range: None,
+                            speculative: false,
                         },
                     ))
                 },

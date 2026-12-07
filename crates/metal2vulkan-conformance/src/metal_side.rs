@@ -1933,7 +1933,7 @@ fn read_mesh_descriptor(
     let mesh: Option<Retained<ProtocolObject<dyn MTLFunction>>> = descriptor.meshFunction();
     let fragment: Option<Retained<ProtocolObject<dyn MTLFunction>>> = descriptor.fragmentFunction();
     MeshDescriptorFacts {
-        label: descriptor.label().map(|label| label.to_string()),
+        label: Ok(descriptor.label().map(|label| label.to_string())),
         object_function: object.map(|held| held.name().to_string()),
         mesh_function: mesh.map(|held| held.name().to_string()),
         fragment_function: fragment.map(|held| held.name().to_string()),
@@ -1945,7 +1945,7 @@ fn read_mesh_descriptor(
         depth_attachment_pixel_format: descriptor.depthAttachmentPixelFormat().0 as u32,
         stencil_attachment_pixel_format: descriptor.stencilAttachmentPixelFormat().0 as u32,
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
-        binary_archives: archives.map_or(0, |held| held.len() as u64),
+        binary_archives: Ok(archives.map_or(0, |held| held.len() as u64)),
         limits: read_mesh_limits(descriptor),
         supplied: supplied.then(|| read_mesh_supplied(descriptor)),
     }
@@ -3893,7 +3893,7 @@ impl Side for MetalSide {
                 state.requiredThreadsPerObjectThreadgroup(),
             ),
             required_threads_per_mesh_threadgroup: axes(state.requiredThreadsPerMeshThreadgroup()),
-            max_total_threads_per_threadgroup: state.maxTotalThreadsPerThreadgroup() as u64,
+            max_total_threads_per_threadgroup: Ok(state.maxTotalThreadsPerThreadgroup() as u64),
         }))
     }
 
@@ -6755,6 +6755,10 @@ impl Side for MetalSide {
     /// A texture over one plane of a real IOSurface laid out as the case says its stand-in buffer
     /// is (`newTextureWithDescriptor:iosurface:plane:`), or over the buffer itself.
     ///
+    /// A case's stated matrix other than BT.601 is attached to the surface as its
+    /// `IOSurfaceYCbCrMatrix` ([`crate::metal_surface::Surface::attach_matrix`]); BT.601 is a
+    /// surface with none, as Metal reads one. The range is the surface's OSType's alone.
+    ///
     /// The surface is the only way Metal makes a texture of a two-plane YCbCr format at all: the
     /// descriptor alone answers nil for every one of the 69, which is what
     /// `ycbcr-two-plane-format-descriptors` records. So this is where the buffer the case states
@@ -6811,6 +6815,17 @@ impl Side for MetalSide {
                     surface
                         .fill(&bytes)
                         .map_err(|why| Failure::named("SurfaceNotFilled", why))?;
+                    // The matrix the case states, on the surface, where Metal reads it as it makes
+                    // the texture; the range is the surface's OSType's.
+                    if let Some((_, matrix)) = over.conversion {
+                        let value = crate::metal_surface::matrix_value(matrix)
+                            .map_err(|why| Failure::named("NoSuchMatrix", why))?;
+                        if let Some(value) = value {
+                            surface
+                                .attach_matrix(value)
+                                .map_err(|why| Failure::named("MatrixNotAttached", why))?;
+                        }
+                    }
                     let device: &ProtocolObject<dyn MTLDevice> = &self.device;
                     let descriptor: &MTLTextureDescriptor = &descriptor;
                     let plane = over.plane as usize;

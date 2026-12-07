@@ -29,7 +29,7 @@ The runtime opens the Vulkan loader when it makes a device (or takes the consume
 From the command line, see the [README](../README.md#command-line). From Rust, [API.md](API.md)
 walks the flow in the order a consumer meets it:
 
-1. [A device](API.md#1-a-device): describe the Vulkan device as created and choose a policy.
+1. [A device](API.md#1-a-device): describe the Vulkan device as created.
 2. [A library](API.md#2-a-library): parse a metallib or AIR bitcode.
 3. [A compute pipeline](API.md#3-a-compute-pipeline) or
    [a render pipeline](API.md#4-a-render-pipeline), under a `Budget`.
@@ -117,13 +117,14 @@ down, or a hard memory ceiling must hold, compile in a child process:
 
 1. Spawn one worker per compile in its own process group, with the input in a file and the result
    written to a file. Send the library bytes, the entry and descriptor, and the device description
-   and policy (with feature `serde` they serialize; equal description and policy give the same
-   profile fingerprint and keys).
+   (with feature `serde` it serializes; equal descriptions give the same profile fingerprint and
+   keys).
 2. In the child, install a counting global allocator that refuses allocations above a budget, build
    the `Device`, and compile with the same `Budget`.
-3. In the parent, poll the deadline, cancellation and the process group's resident memory. On a
-   breach, kill the whole group and remove its scratch files. A result that arrives late is a
-   timeout.
+3. In the parent, poll the deadline, cancellation and the process group's memory: each member's
+   resident memory and what the system compressed or swapped out of it, which leaves the resident
+   set under memory pressure. On a breach, kill the whole group and remove its scratch files. A
+   result that arrives late is a timeout.
 4. Load the result with `PipelineArtifact::from_bytes` against the parent's own `Device`, and check
    that its key is the one the parent computed (`Device::compute_pipeline_key`,
    `render_pipeline_key`).

@@ -5,22 +5,52 @@
 //! (0.25, 0.25):
 //! - past the function's first block (in a branch on the pixel's column), at a sample or at an
 //!   offset, and after a `discard_fragment` in the first block: the state is refused on every
-//!   device, `Unsupported(DivergentInterpolation)`, a typed gap of its own;
-//! - the same reads in the first block: the state is made and draws the colour, which is every
-//!   read's value.
+//!   device, `Unsupported(DivergentInterpolation)`, a typed gap of its own, as RADV's reads there
+//!   are not the input's (`Feature::DivergentInterpolation`); where a device makes it, it draws
+//!   what the function returns where it keeps its fragments;
+//! - the same reads in the first block, and before a discard: the state is made and draws the
+//!   colour.
 //!
 //! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::tests::command::on_device::each_device;
     use crate::tests::draw::on_device::{
-        descriptor, examples, pass, read, run, state, target, texels, vertices, Buffers, BLACK,
-        GREEN,
+        descriptor, examples, pass, read, run, target, texels, vertices, Buffers, BLACK, GREEN,
     };
-    use crate::{Error, Library, PixelFormat, PrimitiveType, StageSource, TextureUsage};
+    use crate::{
+        Device, Error, Library, PixelFormat, PrimitiveType, RenderPipelineDescriptor,
+        RenderPipelineState, StageSource, TextureUsage,
+    };
     use metal2vulkan::error::{Feature, Needs};
     use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+
+    /// The state of `d` on `device`, its main pipelines finished, or None where it is refused as
+    /// `Unsupported(DivergentInterpolation)`, `NotImplemented`, the typed gap of a read at a sample
+    /// or an offset where some of the quad may have left. Any other refusal fails `name`.
+    pub(crate) fn made(
+        name: &str,
+        device: &Device,
+        d: &RenderPipelineDescriptor,
+    ) -> Option<RenderPipelineState> {
+        match device.new_render_pipeline_state(d, crate::tests::no_constexpr_samplers) {
+            Ok(state) => {
+                (state.finish_pipeline())
+                    .unwrap_or_else(|error| panic!("{name}: finished: {error}"));
+                Some(state)
+            }
+            Err(Error::Translation {
+                error: metal2vulkan::error::Error::Unsupported(u),
+                ..
+            }) if u.feature == Feature::DivergentInterpolation
+                && u.needs == Needs::NotImplemented =>
+            {
+                None
+            }
+            Err(error) => panic!("{name}: {error}"),
+        }
+    }
 
     /// The fragment functions' module but their bodies (`BODIES`).
     const TEMPLATE: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
@@ -150,7 +180,8 @@ keep:
 
     /// A read at a sample or an offset past the first block, or after a discard in it, is one
     /// typed gap on every device; the same reads in the first block, and before a discard, draw
-    /// the colour.
+    /// the colour. A state a device makes of a refused shape draws what the function returns where
+    /// it keeps its fragments, and is named.
     #[test]
     fn every_device_refuses_interpolation_where_the_quad_may_have_left() {
         let (Some(examples), Some(fragments)) = (examples(), fragments()) else {
@@ -164,21 +195,20 @@ keep:
             d
         };
         each_device("divergent_interpolation", |name, _, device| {
-            for function in ["sample_in_branch", "offset_in_branch", "after_discard"] {
-                match device
-                    .new_render_pipeline_state(&with(function), crate::tests::no_constexpr_samplers)
-                {
-                    Err(Error::Translation {
-                        error: metal2vulkan::error::Error::Unsupported(u),
-                        ..
-                    }) if u.feature == Feature::DivergentInterpolation
-                        && u.needs == Needs::NotImplemented => {}
-                    Err(error) => panic!("{name}: {function}: {error}"),
-                    Ok(_) => panic!("{name}: {function} was made"),
-                }
-            }
-            for function in ["first_block", "discard_after_reads"] {
-                let state = state(&format!("{name}: {function}"), &device, &with(function));
+            let mut refused = Vec::new();
+            for (function, divergent) in [
+                ("first_block", false),
+                ("sample_in_branch", true),
+                ("offset_in_branch", true),
+                ("after_discard", true),
+                ("discard_after_reads", false),
+            ] {
+                let what = format!("{name}: {function}");
+                let Some(state) = made(&what, &device, &with(function)) else {
+                    assert!(divergent, "{what}: refused");
+                    refused.push(function);
+                    continue;
+                };
                 let mut buffers = Buffers::new(&device);
                 let (positions, colors) = vertices(&device, &mut buffers);
                 let color = target(
@@ -198,14 +228,17 @@ keep:
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
                 run(name, &command_buffer);
-                let want = texels(|_, y| match y {
-                    0..4 => GREEN,
+                let want = texels(|_, y| match (function, y) {
+                    ("after_discard", _) => BLACK,
+                    (_, 0..4) => GREEN,
                     _ => BLACK,
                 });
-                assert_eq!(read(&color, 4), want, "{name}: {function}: the texels");
+                assert_eq!(read(&color, 4), want, "{what}: the texels");
             }
             println!(
-                "{name}: three reads where the quad may have left refused, two in the first block drawn"
+                "{name}: {} refused, Unsupported(DivergentInterpolation): {}",
+                refused.len(),
+                refused.join(", ")
             );
         });
     }

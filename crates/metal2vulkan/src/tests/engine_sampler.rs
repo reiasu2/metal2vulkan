@@ -117,6 +117,8 @@ fn count(a: &FunctionArtifact, op: u16) -> usize {
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_IMAGE_GATHER: u16 = 96;
+const OP_PHI: u16 = 245;
+const OP_SELECTION_MERGE: u16 = 247;
 const OP_IMAGE_QUERY_LOD: u16 = 105;
 
 const OP_QUANTIZE_TO_F16: u16 = 116;
@@ -381,6 +383,104 @@ fn a_constexpr_reduction_compiles_as_the_weighted_average() {
     }
 }
 
+/// A fragment function sampling `texture2d<float>` slot 0 at its position over 16 through runtime
+/// sampler slot 0, implicitly, with no bias, offset or level clamp.
+const SLOT_SAMPLE_FRAGMENT: &str = r#"
+define <4 x float> @f(<4 x float> %pos, ptr addrspace(1) %t, ptr addrspace(2) %s) {
+  %xy = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %uv = fmul <2 x float> %xy, <float 6.250000e-02, float 6.250000e-02>
+  %r = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %v = extractvalue { <4 x float>, i8 } %r, 0
+  ret <4 x float> %v
+}
+
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!0 = !{ptr @f, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !6}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+!6 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+"#;
+
+/// An implicit sample through a runtime sampler slot is one sample instruction and no branch on
+/// every committed profile: the bound state's pixel coordinates reach the device's normalized
+/// sampler as the coordinate over the size, chosen in ALU by the slot's word, with no second
+/// sample (`PrecisionNote::PixelSamplerScaling`), and an extended-range texture's codes are
+/// decoded in ALU and selected by the slot's word (`lower::texture::extended_unorm`), with no
+/// selection or phi. A form that sampled a second time where the word reads pixel coordinates and
+/// one that branched on the word at each site together took one fragment shader of several hundred
+/// such sites from 161,140 words to 315,131.
+#[test]
+fn a_runtime_samplers_implicit_sample_is_one_sample() {
+    let Some(bc) = assemble("slot_sample_fragment", SLOT_SAMPLE_FRAGMENT) else {
+        return;
+    };
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let a = ok(&bc, "f", &p);
+        assert_eq!(count(&a, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 1, "{stem}");
+        assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 0, "{stem}");
+        assert_eq!(count(&a, OP_IMAGE_GATHER), 0, "{stem}");
+        assert_eq!(count(&a, OP_SELECTION_MERGE), 0, "{stem}");
+        assert_eq!(count(&a, OP_PHI), 0, "{stem}");
+        assert_eq!(
+            uncontracted_differences(&a.module.words),
+            (1, 1),
+            "{stem}: the extended-range decode's `w - 384`"
+        );
+    }
+}
+
+/// Of the module's `OpFSub`s of the `f32` 384 (a scalar or a splat), how many there are and how
+/// many are decorated `NoContraction`: the extended-range decode's filter difference `w - 384`,
+/// whose operand is the product `u · m`, which a device otherwise fuses into it (the RTX 3090,
+/// the RTX 5080 and KosmicKrisp did, so a nearest sample's code was a fraction off).
+fn uncontracted_differences(words: &[u32]) -> (usize, usize) {
+    const OP_DECORATE: u32 = 71;
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_COMPOSITE: u32 = 44;
+    const OP_F_SUB: u32 = 131;
+    const NO_CONTRACTION: u32 = 42;
+    let mut insts = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let len = (words[i] >> 16) as usize;
+        assert!(len > 0 && i + len <= words.len(), "malformed module");
+        insts.push(&words[i..i + len]);
+        i += len;
+    }
+    let op = |inst: &[u32]| inst[0] & 0xffff;
+    let mut centre: std::collections::HashSet<u32> = insts
+        .iter()
+        .filter(|w| op(w) == OP_CONSTANT && w.len() == 4 && w[3] == 384.0f32.to_bits())
+        .map(|w| w[2])
+        .collect();
+    let splats: Vec<u32> = insts
+        .iter()
+        .filter(|w| op(w) == OP_CONSTANT_COMPOSITE && w[3..].iter().all(|c| centre.contains(c)))
+        .map(|w| w[2])
+        .collect();
+    centre.extend(splats);
+    let uncontracted: std::collections::HashSet<u32> = insts
+        .iter()
+        .filter(|w| op(w) == OP_DECORATE && w.len() >= 3 && w[2] == NO_CONTRACTION)
+        .map(|w| w[1])
+        .collect();
+    let differences: Vec<u32> = insts
+        .iter()
+        .filter(|w| op(w) == OP_F_SUB && w.len() == 5 && centre.contains(&w[4]))
+        .map(|w| w[2])
+        .collect();
+    let decorated = differences
+        .iter()
+        .filter(|d| uncontracted.contains(d))
+        .count();
+    (differences.len(), decorated)
+}
+
 /// Outside a fragment function an implicit-LOD sample reads the base level: an explicit sample, not
 /// tangled, with no derivative mode.
 #[test]
@@ -415,7 +515,6 @@ fn gathers_gradients_and_pixel_constexpr_samplers() {
     // device's arithmetic on the quotient (`PixelSamplerScaling`).
     let x = ok(&bc, "sample_pixel", &p);
     assert!(x.precision.contains(&PrecisionNote::PixelSamplerScaling));
-    assert_eq!(uses(&x, "sampler.pixel_unnormalized"), 0);
 }
 
 /// A `half` sample of a texture slot is the device's texel rounded to nearest even, which records

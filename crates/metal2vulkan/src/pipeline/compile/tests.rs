@@ -586,6 +586,21 @@ fn function_keys_cover_their_inputs() {
     assert_ne!(writes(&[(0, unorm)]), writes(&[(0, srgb)]));
     assert_ne!(writes(&[(0, unorm)]), writes(&[(0, device)]));
     assert_ne!(layer, writes(&[(0, device)]));
+    // So is how it writes a `BGR10_XR` or `BGRA10_XR` attachment, by attachment and format.
+    use crate::pipeline::lower_inputs::ExtendedUnormColor;
+    let unorm_colors = |entries: &[(u32, metal::PixelFormat)]| {
+        let mut i = LoweringInputs::new();
+        i.extended_unorm_colors = entries
+            .iter()
+            .map(|&(color, pf)| (color, ExtendedUnormColor::new(pf)))
+            .collect();
+        a.function_compile_key(&fd, &i)
+    };
+    let bgr10 = unorm_colors(&[(0, metal::PixelFormat::BGR10XR)]);
+    assert_ne!(with_true, bgr10);
+    assert_ne!(writes(&[(0, unorm)]), bgr10);
+    assert_ne!(bgr10, unorm_colors(&[(1, metal::PixelFormat::BGR10XR)]));
+    assert_ne!(bgr10, unorm_colors(&[(0, metal::PixelFormat::BGRA10XR)]));
 }
 
 /// A key without the emulated-simdgroups input and the later ones hashes the inputs as it did
@@ -650,7 +665,6 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", kept_imageblock_bytes: None", "")
                 .replace(", depth_clamp_range: false", "")
                 .replace(", rotated_weights: false", "")
-                .replace(", swizzled_storage: {}", "")
                 .replace(", addressed_function_tables: false", "")
                 .replace(", unattached_colors: {}", "")
                 .replace(", sample_mask: None", "")
@@ -663,15 +677,22 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", threadgroup_size_matches_tile_size: false", "")
                 .replace(", rotated_blends: {}", "")
                 .replace(", texture_write_rounding: TowardZero", "")
-                .replace(", open_cl_lines: {}", "")
                 .replace(", uniform_varyings: {}", "")
+                .replace(", widened_varyings: {}", "")
                 .replace(", instanced_attributes: {}", "")
                 .replace(", object_payload: None", "")
                 .replace(", tessellation: None", "")
                 .replace(", region_viewports: false", "")
+                .replace(", depth_range_fold: false", "")
                 .replace(", push_base: 0", "")
                 .replace(", word_bound_buffers: {}", "")
-                .replace(", arrayed_fetches: {}", ""),
+                .replace(", arrayed_fetches: {}", "")
+                .replace(", extended_unorm_colors: {}", "")
+                .replace(", chroma_pairs: {}", "")
+                .replace(", chroma_handles: false", "")
+                .replace(", two_plane_slots: {}", "")
+                .replace(", two_plane_handles: false", "")
+                .replace(", input_attachments: {}", ""),
             "{derived}"
         );
     }
@@ -2088,15 +2109,17 @@ fn a_render_pipeline_requires_the_blend_features_its_attachments_need() {
     // Refused at attachment 2, whose state differs from attachment 0's.
     let at_2 = crate::error::Location::render_pipeline()
         .with_attachment(crate::error::Attachment::Color(2));
+    // The refusal names attachment 2's pixel format.
+    let mut refused = Unsupported::needs(
+        Feature::IndependentBlending,
+        Capability::Feature(INDEPENDENT),
+    )
+    .at(at_2);
+    refused.attachment_format = d.color_attachments[2].as_ref().map(|a| a.pixel_format);
+    assert!(refused.attachment_format.is_some());
     assert_eq!(
         compile(&floor, &d).unwrap_err(),
-        Error::Unsupported(
-            Unsupported::needs(
-                Feature::IndependentBlending,
-                Capability::Feature(INDEPENDENT)
-            )
-            .at(at_2)
-        )
+        Error::Unsupported(refused)
     );
 
     // Dual-source blending: required exactly when a factor reads the second output.
@@ -2202,6 +2225,12 @@ fn a_vertex_key_projects_the_attributes_it_reads() {
                 Feature::Lowering(crate::error::LowerFamily::StageIo)
             );
             assert_eq!(u.needs, Needs::NotImplemented);
+            assert_eq!(
+                u.cause,
+                Some(crate::error::Cause::StageIo(
+                    crate::error::StageIoCause::AttributeClass
+                ))
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -2526,12 +2555,26 @@ fn a_render_pipeline_requires_its_framebuffer_sample_counts() {
 /// Metal's out-of-bounds texel or the shader clamps the read (the runtime's floor without
 /// `robustImageAccess2`, a device below that floor), where the slot's image is its element of a
 /// set-1 array at its pushed resource ID; not `tob_sample` (a sample at the pixel's center), `tob_read_buffer` (a texture buffer's
-/// texel by arithmetic), nor `tob_solid`, which reads no texture.
+/// texel by arithmetic), nor `tob_solid`, which reads no texture. The same where the function
+/// pushes more than one field, so its pushed fields end with a tail and each resource ID is the
+/// tail's fold of its member (`lower::push::fold_never_pushed`): owned fixture `own_pixel_tail`'s
+/// `opt_read_tinted` (the read beside a constant buffer) and `opt_read_two` (two textures read
+/// so) on every profile, and of `opt_read_and_first` only the texture it reads at its own pixel,
+/// not the one it reads at its first texel.
 #[test]
 fn the_interface_states_the_textures_read_at_the_fragments_own_pixel() {
     use crate::device::requirements::VkFeature;
     let Some(bc) = fixture("tob_renders") else {
         return;
+    };
+    let tail = crate::pipeline::testing::fixtures_dir().join("own_pixel_tail/own_pixel_tail.ll");
+    let tail = match llvm_assemble(&tail) {
+        Ok(b) => b,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected own_pixel_tail.ll: {why}"),
     };
     let mut checks = std::collections::BTreeSet::new();
     let mut profiles: Vec<(&str, crate::device::profile::DeviceProfile)> = [
@@ -2555,15 +2598,22 @@ fn the_interface_states_the_textures_read_at_the_fragments_own_pixel() {
     profiles.push(("runtime-floor without robustImageAccess2", clamped));
     for (stem, p) in profiles {
         checks.insert(crate::memory::contain::device_reads_texels(&p, false));
-        for (entry, own) in [
-            ("tob_read", &[0u32][..]),
-            ("tob_sample", &[]),
-            ("tob_read_buffer", &[]),
-            ("tob_solid", &[]),
+        for (module, entry, own) in [
+            (&bc, "tob_read", &[0u32][..]),
+            (&bc, "tob_sample", &[]),
+            (&bc, "tob_read_buffer", &[]),
+            (&bc, "tob_solid", &[]),
+            (&tail, "opt_read_tinted", &[0]),
+            (&tail, "opt_read_two", &[0, 1]),
+            (&tail, "opt_read_and_first", &[0]),
         ] {
-            let a = crate::pipeline::testing::compile(&bc, entry, &p)
+            let a = crate::pipeline::testing::compile(module, entry, &p)
                 .unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
             assert_eq!(a.interface.own_pixel_textures, own, "{stem} {entry}");
+            if std::ptr::eq(module, &tail) {
+                let field = crate::lower::push::tail(&a.interface.push);
+                assert!(field.is_some(), "{stem} {entry}: a tail");
+            }
         }
     }
     assert_eq!(checks.len(), 2, "both read checks");

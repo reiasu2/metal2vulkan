@@ -173,6 +173,7 @@ pub const fn shape(f: PushField) -> FieldShape {
         | PushField::CaptureIndexAddress
         | PushField::MergedDrawAddress
         | PushField::ReplayRegionAddress
+        | PushField::GroupCountsAddress
         | PushField::TessellationFactorAddress
         | PushField::PatchIndexAddress
         | PushField::ControlPointIndexAddress
@@ -185,6 +186,8 @@ pub const fn shape(f: PushField) -> FieldShape {
         PushField::DispatchRegion | PushField::StageInRegion => FieldShape::UVec4Array(2),
         // A draw's depth clamp range, two `f32`s' bits.
         PushField::DepthClampRange => FieldShape::UVec2,
+        // A draw's depth range fold, two `f32`s' bits.
+        PushField::DepthRangeFold => FieldShape::UVec2,
         // The alpha test reference's code.
         PushField::AlphaTestReference => FieldShape::U32,
         // Base vertex, base instance.
@@ -193,9 +196,12 @@ pub const fn shape(f: PushField) -> FieldShape {
         PushField::VerticesPerPrimitive | PushField::StencilBit => FieldShape::U32,
         // A zero word, the index count, the first instance, and the base vertex.
         PushField::CaptureLayout => FieldShape::UVec4Array(1),
-        // A constexpr sampler's index in its use's sampler array, and the sampled-texture array's
-        // element a fetched color attachment is read through.
-        PushField::ConstexprSampler(_) | PushField::FetchedColor { .. } => FieldShape::U32,
+        // A constexpr sampler's index in its use's sampler array, the sampled-texture array's
+        // element a fetched color attachment is read through, and the second-plane array's
+        // element its alpha plane is.
+        PushField::ConstexprSampler(_)
+        | PushField::FetchedColor { .. }
+        | PushField::FetchedPlane { .. } => FieldShape::U32,
         // A slot's residual, its bind offset less its descriptor base modulo 2^32: hundreds or
         // thousands of bytes where several bind offsets share one descriptor range
         // (`tests::engine_access`'s `a_constant_slot_reads_exactly_far_above_its_descriptor_base`);
@@ -229,8 +235,7 @@ pub const fn shape(f: PushField) -> FieldShape {
         | PushField::TessellationFactorInstanceStride
         | PushField::TessellationFactorScale
         | PushField::PatchIndexOffset
-        | PushField::PatchIndexBound
-        | PushField::ControlPointIndexOffset => FieldShape::U32,
+        | PushField::PatchIndexBound => FieldShape::U32,
         // A band's viewport half extent and half width, four `f32`s.
         PushField::LineBand => FieldShape::UVec4Array(1),
         // The floor's tail word, pushed zero.

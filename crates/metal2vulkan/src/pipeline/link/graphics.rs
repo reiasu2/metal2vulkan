@@ -173,7 +173,8 @@ use std::collections::BTreeSet;
 use crate::device::requirements::{FormatUsage, VkFeature, VkLimit, VkProperty};
 use crate::device::DeviceProfile;
 use crate::error::{
-    Attachment, Capability, DescriptorError, Error, Feature, MetalAnswer, RuntimeInput, Unsupported,
+    Attachment, Capability, DescriptorError, Error, Feature, FormatCause, MetalAnswer,
+    RuntimeInput, Unsupported,
 };
 use crate::metal;
 use crate::metal::format::{
@@ -200,9 +201,10 @@ use crate::vk;
 /// sampled-texture array's element the consumer pushes for it (`PushField::FetchedColor`, the
 /// identity domains' form), each such attachment
 /// checked as an input attachment of it is: the pipeline has it, its view holds Metal's channels
-/// (no rotated, two-plane YCbCr or extended-range format, whose texels the view does not hold as
-/// Metal's), and its format's numeric class is the one the stage reads, else Metal's pipeline
-/// error.
+/// or the UNORM codes of a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment's bits, which
+/// the stage decodes (`lower::fragment::color`; no rotated or two-plane YCbCr format, nor an
+/// extended-range one held raw, whose texels the view does not hold as Metal's), and its format's
+/// numeric class is the one the stage reads, else Metal's pipeline error.
 fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result<bool, Error> {
     let mut any = false;
     for placed in fs.into_iter().flat_map(|f| &f.push.fields) {
@@ -219,10 +221,13 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
         let attachment =
             (r.color_attachments.get(color as usize).copied().flatten()).ok_or_else(invalid)?;
         let pf = attachment.pixel_format;
+        if ExtendedRange::of(pf).is_some() {
+            let refused = Unsupported::format_use(FormatCause::ExtendedRangeRead);
+            return Err(refused.at_attachment(Attachment::Color(color)).into());
+        }
         if metal::format::rotated_channels(pf)
             || metal::format::ycbcr_renders(pf)
             || metal::format::ycbcr_pass_refused(pf)
-            || ExtendedRange::of(pf).is_some()
         {
             let refused = Unsupported::not_implemented(Feature::Format);
             return Err(refused.at_attachment(Attachment::Color(color)).into());
@@ -395,6 +400,51 @@ pub fn graphics_state(
                             blend: None,
                         });
                     }
+                    // A `BGR10_XR` or `BGRA10_XR` attachment is its UNORM image, which the
+                    // function writes as the codes over their maximum
+                    // (`LoweringInputs::extended_unorm_colors`): Metal's mask on the image's
+                    // channels (`BGRA10_XR`'s red and blue exchanged; `BGR10_XR`'s two alpha bits
+                    // written as ones with its codes, as Metal's store writes them), and Vulkan's
+                    // blend of the codes with a source factor of one (`pipeline::extended_blend`).
+                    if metal::format::extended_unorm(a.pixel_format) {
+                        use vk::ColorComponentFlags as C;
+                        let written_here = written.contains(&(index as u32));
+                        let blend = match written_here && color_writes::extended_unorm_blended(a) {
+                            true => crate::pipeline::extended_blend::extended_blend(a, p)?,
+                            false => None,
+                        };
+                        let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);
+                        if blend.is_some() {
+                            usages.insert(FormatUsage::ColorAttachmentBlend);
+                        }
+                        let format = vk_format(a.pixel_format, &usages, p)?.format;
+                        let mask = color_write_mask(a.write_mask)?;
+                        let write_mask = match a.pixel_format {
+                            _ if !written_here => C::empty(),
+                            metal::PixelFormat::BGRA10XR => {
+                                let mut swapped = mask & (C::G | C::A);
+                                if mask.contains(C::R) {
+                                    swapped |= C::B;
+                                }
+                                if mask.contains(C::B) {
+                                    swapped |= C::R;
+                                }
+                                swapped
+                            }
+                            _ => {
+                                let color = mask & (C::R | C::G | C::B);
+                                match color.is_empty() {
+                                    true => color,
+                                    false => color | C::A,
+                                }
+                            }
+                        };
+                        return Ok(ColorAttachmentState {
+                            format,
+                            write_mask,
+                            blend: blend.map(|b| b.state),
+                        });
+                    }
                     // Metal's blend of one and zero stores the output as written, as no blend
                     // does, so an attachment the function writes whose format converts the
                     // output (its channels take a rule of Metal's in this pipeline,
@@ -509,6 +559,7 @@ pub fn graphics_state(
             }
         });
     }
+    second_planes(r, used, &written, &mut color_attachments, p)?;
     if let Some(fs) = fs {
         check_outputs(r, fs, &color_attachments, p)?;
     }
@@ -653,6 +704,10 @@ pub fn graphics_state(
         // The pipeline's private logic operation, once compile decided it
         // (`private_state::logic_operation`).
         logic_op: None,
+        // A mesh pipeline's thread maxima, once its compile has its functions'
+        // (`Device::compile_mesh_pipeline`).
+        max_total_threads_per_object_threadgroup: None,
+        max_total_threads_per_mesh_threadgroup: None,
     };
     // The sample count against the attachments' sample counts.
     state.sample_count_properties(&p.fields().enabled.properties)?;
@@ -839,7 +894,9 @@ pub(crate) fn coverage_notes(g: &GraphicsState) -> Vec<PrecisionNote> {
 
 /// Whether the pipeline's alpha to coverage stays enabled (see the module docs): only over a
 /// fragment output whose alpha it reads, a four-component float first output at attachment 0.
-/// Without one, Metal's coverage is the rasterizer's, as with alpha to coverage off. A
+/// Without one, Metal's coverage is the rasterizer's, as with alpha to coverage off. Over an
+/// attachment 0 of an extended-range form it is refused on every device (`Feature::Format`, its
+/// cause `FormatCause::ExtendedRangeCoverage`, at the attachment). A
 /// descriptor that enables it over an integer attachment 0 is Metal's pipeline error, whose
 /// descriptor validation asserts and ends the process with rasterization on and off (an Apple M3
 /// Max under macOS 27.0.1, `color_attachment_answers.m`).
@@ -862,10 +919,12 @@ fn reads_alpha_to_coverage(
             metal: MetalAnswer::EndsProcess,
         }));
     }
-    // An extended-range attachment 0 is written as raw texels, whose alpha the coverage cannot
-    // read: what Metal's coverage is there is unmeasured.
-    if r.color_attachments[0].is_some_and(|a| ExtendedRange::of(a.pixel_format).is_some()) {
-        let refused = Unsupported::not_implemented(Feature::Format);
+    // An extended-range attachment 0 is written as raw texels or codes, whose alpha the coverage
+    // cannot read: what Metal's coverage is there is unmeasured.
+    if r.color_attachments[0].is_some_and(|a| {
+        ExtendedRange::of(a.pixel_format).is_some() || metal::format::extended_unorm(a.pixel_format)
+    }) {
+        let refused = Unsupported::format_use(FormatCause::ExtendedRangeCoverage);
         return Err(refused.at_attachment(Attachment::Color(0)).into());
     }
     let reads = fs.into_iter().flat_map(|f| &f.io.outputs).any(|o| {
@@ -1037,6 +1096,72 @@ fn extended_write_mask(
         2 => C::R | C::G,
         _ => channels,
     })
+}
+
+/// Appends to `states`, the color attachments' states of the `used` attachments of `r`, the
+/// alpha plane of each `RGB10A8_2P_XR10` attachment (`metal::format::second_plane`), a color
+/// attachment of its own at the place `metal::format::second_plane_attachments` gives it: an
+/// `R8_UNORM` image whose red is Metal's alpha, which the fragment function writes beside the color
+/// plane where it writes the attachment (`written`), under the mask's alpha bit, blended by
+/// Metal's alpha equation (`pipeline::extended_blend::plane_blend`).
+///
+/// Err, at the attachment: `Unsupported{InterfaceComponents}` naming `maxColorAttachments` at the
+/// count of the attachments and the planes, where it passes the device's; `NotImplemented(Format)`
+/// naming `FormatCause::TwoPlaneSamples` under more than one raster sample; the blend's errors.
+fn second_planes(
+    r: &RenderLinkInputs,
+    used: u64,
+    written: &BTreeSet<u32>,
+    states: &mut Vec<Option<ColorAttachmentState>>,
+    p: &DeviceProfile,
+) -> Result<(), Error> {
+    let formats: Vec<Option<metal::PixelFormat>> = (r.color_attachments.iter())
+        .take(used as usize)
+        .map(|a| a.map(|a| a.pixel_format))
+        .collect();
+    let max = p.fields().limits.max_color_attachments;
+    for (index, place) in metal::format::second_plane_attachments(&formats) {
+        let at = |e: Error| e.at_attachment(Attachment::Color(index));
+        let Some(a) = r.color_attachments.get(index as usize).copied().flatten() else {
+            continue;
+        };
+        if u64::from(place) >= u64::from(max) {
+            return Err(at(Unsupported::needs(
+                Feature::InterfaceComponents,
+                Capability::Limit {
+                    limit: VkLimit::MaxColorAttachments,
+                    required: u64::from(place) + 1,
+                    available: u64::from(max),
+                },
+            )
+            .into()));
+        }
+        if r.raster_sample_count > 1 {
+            return Err(at(
+                Unsupported::format_use(FormatCause::TwoPlaneSamples).into()
+            ));
+        }
+        let Some((format, _)) = metal::format::second_plane(a.pixel_format) else {
+            continue;
+        };
+        let mask = color_write_mask(a.write_mask).map_err(at)?;
+        let write_mask = match written.contains(&index) && mask.contains(vk::ColorComponentFlags::A)
+        {
+            true => vk::ColorComponentFlags::R,
+            false => vk::ColorComponentFlags::empty(),
+        };
+        let blend = match write_mask.is_empty() {
+            true => None,
+            false => crate::pipeline::extended_blend::plane_blend(&a, p).map_err(at)?,
+        };
+        debug_assert_eq!(states.len(), place as usize);
+        states.push(Some(ColorAttachmentState {
+            format,
+            write_mask,
+            blend,
+        }));
+    }
+    Ok(())
 }
 
 fn check_outputs(

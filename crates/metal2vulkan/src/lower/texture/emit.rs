@@ -411,10 +411,42 @@ pub(crate) fn identity_id(
         return Err(cx.fail(format!("texture slot {index} is not planned")));
     };
     let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
-    Ok((
-        fb.composite_extract(id, &[0])?,
-        fb.composite_extract(id, &[1])?,
-    ))
+    let low = fb.composite_extract(id, &[0])?;
+    // An in-place slot's low word holds its element's index in its low bits
+    // (`fragment::input::INDEX_MASK`), beside the in-place bit and color its texel read tests.
+    let low = match cx.plan.families.texture.in_place.contains_key(&index) {
+        true => {
+            let mask = fb.u32_const(crate::lower::fragment::input::INDEX_MASK)?;
+            let mask = fb.module().const_value(mask)?;
+            fb.binary(BinOp::BitwiseAnd, low, mask)?
+        }
+        false => low,
+    };
+    Ok((low, fb.composite_extract(id, &[1])?))
+}
+
+/// Under the identity domains, in-place texture slot `index`'s low word as pushed
+/// (`TexturePlan::in_place`): its element's index, and where bit 31 is set the color whose input
+/// attachment its texel read reads (`fragment::input`).
+fn in_place_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, index: u32) -> BResult<SValue> {
+    let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot) else {
+        return Err(cx.fail(format!("texture slot {index} is not planned")));
+    };
+    let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
+    fb.composite_extract(id, &[0])
+}
+
+/// Under the identity domains, texture slot `index`'s word alone ([`identity_id`]'s high word).
+pub(crate) fn identity_word(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    index: u32,
+) -> BResult<SValue> {
+    let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot) else {
+        return Err(cx.fail(format!("texture slot {index} is not planned")));
+    };
+    let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
+    fb.composite_extract(id, &[1])
 }
 
 /// Under the identity domains, texture slot `index`'s image: the element of its class's set-1
@@ -530,23 +562,27 @@ pub(crate) struct HeapElement {
     /// The handle is live (not the null element). `None` under the identity domains, whose
     /// element 0 is a null descriptor that answers as Metal's nil texture does.
     pub live: Option<SValue>,
-    /// The handle's flags, where the function's handle-table search carries the element's
-    /// out-of-bounds-alpha flag (`memory::handles::Lookup`'s `alpha`): `heap_alpha_one` reads
-    /// the flag.
+    /// The handle's flags, where the function's heap handles carry the texture's
+    /// out-of-bounds-alpha flag (`memory::handles::Lookup::Flagged`): `heap_alpha_one` reads the
+    /// flag.
     pub flagged: Option<HeapFlags>,
 }
 
-/// The element of heap handle `h` (as the function's handle-table search yields it): the handle
-/// masked to its element where the search carries anything beside it
-/// (`memory::handles::Lookup::element_mask`), or, under the identity domains, where the handle
+/// The element of heap handle `h`: the handle masked to its element where it carries the
+/// out-of-bounds alpha beside it (`memory::handles::Lookup::element_mask`), or where the handle
 /// carries its word's low bits (`words::HANDLE_WORD`: always where the function reads a heap
 /// texture's border texels, `AccessPlan::heap_border`, else where the stage's
 /// `SpecKey::TexelBufferWords` holds), else the handle itself.
-fn heap_element_index(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<SValue> {
+pub(crate) fn heap_element_index(
+    cx: &EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    h: SValue,
+) -> BResult<SValue> {
     let access = &cx.plan.families.access;
     // Every handle carries its word's low bits where the function reads a heap texture's border
-    // texels (`AccessPlan::heap_border`).
-    if access.heap_border {
+    // texels (`AccessPlan::heap_border`) or maps an extended-range texture's codes
+    // (`AccessPlan::heap_extended`, beside `extended_unorm::HANDLE_EXTENDED`).
+    if access.heap_border || access.heap_extended {
         let element = u32s(fb, 1, crate::pipeline::link::IDENTITY_TEXTURES - 1)?;
         return fb.binary(BinOp::BitwiseAnd, h, element);
     }
@@ -567,10 +603,9 @@ fn heap_element_index(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>, h: SValue) 
     fb.binary(BinOp::BitwiseAnd, h, mask)
 }
 
-/// The flags of a heap handle its uses read (its texel class, red-blue order and
-/// out-of-bounds-alpha flag, as the function's search reads them), in the layout of the handle
-/// a flagged search yields (`memory::handles::Lookup::Flagged`: `HANDLE_TEXEL_CLASS`,
-/// `HANDLE_RED_BLUE`, `HANDLE_ALPHA_ONE`): the handle itself, which carries them.
+/// The flag of a heap handle its uses read (its out-of-bounds-alpha flag), in the layout of a
+/// flagged handle (`memory::handles::Lookup::Flagged`: `HANDLE_ALPHA_ONE`): the handle itself,
+/// which carries it.
 #[derive(Clone, Copy)]
 pub(crate) struct HeapFlags(pub(super) SValue);
 
@@ -623,34 +658,22 @@ pub(crate) fn heap_element(
     let Some(declared) = declared else {
         return Err(cx.fail(format!("heap group {group} is not declared")));
     };
-    heap_element_of(cx, fb, declared, handle, false)
+    heap_element_of(cx, fb, declared, handle)
 }
 
-/// The element of heap handle `handle` in the array of heap class `class`, declared `decl`: the
-/// null element where `unreadable` and the handle carries `FLAG_STORAGE_UNREADABLE`.
+/// The element of heap handle `handle` in the array of heap class `class`, declared `decl`.
 fn heap_element_of(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     (class, decl): (crate::pipeline::sym::ImageHandleClass, ImageDecl),
     handle: ValueId,
-    unreadable: bool,
 ) -> BResult<HeapElement> {
     let Some(g) = cx.decl.families.texture.heap.get(&class).copied() else {
         return Err(cx.fail(format!("heap class {class:?} is not declared")));
     };
     let base = fb.module().global_value(g)?;
     let h = cx.operand(fb, handle)?;
-    let mut element = heap_element_index(cx, fb, h)?;
-    if unreadable {
-        use crate::memory::handles::HANDLE_STORAGE_UNREADABLE;
-        let flags = HeapFlags(h);
-        let bit = u32s(fb, 1, HANDLE_STORAGE_UNREADABLE)?;
-        let set = fb.binary(BinOp::BitwiseAnd, flags.0, bit)?;
-        let zero = u32s(fb, 1, 0)?;
-        let readable = fb.binary(BinOp::IEqual, set, zero)?;
-        let null = u32s(fb, 1, NEUTRAL_ELEMENT)?;
-        element = fb.select(readable, element, null)?;
-    }
+    let element = heap_element_index(cx, fb, h)?;
     let flagged = match cx.plan.families.access.heap_alpha {
         true => Some(HeapFlags(h)),
         false => None,
@@ -840,8 +863,8 @@ fn from_image(
     let x = match decl.class {
         StorageImageClass::Identity => x,
         StorageImageClass::SwizzleBgra => swizzle_bgra(fb, x)?,
-        // An 8-bit sRGB format's codes, through its UNORM alias: decoded by the device's
-        // transfer, as a UNORM twin's are (alpha 1 for an RGBX format's).
+        // An 8-bit sRGB format's codes, through its UNORM alias: decoded by the MSL transfer
+        // through the device's `Pow` (alpha 1 for an RGBX format's).
         StorageImageClass::SrgbEncode => {
             let x = match decl.x_channel {
                 true => x_channel_read(fb, decl, x)?,
@@ -872,8 +895,8 @@ fn from_image(
 }
 
 /// The held texel (`form`, a `half` or `float` result) of texel `x` (a `vec4` of `f32`) of an
-/// 8-bit sRGB texture that the device has no sRGB view of (a storage image's UNORM alias, a
-/// format's UNORM twin): each lane an 8-bit code `c` as the UNORM view reads it, `c / 255`, or the
+/// 8-bit sRGB texture that the device has no sRGB view of (a storage image's UNORM alias): each
+/// lane an 8-bit code `c` as the UNORM view reads it, `c / 255`, or the
 /// device's filter of such codes. A color lane is decoded by the MSL transfer through the device's
 /// division and `Pow` (`pack::srgb_decode_texel`), an alpha lane kept, and a `half` result is the
 /// `float` value rounded to nearest even. Metal decodes each code through its twelve-bit table
@@ -1321,203 +1344,6 @@ fn and(fb: &mut FunctionBuilder<'_>, a: Option<SValue>, b: SValue) -> BResult<SV
     }
 }
 
-/// The element type of a held texel of `form` ([`slice_texel`]'s), and the bits of its one: an
-/// `f32`'s 1.0 for a `float` or `half` (held widened), a `u32`'s 1 for an integer. A `ulong`
-/// texel has none here.
-fn held_lane(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    form: TexelForm,
-) -> BResult<(TypeId, u64)> {
-    match form.conv {
-        TexelConv::F32 | TexelConv::F16 => Ok((f32_ty(fb)?, u64::from(1.0f32.to_bits()))),
-        TexelConv::I32 | TexelConv::I16 { .. } => Ok((u32_ty(fb)?, 1)),
-        TexelConv::U64Words => Err(cx.fail("a swizzled `ulong` texel")),
-    }
-}
-
-/// `texel`, a four-lane held texel of `form` read from a storage slot of
-/// `LoweringInputs::swizzled_storage`, swizzled by `word` (the slot's `TextureSwizzle`
-/// specialization) as plain Metal swizzles a storage read of a swizzled texture: each lane `c` is
-/// the source its three bits at `3c` name ([`swizzle_lanes`]), of the texel as the slot converts
-/// it, the out-of-bounds texel included.
-fn swizzled_texel(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    form: TexelForm,
-    texel: SValue,
-    word: SValue,
-) -> BResult<SValue> {
-    let lane = held_lane(cx, fb, form)?;
-    swizzle_lanes(fb, lane, texel, word)
-}
-
-/// `v`, a four-lane held texel of `form` written to a storage slot of
-/// `LoweringInputs::swizzled_storage`, with the swizzle `word` undone as plain Metal undoes it
-/// (an M4 under macOS 27.0.1): channel `c` takes the lane `i` of the first of the
-/// swizzle's four sources that is channel `c` (raw value `2 + c`), and its own lane `c` where no
-/// source is. A permutation's inverse, and for a swizzle with a zero, a one or a repeated source
-/// the same rule: `RRRR` stores `v` as it is, `GR01` on two channels stores `(v.y, v.x)`.
-fn unswizzled(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    form: TexelForm,
-    v: SValue,
-    word: SValue,
-) -> BResult<SValue> {
-    let (elem, _) = held_lane(cx, fb, form)?;
-    let ty = vec(fb, elem, 4)?;
-    let mut lanes = Vec::with_capacity(4);
-    let mut sources = Vec::with_capacity(4);
-    let seven = u32s(fb, 1, 7)?;
-    for i in 0..4u32 {
-        lanes.push(fb.composite_extract(v, &[i])?);
-        let shift = u32s(fb, 1, 3 * i)?;
-        let field = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
-        sources.push(fb.binary(BinOp::BitwiseAnd, field, seven)?);
-    }
-    let mut out = Vec::with_capacity(4);
-    for (c, &own) in (0u32..).zip(&lanes) {
-        let channel = u32s(fb, 1, 2 + c)?;
-        let mut stored = own;
-        // The first source that is the channel wins: select from the last to the first.
-        for (&lane, &source) in lanes.iter().zip(&sources).rev() {
-            let is = fb.binary(BinOp::IEqual, source, channel)?;
-            stored = fb.select(is, lane, stored)?;
-        }
-        out.push(stored);
-    }
-    fb.composite_construct(ty, &out)
-}
-
-/// `texel`, a `vec4` of `f32` an extended-range sampled slot of
-/// `LoweringInputs::swizzled_storage` decodes for a sample or a gather tap (a border texel
-/// included), swizzled by `word` (the slot's `TextureSwizzle` specialization) as plain Metal
-/// swizzles a sampled texture's decoded texels ([`swizzle_lanes`]).
-pub(crate) fn swizzled_float(
-    fb: &mut FunctionBuilder<'_>,
-    texel: SValue,
-    word: SValue,
-) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    swizzle_lanes(fb, (f, u64::from(1.0f32.to_bits())), texel, word)
-}
-
-/// The element type of `texel`, a four-lane held texel of a sampling, and the bits of its one:
-/// an `f32`'s or `f16`'s 1.0, an integer's 1.
-fn sampled_lane(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    texel: SValue,
-) -> BResult<(TypeId, u64)> {
-    let ty = fb.value_ty(texel)?;
-    let elem = match fb.module().types().get(ty)? {
-        SType::Vector { elem, len: 4 } => *elem,
-        _ => return Err(cx.fail("a swizzled texel that is not four lanes")),
-    };
-    let one = match fb.module().types().get(elem)? {
-        SType::Float { width: 32 } => u64::from(1.0f32.to_bits()),
-        SType::Float { width: 16 } => 0x3c00,
-        SType::Int { width: 32, .. } => 1,
-        _ => return Err(cx.fail("a swizzled texel of no 32-bit or `half` lane")),
-    };
-    Ok((elem, one))
-}
-
-/// `texel`, the four-lane held texel a sample of a packed normalized slot of
-/// `LoweringInputs::swizzled_storage` converts by its class, swizzled by `word` (the slot's
-/// `TextureSwizzle` specialization) as plain Metal swizzles a sampled texture's texels
-/// ([`swizzle_lanes`]).
-pub(crate) fn swizzled_held(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    texel: SValue,
-    word: SValue,
-) -> BResult<SValue> {
-    let lane = sampled_lane(cx, fb, texel)?;
-    swizzle_lanes(fb, lane, texel, word)
-}
-
-/// The gather of `component` of a packed normalized slot of `LoweringInputs::swizzled_storage`,
-/// from `taps`, the unswizzled texture's gathers of its four components (held texels, red's
-/// first): the gather of the component the swizzle `word` names in its three bits at
-/// `3 · component` (the slot's `TextureSwizzle` specialization), or 0 or 1 at every tap for its
-/// `Zero` or `One`, as plain Metal gathers a swizzled texture.
-pub(crate) fn swizzled_gather(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    taps: [SValue; 4],
-    word: SValue,
-    component: u32,
-) -> BResult<SValue> {
-    let (elem, one) = sampled_lane(cx, fb, taps[0])?;
-    let shift = u32s(fb, 1, 3 * component)?;
-    let field = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
-    let seven = u32s(fb, 1, 7)?;
-    let field = fb.binary(BinOp::BitwiseAnd, field, seven)?;
-    let ones = splat(fb, elem, 4, one)?;
-    let zeros = splat(fb, elem, 4, 0)?;
-    let from_one = {
-        let k = u32s(fb, 1, 1)?;
-        fb.binary(BinOp::IEqual, field, k)?
-    };
-    let mut out = fb.select(from_one, ones, zeros)?;
-    for (c, tap) in (0u32..).zip(taps) {
-        let k = u32s(fb, 1, 2 + c)?;
-        let from = fb.binary(BinOp::IEqual, field, k)?;
-        out = fb.select(from, tap, out)?;
-    }
-    Ok(out)
-}
-
-/// `texel`, a `vec4` of `elem` (`one`: the bits of its 1), swizzled by `word` (a slot's
-/// `TextureSwizzle` specialization): each lane `c` is the source its three bits at `3c` name,
-/// `MTLTextureSwizzle`'s raw value: 0 zero, 1 one, 2 to 5 the texel's red, green, blue, or alpha.
-/// Selects on the word's fields, so one module serves every swizzle.
-fn swizzle_lanes(
-    fb: &mut FunctionBuilder<'_>,
-    (elem, one): (TypeId, u64),
-    texel: SValue,
-    word: SValue,
-) -> BResult<SValue> {
-    let u = u32_ty(fb)?;
-    let u4 = vec(fb, u, 4)?;
-    let word = fb.composite_construct(u4, &[word, word, word, word])?;
-    let shifts = {
-        let mut parts = Vec::with_capacity(4);
-        for v in [0u64, 3, 6, 9] {
-            parts.push(fb.module().constant(Constant::Scalar {
-                ty: u,
-                bits: ConstBits(v),
-            })?);
-        }
-        let c = fb.module().constant(Constant::Composite {
-            ty: u4,
-            parts: parts.into(),
-        })?;
-        fb.module().const_value(c)?
-    };
-    let fields = fb.binary(BinOp::ShiftRightLogical, word, shifts)?;
-    let seven = u32s(fb, 4, 7)?;
-    let fields = fb.binary(BinOp::BitwiseAnd, fields, seven)?;
-    let is = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> {
-        let k = u32s(fb, 4, v)?;
-        fb.binary(BinOp::IEqual, fields, k)
-    };
-    let ones = splat(fb, elem, 4, one)?;
-    let zeros = splat(fb, elem, 4, 0)?;
-    let from_one = is(fb, 1)?;
-    let mut out = fb.select(from_one, ones, zeros)?;
-    let ty = vec(fb, elem, 4)?;
-    for c in 0..4u32 {
-        let channel = fb.composite_extract(texel, &[c])?;
-        let spread = fb.composite_construct(ty, &[channel, channel, channel, channel])?;
-        let from = is(fb, 2 + c)?;
-        out = fb.select(from, spread, out)?;
-    }
-    Ok(out)
-}
-
 /// Metal's out-of-bounds texel of a read of `decl` through `image`, as the image's `vec4`: zero,
 /// with an alpha of 1 where `alpha` asks for the bound format's and it has none, else 0: a slot's
 /// `OutOfBoundsAlpha` specialization says so, and a heap element's handle-table flag, which its
@@ -1625,9 +1451,10 @@ fn read(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<
 }
 
 /// [`read`]'s texel ([`ReadTexel`]).
-/// Under the identity domains, read `r` of a sampled cube or cube array slot, whose element `img`
-/// (declared `decl`) is the texture's cube view (`slot::samples_cube_element`): the texel `(x, y)`
-/// of face `f` (of cube `c`) at level `l` is the sample of that view through element 0 of its
+/// Under the identity domains, read `r` of a sampled cube or cube array slot, a depth one's
+/// included, whose element `img` (declared `decl`) is the texture's cube view
+/// (`slot::samples_cube_element`): the texel `(x, y)` of face `f` (of cube `c`) at level `l` is
+/// the sample of that view, a depth one's depth its first component, through element 0 of its
 /// numeric type's sampler array (`slot::face_sampler_use`), the default sampler (nearest, every
 /// level: docs/RESOURCE-ID.md), at the direction of the texel's centre and at the explicit level
 /// `l`. On face `f` the centre is `(sc, tc) = ((2x + 1 − w) / w, (2y + 1 − h) / h)`, inside
@@ -1737,7 +1564,90 @@ fn cube_face_texel(
     Ok((texel, inb))
 }
 
-fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<ReadTexel> {
+/// The device's texel `texel` (a `vec4` of `f32`) of a `float` sampled colour image read at
+/// `image`, as Metal reads it where the texture's word names an extended-range format held as
+/// UNORM codes (`extended_unorm`): each channel by its code. A storage image's, a depth
+/// texture's, a texture buffer's, another class's and a slot's held raw
+/// (`ImageDecl::extended`) are `texel`.
+fn extended_texel(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    (image, decl): (ImageRef, &ImageDecl),
+    texel: SValue,
+    in_range: Option<super::extended_unorm::InRange<'_>>,
+) -> BResult<SValue> {
+    use super::extended_unorm::{self as xr, Lanes, Word};
+    let held = decl.usage == ImageUsage::Sampled
+        && decl.texel == TexelClass::Float
+        && !decl.depth
+        && decl.dim != Dim::Buffer
+        && decl.extended.is_none();
+    if !held {
+        return Ok(texel);
+    }
+    let word = match image {
+        ImageRef::Slot(index) => Word::Slot(index),
+        ImageRef::Heap { handle, .. } => Word::Heap(cx.operand(fb, handle)?),
+    };
+    xr::decoded(
+        cx,
+        fb,
+        word,
+        texel,
+        (Lanes::Texel, xr::Source::Texel),
+        in_range,
+    )
+}
+
+/// Whether an image of `decl` may hold a 4:2:2 texture's bytes (`super::chroma`): a `float` 2D
+/// sampled colour image, not an array, multisampled, or a slot's raw extended-range variant.
+fn chroma_image(decl: &ImageDecl) -> bool {
+    decl.usage == ImageUsage::Sampled
+        && decl.texel == TexelClass::Float
+        && decl.dim == Dim::D2
+        && !decl.arrayed
+        && !decl.multisampled
+        && !decl.depth
+        && decl.extended.is_none()
+}
+
+/// Whether a sampled read the device's robustness bounds is inside image `img`: its level below
+/// the level count (where it has one), its coordinate `coord` (`n` lanes) below the size at that
+/// level, and its sample below the sample count.
+fn unchecked_in_range(
+    fb: &mut FunctionBuilder<'_>,
+    img: SValue,
+    (coord, n): (SValue, u8),
+    level: Option<SValue>,
+    sample: Option<SValue>,
+) -> BResult<SValue> {
+    let mut ok = None;
+    let size = match level {
+        Some(l) => {
+            let levels = fb.query(ImageQuery::Levels, img)?;
+            ok = Some(fb.binary(BinOp::ULessThan, l, levels)?);
+            // A size query's level must be the image's.
+            let clamped = clamp_below(fb, l, levels, 1)?;
+            fb.query(ImageQuery::SizeLod(clamped), img)?
+        }
+        None => fb.query(ImageQuery::Size, img)?,
+    };
+    let lt = fb.binary(BinOp::ULessThan, coord, size)?;
+    let inside = if n == 1 { lt } else { fb.unary(UnOp::All, lt)? };
+    let mut ok = and(fb, ok, inside)?;
+    if let Some(s) = sample {
+        let samples = fb.query(ImageQuery::Samples, img)?;
+        let within = fb.binary(BinOp::ULessThan, s, samples)?;
+        ok = fb.binary(BinOp::LogicalAnd, ok, within)?;
+    }
+    Ok(ok)
+}
+
+fn read_texel<'c>(
+    cx: &mut EmitCx<'c>,
+    fb: &mut FunctionBuilder<'_>,
+    r: &Read,
+) -> BResult<ReadTexel> {
     // A two-plane 3D texture's read takes its first texel ([`planes_volume`]).
     let volume = decl_of(cx, &r.image).is_some_and(|d| planes_volume(&d));
     // A storage read's level is its level views'; a sampled read's, its `Lod`.
@@ -1763,12 +1673,12 @@ fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BR
             || r.sample.is_some()
             || r.level_views
             || r.srgb_codes
-            || r.storage_swizzle
             || r.extended.is_some();
         if other {
             return Err(cx.fail("a cube element's read of another form"));
         }
         let (texel, inb) = cube_face_texel(cx, fb, r, &decl, img)?;
+        let texel = extended_texel(cx, fb, (r.image, &decl), texel, None)?;
         let oob = out_of_bounds_texel(cx, fb, &decl, &r.image, r.alpha, flagged)?;
         let texel = fb.select(inb, texel, oob)?;
         let texel = from_image(fb, &decl, r.texel, texel)?;
@@ -1864,12 +1774,52 @@ fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BR
     } else {
         texel_memory(cx, fb, &r.image, r.coherent)?
     };
-    let texel = match sampled {
-        true => fb.fetch(img, coord, &ops)?,
-        false => fb.read(img, coord, &ops, mem)?,
+    // An own-pixel slot's fetch reads the pass's input attachment where its word says so
+    // (`fragment::input`), the element's texel elsewhere.
+    let in_place = match r.image {
+        ImageRef::Slot(index) if sampled => {
+            (cx.plan.families.texture.in_place.get(&index)).map(|colors| (index, colors.clone()))
+        }
+        _ => None,
     };
-    // An extended-range texel's value, decoded from its raw code before Metal's out-of-bounds
-    // texel is selected.
+    let texel = match (sampled, in_place) {
+        (true, Some((index, colors))) => {
+            let word = in_place_word(cx, fb, index)?;
+            let fetch = move |fb: &mut FunctionBuilder<'_>| fb.fetch(img, coord, &ops);
+            crate::lower::fragment::input::slot_texel(cx, fb, (word, &colors), fetch)?
+        }
+        (true, None) => fb.fetch(img, coord, &ops)?,
+        (false, _) => fb.read(img, coord, &ops, mem)?,
+    };
+    // A 4:2:2 texture's texel: its bytes decoded as Metal reads them, where the function decodes
+    // its texture (`super::chroma`).
+    let texel = match sampled && !volume && sample.is_none() && chroma_image(&decl) {
+        true => {
+            let bound = match r.image {
+                ImageRef::Slot(index) => super::chroma::Bound::Slot(index),
+                ImageRef::Heap { handle, .. } => super::chroma::Bound::Handle(handle),
+            };
+            let texel = super::chroma::read(cx, fb, (bound, img), coord, &ops, texel)?;
+            // A texture held as its planes: the texel converted from both, where the function
+            // converts its texture (`super::planes`).
+            super::planes::read(cx, fb, bound, (coord, &ops), texel)?
+        }
+        false => texel,
+    };
+    // An extended-range texel's value: a texture held as UNORM codes mapped where its word names
+    // one, a slot's raw code decoded, before Metal's out-of-bounds texel is selected. A read the
+    // device's robustness bounds tests its operands in the arm, whose zero texel is not Metal's.
+    let bounds: Option<super::extended_unorm::InRange<'_>> =
+        match (r.checked(), &through, sampled, volume) {
+            (false, None, true, false) => {
+                let n = coord_len(&decl);
+                Some(Box::new(move |fb: &mut FunctionBuilder<'_>| {
+                    unchecked_in_range(fb, img, (coord, n), level, sample)
+                }))
+            }
+            _ => None,
+        };
+    let texel = extended_texel(cx, fb, (r.image, &decl), texel, bounds)?;
     let texel = match r.extended {
         Some(form) => {
             let half = r.texel.conv == TexelConv::F16;
@@ -1885,16 +1835,6 @@ fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BR
         None => texel,
     };
     let texel = from_image(fb, &decl, r.texel, texel)?;
-    // A swizzled texture's swizzle at a storage slot, on the converted texel.
-    let texel = match (r.storage_swizzle, r.image) {
-        (true, ImageRef::Slot(index)) => {
-            let Some(word) = cx.decl.families.texture.swizzle.get(&index).copied() else {
-                return Err(cx.fail(format!("texture slot {index} has no swizzle constant")));
-            };
-            swizzled_texel(cx, fb, r.texel, texel, word)?
-        }
-        _ => texel,
-    };
     // A read through a sampler's border texel, and its zero past its level or layer.
     let texel = match &through {
         Some((state, a)) => through::finish(cx, fb, r, (state, a), texel, None)?,
@@ -1920,16 +1860,6 @@ fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResul
     };
     let coord = volume.map_or(coord, |(at, _)| at);
     let v = cx.operand(fb, w.value)?;
-    // A swizzled texture's swizzle at a storage slot, undone on the value.
-    let v = match (w.swizzle, w.image) {
-        (true, ImageRef::Slot(index)) => {
-            let Some(word) = cx.decl.families.texture.swizzle.get(&index).copied() else {
-                return Err(cx.fail(format!("texture slot {index} has no swizzle constant")));
-            };
-            unswizzled(cx, fb, w.texel, v, word)?
-        }
-        _ => v,
-    };
     // An extended-range texel's raw code, encoded as Metal writes it.
     let texel = match w.extended {
         Some(form) => crate::lower::arith::extended_range::encode(fb, form, v)?,
