@@ -4521,6 +4521,7 @@ unsafe fn unfit(
 ) -> Option<OverCause> {
     let Bind::InPlace {
         base,
+        captured,
         memory_type,
         block_len,
         at,
@@ -4531,6 +4532,11 @@ unsafe fn unfit(
     else {
         return None;
     };
+    // A linear image alias on capture/replay memory can read different bytes than its
+    // buffer. Keep replayable buffer textures on the synchronized image-copy path.
+    if captured {
+        return Some(OverCause::ImageMemory);
+    }
     let color = vk::ImageSubresource {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         mip_level: 0,
@@ -4642,6 +4648,7 @@ fn over_bind(
     OverBind {
         bind: Bind::InPlace {
             memory: memory.device_memory(),
+            captured: core.capture_replay && core.pool.capture_info(memory).is_some(),
             base: memory.base(),
             memory_type,
             handle,
@@ -4702,6 +4709,7 @@ enum Bind {
     /// there ([`in_reach`]).
     InPlace {
         memory: vk::DeviceMemory,
+        captured: bool,
         base: u64,
         memory_type: u32,
         handle: Option<vk::ExternalMemoryHandleTypeFlags>,
