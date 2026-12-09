@@ -1450,9 +1450,14 @@ impl Drop for TextureInner {
             {
                 core.counters.fall(Gauge::TexturesCopiedOver);
                 match named.buffer.held().1 {
-                    // Its buffer keeps its image where a copy back is owed
-                    // (`crate::over::ManagedOvers`).
-                    Some(_) => named.buffer.over_entries().release(self.id),
+                    // Its buffer keeps its image where a copy back is owed, which the next
+                    // submission makes (`crate::over::ManagedOvers`).
+                    Some(_) => {
+                        if named.buffer.over_entries().release(self.id) {
+                            core.counters.count(Metric::ManagedOverReleases);
+                            core.work.owe_back(&named.buffer);
+                        }
+                    }
                     None => {
                         core.copied_overs.fetch_sub(1, Ordering::Relaxed);
                     }
@@ -1562,6 +1567,9 @@ impl Device {
     /// [`Refusal::TextureBufferNotOverBuffer`] for a texture buffer's descriptor;
     /// [`Gap::TextureFormat`];
     /// [`Limit::MemoryAllocations`] where its memory would take the device past its count;
+    /// [`Limit::HostMemory`] where its memory of its own, spilled out of device-local memory,
+    /// would take the runtime's host memory past
+    /// [`DeviceOptions::host_memory_limit`](crate::DeviceOptions::host_memory_limit);
     /// [`Error::Vulkan`] where the image or its memory cannot be made; [`Error::Quiesced`].
     pub fn new_texture(
         &self,
@@ -1712,11 +1720,11 @@ impl Device {
                 let Some(unit) = plan.unit.filter(|unit| unit.block == [1, 1]) else {
                     break;
                 };
-                let Some((pitch, _, _)) = linear_layout(core, &d, &shape, &plan) else {
+                let Some((layout, _)) = linear_layout(core, &d, &shape, &plan) else {
                     break;
                 };
                 texel = u64::from(unit.bytes);
-                rows.push((u64::from(width * unit.bytes), pitch));
+                rows.push((u64::from(width * unit.bytes), layout.row_pitch));
             }
             if rows.len() < WIDTHS.len() {
                 continue;
@@ -1733,7 +1741,7 @@ impl Device {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn linear_memory_alignment(&self, d: &TextureDescriptor) -> Option<u64> {
         let (shape, plan, _) = self.prepare(d).ok()?;
-        linear_layout(self.core(), d, &shape, &plan).map(|(_, _, align)| align)
+        linear_layout(self.core(), d, &shape, &plan).map(|(_, align)| align)
     }
 
     /// For the device tests: the bytes from its first texel that the device's linear image of `d`
@@ -1741,7 +1749,19 @@ impl Device {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn linear_subresource_size(&self, d: &TextureDescriptor) -> Option<u64> {
         let (shape, plan, _) = self.prepare(d).ok()?;
-        linear_layout(self.core(), d, &shape, &plan).map(|(_, size, _)| size)
+        linear_layout(self.core(), d, &shape, &plan).map(|(layout, _)| layout.size)
+    }
+
+    /// For the device tests: the subresource layout of the device's linear image of `d` and its
+    /// memory alignment, the layout [`Device::minimum_linear_texture_alignment`] reads its pitch
+    /// from; `None` where the device makes none.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn linear_layout_of(
+        &self,
+        d: &TextureDescriptor,
+    ) -> Option<(vk::SubresourceLayout, u64)> {
+        let (shape, plan, _) = self.prepare(d).ok()?;
+        linear_layout(self.core(), d, &shape, &plan)
     }
 
     /// `MTLHeap`'s `newTextureWithDescriptor:`, at `index`: a texture as [`Device::new_texture`]
@@ -1982,7 +2002,7 @@ impl Device {
             return Err(Error::Refused(Refusal::DrawableDescriptor));
         }
         let core = self.core();
-        let plan = form(core, &d, usage)?;
+        let plan = form(core.translator.profile(), &d, usage)?;
         if plan.format != swapchain.image_format {
             return Err(Error::Refused(Refusal::DrawableFormat {
                 pixel_format: d.pixel_format,
@@ -2289,6 +2309,9 @@ impl Device {
         let (bind, mut block) = match source {
             Source::Plain | Source::Managed(..) => (Bind::Pooled, None),
             Source::Heap(block, heap, offset) => {
+                // Its writes change the block's bytes unseen by the copies over buffers
+                // (`crate::over::PrivateOvers`).
+                block.unseen_writers.store(true, Ordering::Relaxed);
                 let bind = Bind::Heap {
                     memory: block.memory.device_memory(),
                     class: block.memory.class,
@@ -2677,13 +2700,11 @@ impl Device {
             let image = Arc::clone(texture.inner.imaged());
             (buffer.over_entries()).add(texture.inner.id, image, copy, copy.range);
         }
-        // Over an exported block, the submissions keep what changes its bytes
-        // (`crate::over::ExportedOvers`).
-        if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.exported) {
-            if let Some(addressed) = &buffer.held().0.addressed {
-                core.work
-                    .exported_over(&texture.inner, &copy, Arc::clone(addressed));
-            }
+        // Over a block no host write reaches, the submissions keep what changes its bytes
+        // (`crate::over::PrivateOvers`).
+        if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.on_events) {
+            core.work
+                .private_over(&texture.inner, &copy, buffer.held().0);
         }
         Ok(texture)
     }
@@ -3124,10 +3145,11 @@ fn check_places(
 /// the answer: memory that did not spill, of a block of the runtime's own or a dma-buf's one
 /// import, for a format and usage the device makes linear images of (for that dma-buf, where the
 /// image binds in its memory), with every format feature its optimal image has that the usage
-/// uses, and, where its image is extended for its views' storage (`Plan::extended`), extended
-/// too. Where the texture is the counted copy, why ([`OverCause`]). Where it lies in place in a
-/// block of the runtime's own, whether its linear image takes the colour attachment usage for
-/// a pass's resolves (`Plan::linear_resolves`).
+/// uses in each format it lists for its views ([`linear_keeps`]), and, where its image is
+/// extended for its views' storage (`Plan::extended`), extended too. Where the texture is the
+/// counted copy, why ([`OverCause`]). Where it lies in place in a block of the runtime's own,
+/// whether its linear image takes the colour attachment usage for a pass's resolves
+/// (`Plan::linear_resolves`).
 fn check_over(
     core: &Core,
     d: &TextureDescriptor,
@@ -3203,18 +3225,15 @@ fn check_over(
     let fits = |max: Option<vk::Extent3D>| {
         max.is_some_and(|max| d.width <= max.width && d.height <= max.height)
     };
-    let (linear, optimal) = core.format_features(plan.format);
-    // Its linear image's query, and its linear tiling's features of each use its optimal tiling
-    // holds: its format's, and an extended plan's other formats' storage (`Plan::extended`).
+    let (linear, _) = core.format_features(plan.format);
+    // Its linear image's query, and whether its linear tiling keeps the features of each use its
+    // optimal tiling holds ([`linear_keeps`]).
     let held = |plan: &Plan| {
         let extent = fits(linear_extent(core, shape, plan, laid.handle()));
-        let stored = !plan.extended
-            || (plan.view_formats.iter()).all(|&format| {
-                let (linear, optimal) = core.format_features(format);
-                linear.contains(optimal & kept_features(vk::ImageUsageFlags::STORAGE))
-            });
-        let features = linear.contains(optimal & kept_features(plan.usage)) && stored;
-        (extent, features)
+        (
+            extent,
+            linear_keeps(plan, |format| core.format_features(format)),
+        )
     };
     let (extent, features) = held(plan);
     // An extended plan's linear image the device makes plain but not extended is the counted
@@ -3267,6 +3286,57 @@ fn check_over(
     } else {
         Ok(laid)
     })
+}
+
+/// Whether a linear image of `plan` keeps, in each format it lists for its views (its own where
+/// it lists none), every feature that format's optimal tiling has of those the image's usage is
+/// used by in a view of that format ([`kept_features`]). A view of a linear image has its own
+/// format's linear tiling's features (Vulkan's "Image View Format Features"), not the optimal
+/// tiling's the translator's profile answers: a texture atomic through an `R32Uint` view of an
+/// `RGBA8Unorm` texture in place takes `R32_UINT`'s linear tiling's
+/// `VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT` (`VUID-vkCmdDispatch-None-02691`), and a view's
+/// storage usage its linear tiling's `VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT`
+/// (`VUID-VkImageViewCreateInfo-usage-02275`). An image extended for its views' storage
+/// (`Plan::extended`) has the storage usage, so each format it lists keeps its storage.
+/// `features` answers a format's linear tiling's features, then its optimal tiling's
+/// ([`Core::format_features`]).
+fn linear_keeps(
+    plan: &Plan,
+    features: impl Fn(vk::Format) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2),
+) -> bool {
+    let own = [plan.format];
+    let listed = match plan.view_formats.is_empty() {
+        true => &own[..],
+        false => &plan.view_formats[..],
+    };
+    (listed.iter()).all(|&format| {
+        let (linear, optimal) = features(format);
+        linear.contains(optimal & kept_features(format, plan.usage))
+    })
+}
+
+/// For the device tests: each format `texture`'s image lists for its views (its own where it
+/// lists none), with the features its device's linear tiling of it lacks of those its optimal
+/// tiling has that the image's usage is used by in a view of it ([`kept_features`]); none where it
+/// lacks none.
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+pub(crate) fn linear_losses(texture: &Texture) -> Vec<(vk::Format, vk::FormatFeatureFlags2)> {
+    let inner = texture.object();
+    let image = inner.imaged();
+    let own = [image.format];
+    let listed = match image.view_formats.is_empty() {
+        true => &own[..],
+        false => &image.view_formats[..],
+    };
+    (listed.iter())
+        .map(|&format| {
+            let (linear, optimal) = inner.core.format_features(format);
+            (
+                format,
+                optimal & kept_features(format, image.usage) & !linear,
+            )
+        })
+        .collect()
 }
 
 /// Why a texture over a buffer in `own`'s memory, which no in-place image takes
@@ -3337,22 +3407,30 @@ fn over_texel(d: &TextureDescriptor, plan: &Plan) -> Result<u64, Error> {
     Ok(u64::from(unit.bytes))
 }
 
-/// The format features an image of `usage` is used by, which a linear image is to keep where the
-/// device's optimal image of its format has them: copies (a blit encoder's copies and fills are
-/// transfers; the runtime records no image blit); sampling and its linear filter; a shader's
-/// reads, writes and atomics without a format; rendering and blending. A texture over a buffer
-/// takes this test, as a surface plane in place does (`crate::surface::held_usage`).
-pub(crate) fn kept_features(usage: vk::ImageUsageFlags) -> vk::FormatFeatureFlags2 {
+/// The format features an image of `usage` is used by in a view of `format`, which a linear image
+/// is to keep where the device's optimal image of that format has them: copies (a blit encoder's
+/// copies and fills are transfers; the runtime records no image blit); sampling and its linear
+/// filter; a shader's reads and writes without a format; its atomics, in `R32_UINT` and
+/// `R32_SINT` alone; rendering and blending. A texture atomic reaches an image only through a view
+/// of one of those two formats: Metal's texture atomics need an `R32Uint` or `R32Sint` texture,
+/// and the translator refuses an atomic on a texture of any other texel type (`atomic_format` in
+/// its `lower::texture::slot`), so no other format's optimal atomic is asked of its linear tiling.
+/// A texture over a buffer takes this test in each format its image lists ([`linear_keeps`]), as
+/// a surface plane in place does in its own (`crate::surface::held_usage`).
+pub(crate) fn kept_features(
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> vk::FormatFeatureFlags2 {
     type F = vk::FormatFeatureFlags2;
     let mut kept = F::TRANSFER_SRC | F::TRANSFER_DST;
     if usage.contains(vk::ImageUsageFlags::SAMPLED) {
         kept |= F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR;
     }
     if usage.contains(vk::ImageUsageFlags::STORAGE) {
-        kept |= F::STORAGE_IMAGE
-            | F::STORAGE_IMAGE_ATOMIC
-            | F::STORAGE_READ_WITHOUT_FORMAT
-            | F::STORAGE_WRITE_WITHOUT_FORMAT;
+        kept |= F::STORAGE_IMAGE | F::STORAGE_READ_WITHOUT_FORMAT | F::STORAGE_WRITE_WITHOUT_FORMAT;
+        if matches!(format, vk::Format::R32_UINT | vk::Format::R32_SINT) {
+            kept |= F::STORAGE_IMAGE_ATOMIC;
+        }
     }
     if usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
         kept |= F::COLOR_ATTACHMENT | F::COLOR_ATTACHMENT_BLEND;
@@ -3485,15 +3563,15 @@ pub(crate) fn in_reach(size: u64, reach: Option<u64>) -> bool {
     reach.is_none_or(|reach| size <= reach)
 }
 
-/// The row pitch, the subresource's size and the memory alignment of a linear image of `d`,
-/// `shape` and `plan`, where the device makes one: the image is made, read and destroyed, never
-/// bound.
+/// The subresource layout (its offset, size and row pitch among them) and the memory alignment
+/// of a linear image of `d`, `shape` and `plan`, where the device makes one: the image is made,
+/// read and destroyed, never bound.
 fn linear_layout(
     core: &Core,
     d: &TextureDescriptor,
     shape: &Shape,
     plan: &Plan,
-) -> Option<(u64, u64, u64)> {
+) -> Option<(vk::SubresourceLayout, u64)> {
     let max = linear_extent(core, shape, plan, None)?;
     if d.width > max.width || d.height > max.height {
         return None;
@@ -3519,7 +3597,7 @@ fn linear_layout(
         device.destroy_image(image, None);
         (layout, requirements)
     };
-    Some((layout.row_pitch, layout.size, requirements.alignment))
+    Some((layout, requirements.alignment))
 }
 
 /// The checks a texture's descriptor and a view's both take, with the shape and the usage taken:
@@ -3701,7 +3779,8 @@ fn planned(
     shape: &Shape,
     extend: bool,
 ) -> Result<Plan, Error> {
-    let mut plan = form(core, d, usage)?;
+    let profile = core.translator.profile();
+    let plan = form(profile, d, usage)?;
     let pf = d.pixel_format;
     let gap = |cause| {
         Error::Unsupported(Gap::TextureFormat {
@@ -3719,29 +3798,7 @@ fn planned(
     {
         return Err(gap(TextureFormatCause::SecondPlane));
     }
-    let profile = core.translator.profile();
-    let (mut view_formats, stored) = view_formats(profile, pf, usage, &plan);
-    // A texture that renders through its word is an image of the word's format that lists its
-    // own (`Plan::attachment_word`).
-    if let Some(word) = plan.attachment_word {
-        let word: vk::Format = word.word_format().into();
-        if view_formats.is_empty() {
-            view_formats.push(plan.format);
-        }
-        if !view_formats.contains(&word) {
-            view_formats.push(word);
-        }
-    }
-    plan.view_formats = view_formats;
-    plan.extended = extend
-        && stored
-        && !plan.storage
-        && usage.contains(TextureUsage::SHADER_WRITE)
-        && !multisampled(d.texture_type);
-    if plan.extended {
-        plan.usage |= vk::ImageUsageFlags::STORAGE;
-        plan.twin = srgb_twin(profile, pf, usage).filter(|twin| plan.view_formats.contains(twin));
-    }
+    let mut plan = listed(profile, d, usage, plan, extend);
     // A square 2D array of six slices or more is made cube-compatible where the device's image
     // format query takes the flag (`Plan::cube`).
     let mut cube =
@@ -3891,6 +3948,43 @@ fn planned(
     Ok(plan)
 }
 
+/// `form`'s `plan` of a texture of `d` and `usage`, with the formats its image lists for its views
+/// ([`view_formats`], and its word's where it renders through it, `Plan::attachment_word`), and
+/// extended for their storage where `extend` and the texture takes it (`Plan::extended`): the
+/// parts of [`planned`]'s plan that the device profile alone decides.
+fn listed(
+    profile: &metal2vulkan::device::DeviceProfile,
+    d: &TextureDescriptor,
+    usage: TextureUsage,
+    mut plan: Plan,
+    extend: bool,
+) -> Plan {
+    let pf = d.pixel_format;
+    let (mut view_formats, stored) = view_formats(profile, pf, usage, &plan);
+    // A texture that renders through its word is an image of the word's format that lists its
+    // own (`Plan::attachment_word`).
+    if let Some(word) = plan.attachment_word {
+        let word: vk::Format = word.word_format().into();
+        if view_formats.is_empty() {
+            view_formats.push(plan.format);
+        }
+        if !view_formats.contains(&word) {
+            view_formats.push(word);
+        }
+    }
+    plan.view_formats = view_formats;
+    plan.extended = extend
+        && stored
+        && !plan.storage
+        && usage.contains(TextureUsage::SHADER_WRITE)
+        && !multisampled(d.texture_type);
+    if plan.extended {
+        plan.usage |= vk::ImageUsageFlags::STORAGE;
+        plan.twin = srgb_twin(profile, pf, usage).filter(|twin| plan.view_formats.contains(twin));
+    }
+    plan
+}
+
 /// Whether a format held so gives Metal's values through its view, with no conversion in the
 /// shader but the one every identity function makes where a texture's word names it: an
 /// extended-range format held as the UNORM codes of its bits (`ExtendedRangeUnorm`), whose
@@ -4025,7 +4119,11 @@ fn chroma_pairs_use(d: &TextureDescriptor, usage: TextureUsage) -> Result<(), Er
 /// whose word's integer format it renders (`WordAttachment::of`), renders through a view of its
 /// word ([`Plan`]'s `attachment_word`), in an image of the word's format: its own format is asked
 /// for its other usages, and must hold the texels directly, as its views read the word's bits.
-fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan, Error> {
+fn form(
+    profile: &metal2vulkan::device::DeviceProfile,
+    d: &TextureDescriptor,
+    usage: TextureUsage,
+) -> Result<Plan, Error> {
     let pf = d.pixel_format;
     let gap = |cause| {
         Error::Unsupported(Gap::TextureFormat {
@@ -4041,7 +4139,6 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
     let word = (TextureWord::of(pf, d.swizzle))
         .ok_or_else(|| gap(TextureFormatCause::Word))?
         .0;
-    let profile = core.translator.profile();
     let render = usage.contains(TextureUsage::RENDER_TARGET);
     let attachment_word = (render && !multisampled(d.texture_type))
         .then(|| WordAttachment::of(pf, profile))
@@ -4937,13 +5034,15 @@ impl Made {
                 .memory_type_index(memory_type)
                 .push_next(&mut own);
             // SAFETY: the type, and each a spill takes, is one the image's requirements allow, and
-            // the allocation its own.
+            // the allocation its own. Its first type is device-local, so the allocation takes host
+            // charge only where it spills.
             let (memory, spilled) = unsafe {
                 memory::allocate_spilling(
                     core,
                     MemoryClass::Private,
                     bits,
                     &allocate,
+                    requirements.size,
                     Some(Site::Texture),
                 )
             }?;
@@ -5036,6 +5135,8 @@ impl Made {
                     core.counters.fall(Gauge::Blocks);
                     core.counters.fall_by(Gauge::TextureOwnBytes, bytes);
                     core.counters.fall_by(Gauge::SpilledBytes, spilled);
+                    // The host charge of a spilled one; one in the Private type took none.
+                    core.counters.fall_by(Gauge::HostBytes, spilled);
                 }
                 Some(Backing::Placed(place)) => core.places.release(core, place),
                 // A surface's plane images are made by `crate::surface` and `crate::d3d11`,
@@ -6022,7 +6123,7 @@ impl Texture {
         // A view takes its descriptor's checks but the swizzle's with its usage, which Metal
         // makes of a texture's own descriptor alone.
         let (shape, usage) = checked(&d)?;
-        let mut plan = form(&inner.core, &d, usage)?;
+        let mut plan = form(inner.core.translator.profile(), &d, usage)?;
         // A view of a format with a second plane, or of a texture holding one, that shaders read
         // or a pass renders: in the texture's own format, over a second plane the texture holds,
         // it takes that plane of its own levels and slices (its element of set 2 below, and a
@@ -7965,7 +8066,7 @@ pub(crate) trait TextureObject {
             shared: named.buffer.is_shared(),
             class: device_copy.is_none().then_some(block.memory.class),
             imported: device_copy.is_none() && block.memory.imported(),
-            exported: device_copy.is_none() && block.memory.exported(),
+            on_events: device_copy.is_none() && block.memory.host_unwritten(),
             kind: OverCopyKind {
                 cause,
                 pixel_format: d.pixel_format,
@@ -7998,6 +8099,19 @@ pub(crate) trait TextureObject {
     fn place(&self) -> Option<(BlockId, u64)> {
         match &self.object().imaged().backing {
             Backing::Placed(place) => Some((place.block(), place.offset)),
+            _ => None,
+        }
+    }
+
+    /// For the device tests: the memory its image is placed in, as the allocation and the offset
+    /// there; `None` for an image of no place.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    fn placed_memory(&self) -> Option<(crate::AllocationId, u64)> {
+        match &self.object().imaged().backing {
+            Backing::Placed(place) => {
+                let memory = self.object().core.places.memory_of(*place);
+                Some(memory.expect("a placed texture's block is in the set"))
+            }
             _ => None,
         }
     }
@@ -8143,7 +8257,9 @@ impl Buffer {
     /// (`Device::import_dma_bufs` on Unix, whose buffer is sparse), and over a buffer in an
     /// exported block ([`Device::new_exported_block`], whose memory is dedicated to its buffer), the
     /// texture is an optimal image of its own, which the device copies the bytes shaders reach
-    /// into and back (`crate::over`): over a Shared buffer once a submission, over a Managed
+    /// into and back (`crate::over`): over a Shared buffer once a submission; over a Private
+    /// buffer, or one in an exported block, whose bytes no host write reaches, once after each
+    /// event that changes them (the crate's README, Textures over a buffer); over a Managed
     /// buffer's device copy only at Metal's Managed events. Each copy counts in
     /// [`Metrics::over_copies`](crate::Metrics::over_copies).
     ///
@@ -8995,7 +9111,7 @@ impl Device {
             None => None,
         };
         // A storage element at an index reaches the bytes outside every bound slot, as an
-        // address does (`crate::over::ExportedOvers`).
+        // address does (`crate::over::PrivateOvers`).
         if index.is_some() && elements[1] {
             buffer.address_out();
         }
@@ -9090,9 +9206,10 @@ pub(crate) struct OverCopy {
     pub(crate) class: Option<MemoryClass>,
     /// The bytes shaders reach are in an imported block (`Metrics::over_copies_imported`).
     pub(crate) imported: bool,
-    /// The bytes shaders reach are in an exported block, whose copies in wait for an event that
-    /// changes them (`crate::over::ExportedOvers`).
-    pub(crate) exported: bool,
+    /// The bytes shaders reach are in a block no host write reaches
+    /// (`crate::memory::Memory::host_unwritten`), whose copies in wait for an event that changes
+    /// them (`crate::over::PrivateOvers`).
+    pub(crate) on_events: bool,
     /// Why the texture is not in place (the pair of [`Metrics`](crate::Metrics) its copies count
     /// in too), and its pixel format, size and usage: the kind its copies name
     /// ([`Counters::over_copy_kinds`]).
@@ -9393,3 +9510,11 @@ impl Texture {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/over_listed.rs"]
+mod listed_tests;
+
+#[cfg(test)]
+#[path = "tests/sampled_view.rs"]
+mod sampled_view_tests;

@@ -31,7 +31,7 @@ use crate::submit_calls::SubmitCalls;
 use crate::times::{StampPools, Ticks};
 use crate::visibility::OcclusionPools;
 use ash::vk;
-use metal2vulkan::device::{ApiVersion, DeviceDescription};
+use metal2vulkan::device::{ApiVersion, DeviceDescription, KERNEL_BUFFER_BINDINGS};
 use metal2vulkan::metal::{ArgumentBuffersTier, ReadWriteTextureTier};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -51,8 +51,8 @@ use std::time::{Duration, Instant};
 /// a sampler state it used is the object alone.
 ///
 /// The runtime runs four threads: the block-maker, which makes the pool's allocations ahead of need
-/// and the runtime's fixed-size internals (the zero source, the parameter ring's blocks and the
-/// staging region) off every caller's thread, and frees device memory; the submit thread, which
+/// and the runtime's fixed-size internals (the zero source and the parameter ring's blocks) off
+/// every caller's thread, and frees device memory; the submit thread, which
 /// runs every scheduled handler; the completion thread, which runs every completed handler and
 /// listener; and the reaper, which frees the semaphores and command pools the others give up, one
 /// at a time, so no driver free runs on the completion thread. The device is torn down when the
@@ -319,6 +319,16 @@ pub(crate) struct Core {
     /// of device memory, before the driver is called.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fail_private: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many more Shared allocations of the Shared type fail as out of
+    /// host memory, before the driver is called.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fail_shared: std::sync::atomic::AtomicU32,
+    /// For the device tests: where nonzero, the count of live allocations the pool's allocations
+    /// and textures' allocations of their own are held to ([`memory::allocate_spilling`]), in
+    /// place of [`max_allocations`](Self::max_allocations) where it is lower: their stand-in for a
+    /// device at its `maxMemoryAllocationCount`.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) allocation_cap: std::sync::atomic::AtomicU32,
     /// For the device tests: how many more begins of a command buffer's recording
     /// (`command::Building::begin`) fail as `vkBeginCommandBuffer` out of host memory, before the
     /// driver is called.
@@ -334,6 +344,25 @@ pub(crate) struct Core {
     /// memory, before the driver is called.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fail_waits: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many more of the submit thread's `vkQueueSubmit2` calls fail as
+    /// out of device memory, before the driver is called, once [`pass_submits`](Self::pass_submits)
+    /// more have gone to the driver.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fail_submits: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many more of the submit thread's `vkQueueSubmit2` calls go to the
+    /// driver before [`fail_submits`](Self::fail_submits) takes the next.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) pass_submits: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many more begins of an upload's command buffer
+    /// (`submit::Upload::begin`) fail as `vkBeginCommandBuffer` out of device memory, in place of
+    /// the driver's calls, the upload's recorder taken and given back.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fail_record_begins: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many more ends of an upload's command buffer
+    /// (`submit::Upload::end`) fail as `vkEndCommandBuffer` out of device memory, in place of the
+    /// driver's call.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fail_record_ends: std::sync::atomic::AtomicU32,
     /// For the device tests: where nonzero, the private arena's budget in place of the device's
     /// ([`Core::arena_budget`]), so a small dispatch splits.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -356,6 +385,19 @@ pub(crate) struct Core {
     /// its read (`texture::linear_extent`).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) linear_inputs_refused: AtomicBool,
+    /// For the device tests: the linear tiling of `R32_UINT` and `R32_SINT` lacks
+    /// `VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT`, as a device's may where its optimal tiling
+    /// has it. It exists in device test builds alone, and so does its read
+    /// ([`Core::format_features`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) linear_atomics_dropped: AtomicBool,
+    /// For the device tests: the linear tiling of every format lacks
+    /// `VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT` and
+    /// `VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT`, as a device's may where its optimal tiling
+    /// has them. It exists in device test builds alone, and so does its read
+    /// ([`Core::format_features`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) linear_attachments_dropped: AtomicBool,
     /// The private arena's last block (`crate::arena`).
     pub(crate) arena: crate::arena::Last,
     /// For the device tests: nanoseconds added to the host time of each calibration read, as a
@@ -367,8 +409,9 @@ pub(crate) struct Core {
     /// in raw ticks ([`Stamped`](crate::times::Stamped)).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) stamped: Mutex<Vec<crate::times::Stamped>>,
-    /// For the device tests: where set, the making of the staging region meets the test at
-    /// the barrier twice before it allocates, once parked and once released.
+    /// For the device tests: where set, the next making of the staging region takes the barrier
+    /// and meets the test at it twice before it allocates, once parked and once released; a
+    /// later making finds none and meets nothing.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) park_region: Mutex<Option<Arc<std::sync::Barrier>>>,
     /// For the device tests: what the block-maker thread does with the internals asked of it
@@ -441,6 +484,11 @@ pub(crate) struct Core {
     pub(crate) copied_overs: AtomicUsize,
     /// The device's compute limits.
     pub(crate) limits: EncoderLimits,
+    /// A kernel the runtime lowers reads its constant-space arguments through uniform buffers of
+    /// set 0 (`LoweringInputs::uniform_constant_buffers`): the translator's profile binds them so
+    /// (`DeviceProfile::binds_constant_buffers`) and set 1 holds them beside set 0's storage
+    /// buffers ([`Capabilities::constant_views`](crate::floor::Capabilities::constant_views)).
+    pub(crate) constant_views: bool,
     /// The parameter ring.
     pub(crate) ring: Ring,
     /// The device's own ranges a shader reaches by device address, live and lately freed, for a
@@ -457,6 +505,9 @@ pub(crate) struct Core {
     pub(crate) caches: Caches,
     /// [`DeviceOptions::stage_memory_ceiling`], kept with a memory breach and compared at a make.
     pub(crate) stage_memory_ceiling: u64,
+    /// [`DeviceOptions::host_memory_limit`], which each allocation that holds host memory is
+    /// compared with ([`memory::allocate_spilling`]); the most a `u64` holds where it is `None`.
+    pub(crate) host_memory_limit: u64,
     /// This device life's id, kept with a time breach and compared at a make
     /// (`crate::stage::life`).
     pub(crate) stage_life: u64,
@@ -556,6 +607,20 @@ pub struct DeviceOptions {
     /// breach entry that holds no ceiling counts as kept under 0, the default, so on a device
     /// given 0 every memory breach refuses.
     pub stage_memory_ceiling: u64,
+    /// No Metal counterpart: the most bytes the runtime holds in host memory at once for the
+    /// pool's Shared allocations and for Private memory that spilled out of the Private memory
+    /// type, a block's allocation or a texture's own
+    /// ([`Gauges::host_bytes`](crate::Gauges::host_bytes)). It is a contract value the consumer
+    /// computes from the memory it gives the program; the runtime takes no other path by it, on
+    /// any device. An allocation that would take those bytes past it is refused before the
+    /// driver is called ([`Limit::HostMemory`](crate::Limit::HostMemory)), where it still would
+    /// once the pool has freed its idle allocations whose work completed; an allocation the
+    /// block-maker thread makes ahead of need that it refuses is not made, and is made once the
+    /// bytes fall. The staging of copies between textures and the CPU, the parameter ring's
+    /// blocks, imported memory and Private memory in the Private type count against no limit.
+    /// `None`, the default, is no limit. Metal's nearest counterpart is
+    /// `recommendedMaxWorkingSetSize`, which this does not implement.
+    pub host_memory_limit: Option<u64>,
     /// For the device tests: what the block-maker thread does with the internals asked of it,
     /// from its first work on.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -601,12 +666,13 @@ impl Device {
     /// presenting; where it has one, presenting shares the runtime's queue and its lock. It makes
     /// one allocation of each memory class for blocks, then starts the block-maker thread, the
     /// submit thread and the completion thread. The block-maker thread's first work, after the call
-    /// returns, is the runtime's fixed-size internals: the zero source (64 KiB), the parameter
-    /// ring's first block (2 MiB) and the staging region (16 MiB). A call that needs one before it
-    /// is made waits for that make, counted in
-    /// [`Metrics::maker_waits`](crate::Metrics::maker_waits); where the make failed, the call
-    /// makes it on its own thread. After that the thread makes a class's next allocation while
-    /// the class holds no wholly free unit (16 MiB that no block holds).
+    /// returns, is the runtime's fixed-size internals: the zero source (64 KiB) and the parameter
+    /// ring's first block (2 MiB). A call that needs one before it is made waits for that make,
+    /// counted in [`Metrics::maker_waits`](crate::Metrics::maker_waits); where the make failed,
+    /// the call makes it on its own thread. The staging region (16 MiB) is made by the first copy
+    /// between a texture and the CPU, on its thread. After that the thread makes a class's next
+    /// allocation while the class holds no wholly free unit (16 MiB that no block holds) and the
+    /// device is in use.
     ///
     /// Err: [`Error::BelowFloor`] with every item the device lacks; [`Error::Vulkan`] where a
     /// Vulkan call fails; [`Error::Thread`]; [`Error::Translation`] where the translator takes no
@@ -821,10 +887,20 @@ impl Device {
         );
         // The translator's window: the device's `maxPushConstantsSize` up to 256 bytes.
         let window = translator.profile().push_window();
-        // Whether a kernel reaches its buffer arguments through set 0's storage buffers, and
-        // whether the device's limits hold set 2, the second-plane array.
-        let buffers = translator.profile().binds_kernel_buffers();
-        let planes = translator.profile().second_planes();
+        // Set 0's bindings: a kernel's storage buffers where it reaches its buffer arguments
+        // through them, and its uniform buffers past them where it reaches its constant-space
+        // arguments through those (`crate::arrays::buffer_bindings`); and whether the device's
+        // limits hold set 2, the second-plane array.
+        let profile = translator.profile();
+        // Constant-space arguments through uniform buffers where the translator's profile binds
+        // them so and set 1 holds them beside set 0's storage buffers (`Core::constant_views`).
+        let constant_views = profile.binds_constant_buffers() && capabilities.constant_views;
+        let buffers = match (profile.binds_kernel_buffers(), constant_views) {
+            (false, _) => 0,
+            (true, false) => KERNEL_BUFFER_BINDINGS,
+            (true, true) => 2 * KERNEL_BUFFER_BINDINGS,
+        };
+        let planes = profile.second_planes();
         // A device without the attachment feedback loop reads a colour attachment at the
         // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
         let inputs = !capabilities.feedback_loop;
@@ -946,6 +1022,7 @@ impl Device {
             max_framebuffer_layers: limits.max_framebuffer_layers,
             arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
+            max_vertex_stride: limits.max_vertex_input_binding_stride,
         };
         let resolve_modes = ResolveModes {
             depth: vulkan12.supported_depth_resolve_modes,
@@ -1006,11 +1083,23 @@ impl Device {
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_private: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fail_shared: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            allocation_cap: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_begins: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_wakes: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_waits: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fail_submits: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            pass_submits: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fail_record_begins: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fail_record_ends: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             arena_budget: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1019,6 +1108,10 @@ impl Device {
             extended_attachment_refused: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             linear_inputs_refused: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            linear_atomics_dropped: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            linear_attachments_dropped: AtomicBool::new(false),
             arena: Mutex::new(Weak::new()),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             calibration_lateness: std::sync::atomic::AtomicU64::new(0),
@@ -1055,13 +1148,21 @@ impl Device {
             texels,
             copied_overs: AtomicUsize::new(0),
             limits,
-            ring: Ring::new(translator.profile().buffer_base_alignment()),
+            constant_views,
+            ring: Ring::new(
+                translator.profile().buffer_base_alignment(),
+                match constant_views {
+                    true => metal2vulkan::device::CONSTANT_COPY_ALIGNMENT,
+                    false => 0,
+                },
+            ),
             spans: crate::fault::Spans::default(),
             ids: Ids::new(),
             heap_ids: HeapIds::default(),
             translator,
             caches,
             stage_memory_ceiling: options.stage_memory_ceiling,
+            host_memory_limit: options.host_memory_limit.unwrap_or(u64::MAX),
             stage_life: crate::stage::life(),
             kernels: KernelMap::new(),
             own: crate::own::OwnKernels::default(),
@@ -1281,7 +1382,14 @@ impl Device {
     /// every command buffer a loss reaches with
     /// [`CommandBufferError::DeviceLost`](crate::CommandBufferError::DeviceLost), whatever the
     /// cause; this names the call and result behind it ([`DeviceLoss`]). It is set before any
-    /// command buffer ends `DeviceLost`, and a later loss never changes it.
+    /// command buffer ends `DeviceLost`, and a later loss never changes it. A `vkQueueSubmit2`
+    /// that answers out of memory is no loss unless the call of the runtime's own work after its
+    /// retry fails too: the command buffers it withdrew end
+    /// [`CommandBufferError::OutOfMemory`](crate::CommandBufferError::OutOfMemory). Nor is a
+    /// recording of the runtime's own that answers out of memory once, which is made again
+    /// ([`Metrics::record_retries`](crate::Metrics::record_retries)); an upload's
+    /// `vkEndCommandBuffer` and the recording of the moves a segment's checks find owed are the
+    /// exceptions ([`DeviceLoss`]).
     pub fn loss(&self) -> Option<DeviceLoss> {
         self.shared.core.work.lock().loss()
     }
@@ -1410,6 +1518,9 @@ impl Device {
     /// buffer; [`Limit::BlockIds`](crate::Limit::BlockIds);
     /// [`Limit::MemoryAllocations`](crate::Limit::MemoryAllocations) where the block takes an
     /// allocation past the device's count;
+    /// [`Limit::HostMemory`](crate::Limit::HostMemory) where the allocation the block takes, a
+    /// Shared one or a spilled Private one, would take the runtime's host memory past
+    /// [`DeviceOptions::host_memory_limit`];
     /// [`Limit::AllocationNotMapped`](crate::Limit::AllocationNotMapped) where the consumer did not
     /// map the allocation the take made;
     /// [`Limit::AllocationAddress`](crate::Limit::AllocationAddress) where the device placed the
@@ -1479,12 +1590,15 @@ impl Device {
     /// buffer that used it has retired. Its bytes are then a free range of its allocation, which
     /// stays mapped, for a later [`take_block`](Device::take_block) to land in. An allocation none
     /// of whose blocks is held is idle, and one that holds a block is in use. The block-maker
-    /// thread frees each allocation that has been idle for 250 ms, the idle age, after
-    /// [`BlockMappings::unmap`] of it, one at a time and whatever the device's queues are doing; a
-    /// take that lands in an idle allocation before then ends its idle time. Each class keeps a
-    /// reserve that it does not free, its wholly free unit: the last idle 16 MiB allocation in the
-    /// order the allocations were made. A long allocation, which a take longer than 16 MiB made
-    /// for itself, is never the reserve.
+    /// thread frees each allocation that has been idle for both 250 ms and 1,024 of the device's
+    /// events (its takes of blocks, its copies' spans of staging and its command buffers
+    /// committed), after [`BlockMappings::unmap`] of it, one at a time and whatever the device's
+    /// queues are doing; a take that lands in an idle allocation before then ends its idle time.
+    /// While the device is in use, each class keeps a reserve that it does not free, its wholly
+    /// free unit: the last idle 16 MiB allocation in the order the allocations were made. A long
+    /// allocation, which a take longer than 16 MiB made for itself, is never the reserve. Once the
+    /// device is quiet, with no command buffer in flight and no event for a second, the thread
+    /// frees every idle allocation, the reserves included.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's block, whose handle is dropped all the
     /// same.
@@ -1815,7 +1929,7 @@ unsafe fn consumer_features(
 /// The memory types the floor chooses on a new device, the completion thread's semaphores, set 1's
 /// arrays (with set 2's layout where `planes`, and set 3's where `inputs`) and the pipeline
 /// layouts: the one of every pipeline, whose one push range is `window` bytes and whose set 0
-/// holds a kernel's storage buffers where `buffers` (`crate::arrays::buffer_bindings`); where the
+/// holds `buffers` bindings of a kernel's buffers (`crate::arrays::buffer_bindings`); where the
 /// device holds set 2's layout, the same sets and push range with set 2 after them, of the
 /// pipelines whose functions read a second plane ([`Core::planes_layout`]); and where `inputs`,
 /// the same with sets 2 and 3 after them, of the pipelines whose fragment function reads an input
@@ -1829,7 +1943,7 @@ unsafe fn objects(
     device: &ash::Device,
     capabilities: &floor::Capabilities,
     counters: &Counters,
-    (window, buffers, planes, inputs): (u32, bool, bool, bool),
+    (window, buffers, planes, inputs): (u32, u32, bool, bool),
 ) -> Result<(floor::MemoryTypes, Done, Arrays, Layouts), Error> {
     // SAFETY: the caller's contract.
     let memory_types =
@@ -1937,6 +2051,9 @@ pub(crate) struct EncoderLimits {
     /// `maxFramebufferWidth` and `maxFramebufferHeight`: the largest area of a render pass with
     /// no attachment, whose area is its `renderTargetWidth` and `renderTargetHeight` alone.
     pub(crate) max_framebuffer: [u32; 2],
+    /// `maxVertexInputBindingStride`: the largest stride a draw binds a fixed-function vertex
+    /// buffer at.
+    pub(crate) max_vertex_stride: u32,
 }
 
 impl Core {
@@ -2040,7 +2157,28 @@ impl Core {
                 &mut properties,
             )
         };
-        (three.linear_tiling_features, three.optimal_tiling_features)
+        let linear = three.linear_tiling_features;
+        // The device tests' stand-in for a device whose linear tiling of the 32-bit integer
+        // formats lacks the image atomic (`linear_atomics_dropped`).
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let linear = match (self.linear_atomics_dropped).load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(format, vk::Format::R32_UINT | vk::Format::R32_SINT)
+        {
+            true => linear & !vk::FormatFeatureFlags2::STORAGE_IMAGE_ATOMIC,
+            false => linear,
+        };
+        // And for one whose linear tiling renders no format (`linear_attachments_dropped`).
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let linear =
+            match (self.linear_attachments_dropped).load(std::sync::atomic::Ordering::Relaxed) {
+                true => {
+                    linear
+                        & !(vk::FormatFeatureFlags2::COLOR_ATTACHMENT
+                            | vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND)
+                }
+                false => linear,
+            };
+        (linear, three.optimal_tiling_features)
     }
 
     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
@@ -2050,16 +2188,34 @@ impl Core {
         }
     }
 
-    /// Whether an allocation of `class` in its own type is to fail as out of device memory: the
-    /// device tests' stand-in for a full device, which only they set.
+    /// The error an allocation of `class` in its own type is to fail with, before the driver is
+    /// called: the device tests' stand-in for a full device, which only they set. A Private one
+    /// fails out of device memory while [`fail_private`](Self::fail_private) counts, a Shared one
+    /// out of host memory while [`fail_shared`](Self::fail_shared) does.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-    pub(crate) fn fails_private(&self, class: MemoryClass) -> bool {
+    pub(crate) fn fails_first(&self, class: MemoryClass) -> Option<Error> {
         let fail = |left: u32| left.checked_sub(1);
         let ordering = Ordering::Relaxed;
-        class == MemoryClass::Private
-            && (self.fail_private)
-                .try_update(ordering, ordering, fail)
-                .is_ok()
+        let (left, result) = match class {
+            MemoryClass::Private => (&self.fail_private, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            MemoryClass::Shared => (&self.fail_shared, vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+        };
+        let failed = left.try_update(ordering, ordering, fail).is_ok();
+        failed.then_some(Error::Vulkan {
+            call: "vkAllocateMemory",
+            result,
+        })
+    }
+
+    /// The count of live allocations [`memory::allocate_spilling`] holds the device to: its
+    /// `maxMemoryAllocationCount`, or the device tests' lower cap where they set one
+    /// ([`allocation_cap`](Self::allocation_cap)).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn spill_max_allocations(&self) -> u32 {
+        match self.allocation_cap.load(Ordering::Relaxed) {
+            0 => self.max_allocations,
+            cap => cap.min(self.max_allocations),
+        }
     }
 
     /// Whether Vulkan's device type is integrated or CPU ([`Device::has_unified_memory`]): then a
@@ -2224,5 +2380,6 @@ impl Drop for Core {
         for _ in 0..ring_blocks + usize::from(zero_source) {
             self.counters.fall(Gauge::Blocks);
         }
+        self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);
     }
 }

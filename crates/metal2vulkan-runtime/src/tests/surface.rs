@@ -61,11 +61,12 @@ fn no_plane_in_place_takes_the_optimal_tiling() {
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::buffer::BufferObject;
     use crate::submit::IN_FLIGHT;
     use crate::tests::command::on_device::{behind_busy, each_device, finished, within};
     use crate::tests::devices_of_the_cfgs_kind;
+    use crate::tests::labels::Label;
     use crate::tests::layouts::{no_external_preinitialized, transfers, Recording, Transfer};
     use crate::texture::TextureObject;
     use crate::{
@@ -155,7 +156,7 @@ mod on_device {
     }
 
     /// The opaque handle of this host.
-    const OPAQUE: ExportHandle = match cfg!(windows) {
+    pub(crate) const OPAQUE: ExportHandle = match cfg!(windows) {
         true => ExportHandle::OpaqueWin32,
         false => ExportHandle::OpaqueFd,
     };
@@ -222,7 +223,7 @@ mod on_device {
     }
 
     /// A Shared buffer of `len` bytes on `device`, and its bytes.
-    fn shared(device: &Device, len: u64) -> (crate::Block, crate::Buffer) {
+    pub(crate) fn shared(device: &Device, len: u64) -> (crate::Block, crate::Buffer) {
         let block = device
             .take_block(MemoryClass::Shared, len)
             .expect("a block");
@@ -231,21 +232,21 @@ mod on_device {
     }
 
     /// `buffer`'s bytes.
-    fn bytes_of(buffer: &crate::Buffer) -> &[u8] {
+    pub(crate) fn bytes_of(buffer: &crate::Buffer) -> &[u8] {
         let contents = buffer.contents().expect("Shared");
         // SAFETY: the buffer's bytes, which no pending command reaches.
         unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }
     }
 
     /// Runs `f` on `buffer`'s bytes to write them.
-    fn fill(buffer: &crate::Buffer, f: impl FnOnce(&mut [u8])) {
+    pub(crate) fn fill(buffer: &crate::Buffer, f: impl FnOnce(&mut [u8])) {
         let contents = buffer.contents().expect("Shared");
         // SAFETY: the buffer's bytes, which no pending command reaches and nothing else borrows.
         f(unsafe { std::slice::from_raw_parts_mut(contents.as_ptr(), buffer.length() as usize) })
     }
 
     /// The other API's buffer over the surface's memory.
-    struct Imported {
+    pub(crate) struct Imported {
         buffer: vk::Buffer,
         memory: vk::DeviceMemory,
         len: u64,
@@ -253,7 +254,7 @@ mod on_device {
 
     /// The surface's handle imported into `other` as a buffer of the export's size, bound to an
     /// allocation dedicated to it.
-    fn import(other: &Device, handle: ExportHandle, export: SurfaceExport) -> Imported {
+    pub(crate) fn import(other: &Device, handle: ExportHandle, export: SurfaceExport) -> Imported {
         let raw = other.raw();
         let ash = raw.device;
         let len = export.export.size;
@@ -354,16 +355,16 @@ mod on_device {
     }
 
     /// The other API's side: its device, queue and import.
-    struct Other {
-        device: Device,
-        queue: CommandQueue,
-        import: Imported,
-        external: u32,
+    pub(crate) struct Other {
+        pub(crate) device: Device,
+        pub(crate) queue: CommandQueue,
+        pub(crate) import: Imported,
+        pub(crate) external: u32,
     }
 
     impl Other {
         /// Writes `bytes`'s whole length into the import, then releases it.
-        fn write(&self, name: &str, bytes: &crate::Buffer) {
+        pub(crate) fn write(&self, name: &str, bytes: &crate::Buffer) {
             let (from, offset) = bytes.device_range();
             let family = self.device.raw().queue_family_index;
             let (import, len, external) = (self.import.buffer, self.import.len, self.external);
@@ -521,7 +522,7 @@ mod on_device {
     /// and the render round, each byte compared; the form and the make's wall time printed.
     #[test]
     fn every_device_carries_each_form_of_surface() {
-        each_device("surface", |name, instance, device| {
+        each_device(Label::Surface, |name, instance, device| {
             let counters = device.counters();
             let physical = (devices_of_the_cfgs_kind(instance).into_iter())
                 .map(|(_, physical)| physical)
@@ -913,7 +914,7 @@ mod on_device {
     /// acquire after the first has the release of the submission before it to match.
     #[test]
     fn every_device_reads_a_picture_written_after_its_read_with_no_release_call() {
-        each_device("surface_next_picture", |name, instance, device| {
+        each_device(Label::SurfaceNextPicture, |name, instance, device| {
             let counters = device.counters();
             let physical = (devices_of_the_cfgs_kind(instance).into_iter())
                 .map(|(_, physical)| physical)
@@ -1014,7 +1015,7 @@ mod on_device {
     /// and the same counts of the surface's make and its ready wait, which submits its making.
     #[test]
     fn every_device_counts_a_picture_loop_s_hand_overs() {
-        each_device("surface_loop", |name, instance, device| {
+        each_device(Label::SurfaceLoop, |name, instance, device| {
             let counters = device.counters();
             let physical = (devices_of_the_cfgs_kind(instance).into_iter())
                 .map(|(_, physical)| physical)
@@ -1184,7 +1185,7 @@ mod on_device {
     /// nothing here to check, and says so.
     #[test]
     fn every_device_hands_a_copy_form_block_over_in_the_first_part_of_a_group_sent_apart() {
-        each_device("surface_apart", |name, instance, device| {
+        each_device(Label::SurfaceApart, |name, instance, device| {
             let row = &ROWS[2];
             let handle = row.handle;
             let foreign = device
@@ -1319,7 +1320,7 @@ mod on_device {
     #[test]
     fn every_device_names_an_exported_plane_in_no_preinitialized_layout() {
         let _recording = Recording::start();
-        each_device("surface_layouts", |name, _, device| {
+        each_device(Label::SurfaceLayouts, |name, _, device| {
             let vk_device = device.core().device.handle();
             let queue = device.new_command_queue(4).expect("a queue");
             let planes = &PICTURES[0].1;
@@ -1503,7 +1504,7 @@ mod on_device {
     #[test]
     fn every_device_hands_an_exported_surface_s_planes_and_buffer_over_together() {
         let _recording = Recording::start();
-        each_device("surface_together", |name, _, device| {
+        each_device(Label::SurfaceTogether, |name, _, device| {
             let (rows, surfaces) = hand_overs(name, &device);
             for row in &rows {
                 for (part, handed) in &row.parts {
@@ -1549,7 +1550,7 @@ mod on_device {
     #[test]
     fn every_device_hands_an_exported_plane_over_in_the_general_layout() {
         let _recording = Recording::start();
-        each_device("surface_general", |name, _, device| {
+        each_device(Label::SurfaceGeneral, |name, _, device| {
             let (rows, surfaces) = hand_overs(name, &device);
             let general = vk::ImageLayout::GENERAL;
             for row in &rows {
@@ -1947,7 +1948,7 @@ mod on_device {
     /// each freed before the next, the gauges the same at rounds 100 and 200.
     #[test]
     fn every_device_frees_a_surface_at_its_drop_with_its_making_unsent() {
-        each_device("surface_drop", |name, _, device| {
+        each_device(Label::SurfaceDrop, |name, _, device| {
             let counters = device.counters();
             let queue = device.new_command_queue(4).expect("a queue");
             let (picture, planes) = &PICTURES[0];
@@ -2086,7 +2087,7 @@ mod on_device {
     /// The copy form's ready point is its block's, and holds the same.
     #[test]
     fn every_device_completes_a_surface_s_making_before_its_ready_wait_returns() {
-        each_device("surface_ready_order", |name, _, device| {
+        each_device(Label::SurfaceReadyOrder, |name, _, device| {
             let core = device.core();
             let planes = &PICTURES[0].1;
             for row in &ROWS {
@@ -2177,7 +2178,7 @@ mod on_device {
     /// read back exactly through the luma's own texture. Printed: the form and the view's answer.
     #[test]
     fn every_device_views_a_surface_plane_in_another_format_through_a_swizzle() {
-        each_device("surface_views", |name, _, device| {
+        each_device(Label::SurfaceViews, |name, _, device| {
             let queue = device.new_command_queue(1).expect("a queue");
             let (picture, planes) = &PICTURES[0];
             let luma = planes[0];
@@ -2317,7 +2318,7 @@ mod on_device {
             }
             Err(error) => panic!("{}: {error:?}", ll.display()),
         };
-        each_device("surface_storage", |name, _, device| {
+        each_device(Label::SurfaceStorage, |name, _, device| {
             let queue = device.new_command_queue(1).expect("a queue");
             let function = library.function("fpv_rgbx_write_uint").expect("the kernel");
             let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
@@ -2476,7 +2477,7 @@ mod on_device {
     /// waited for, and when the last fill completed, each from the make's start.
     #[test]
     fn every_device_times_a_surface_make_behind_a_busy_queue() {
-        each_device("surface_busy", |name, _, device| {
+        each_device(Label::SurfaceBusy, |name, _, device| {
             let len = 256 << 20;
             let block = (device.take_block(MemoryClass::Private, len)).expect("a block");
             let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
@@ -2753,7 +2754,7 @@ mod verdicts {
     };
     use crate::SurfaceCopy;
     use ash::vk::{
-        ExternalMemoryFeatureFlags as F, FormatFeatureFlags2 as FF, ImageTiling as Tiling,
+        ExternalMemoryFeatureFlags as F, Format, FormatFeatureFlags2 as FF, ImageTiling as Tiling,
         ImageUsageFlags as U,
     };
 
@@ -2849,7 +2850,7 @@ mod verdicts {
         let optimal = (NVIDIA_LINEAR & !FF::LINEAR_COLOR_ATTACHMENT_NV) | FF::COLOR_ATTACHMENT;
         let wanted = IN_PLACE | U::STORAGE;
         let unstored = NVIDIA_LINEAR & !FF::STORAGE_IMAGE;
-        let held = held_usage(wanted, unstored, optimal, Tiling::LINEAR, true);
+        let held = held_usage(R8, wanted, unstored, optimal, Tiling::LINEAR, true);
         assert!(
             !held.contains(U::STORAGE),
             "storage held without the feature"
@@ -2860,7 +2861,7 @@ mod verdicts {
             Err(SurfaceCopy::Usage { plane: 0 })
         );
         assert_eq!(usage_verdict(0, U::SAMPLED, held), Ok(()));
-        let stored = held_usage(wanted, NVIDIA_LINEAR, optimal, Tiling::LINEAR, true);
+        let stored = held_usage(R8, wanted, NVIDIA_LINEAR, optimal, Tiling::LINEAR, true);
         assert_eq!(usage_verdict(0, written, stored), Ok(()));
     }
 
@@ -2871,6 +2872,40 @@ mod verdicts {
     /// word differs in `COLOR_ATTACHMENT` alone. The test's optimal word is this one with the
     /// colour attachment feature for the linear bit.
     const NVIDIA_LINEAR: FF = FF::from_raw(0x0800_4041_8001_dd03);
+
+    /// The plane format whose features [`NVIDIA_LINEAR`] is.
+    const R8: Format = Format::R8_UNORM;
+
+    /// A plane's storage needs its own tiling's storage atomic only in a format a texture atomic
+    /// reaches, `R32_UINT` or `R32_SINT`: with a tiling that lacks only the atomic its optimal
+    /// tiling has, as AMDVLK v-2025.Q2.1 answers `R32_SFLOAT` on the Radeon 780M, an `R32_SFLOAT`
+    /// plane holds the storage usage, and an `R32_UINT` or `R32_SINT` plane does not.
+    #[test]
+    fn a_plane_needs_the_atomic_only_in_a_format_a_texture_atomic_reaches() {
+        let optimal = (NVIDIA_LINEAR & !FF::LINEAR_COLOR_ATTACHMENT_NV)
+            | FF::COLOR_ATTACHMENT
+            | FF::STORAGE_IMAGE_ATOMIC;
+        let unatomic = optimal & !FF::STORAGE_IMAGE_ATOMIC;
+        let wanted = IN_PLACE | U::STORAGE;
+        let held = |format| held_usage(format, wanted, unatomic, optimal, Tiling::LINEAR, true);
+        assert_eq!(
+            held(Format::R32_SFLOAT).as_raw(),
+            wanted.as_raw(),
+            "R32_SFLOAT"
+        );
+        for (format, name) in [
+            (Format::R32_UINT, "R32_UINT"),
+            (Format::R32_SINT, "R32_SINT"),
+        ] {
+            assert_eq!(
+                held(format).as_raw(),
+                (wanted & !U::STORAGE).as_raw(),
+                "{name}"
+            );
+            let atomic = held_usage(format, wanted, optimal, optimal, Tiling::LINEAR, true);
+            assert_eq!(atomic.as_raw(), wanted.as_raw(), "{name}, with the atomic");
+        }
+    }
 
     /// A plane renders through `LINEAR_COLOR_ATTACHMENT_NV` only as a `LINEAR` image on a device
     /// that enabled `linearColorAttachment`, and is then marked: NVIDIA's opaque handle's planes
@@ -2884,7 +2919,7 @@ mod verdicts {
         let wanted = IN_PLACE | U::STORAGE;
         let both = F::EXPORTABLE | F::IMPORTABLE;
         let (linear, modifier) = (Tiling::LINEAR, Tiling::DRM_FORMAT_MODIFIER_EXT);
-        let held = held_usage(wanted, NVIDIA_LINEAR, optimal, linear, true);
+        let held = held_usage(R8, wanted, NVIDIA_LINEAR, optimal, linear, true);
         assert_eq!(held.as_raw(), wanted.as_raw(), "LINEAR, with the feature");
         assert_eq!(tiling_verdict(0, held, both), Ok(()));
         assert!(linear_alone(held, NVIDIA_LINEAR), "marked");
@@ -2893,7 +2928,7 @@ mod verdicts {
             (modifier, true, "the modifier, with the feature"),
             (modifier, false, "the modifier, without the feature"),
         ] {
-            let held = held_usage(wanted, NVIDIA_LINEAR, optimal, tiling, enabled);
+            let held = held_usage(R8, wanted, NVIDIA_LINEAR, optimal, tiling, enabled);
             let unrendered = wanted & !U::COLOR_ATTACHMENT;
             assert_eq!(held.as_raw(), unrendered.as_raw(), "{what}");
             assert_eq!(
@@ -2904,20 +2939,20 @@ mod verdicts {
         }
         for tiling in [linear, modifier] {
             for enabled in [false, true] {
-                let held = held_usage(wanted, optimal, optimal, tiling, enabled);
+                let held = held_usage(R8, wanted, optimal, optimal, tiling, enabled);
                 assert_eq!(held.as_raw(), wanted.as_raw(), "the plain bit");
                 assert!(!linear_alone(held, optimal), "the plain bit, unmarked");
             }
         }
         let unblended = NVIDIA_LINEAR & !FF::COLOR_ATTACHMENT_BLEND;
         assert_eq!(
-            held_usage(wanted, unblended, optimal, linear, true).as_raw(),
+            held_usage(R8, wanted, unblended, optimal, linear, true).as_raw(),
             (wanted & !U::COLOR_ATTACHMENT).as_raw(),
             "no blending"
         );
         let unfiltered = optimal & !FF::SAMPLED_IMAGE_FILTER_LINEAR;
         assert_eq!(
-            held_usage(wanted, unfiltered, optimal, linear, true).as_raw(),
+            held_usage(R8, wanted, unfiltered, optimal, linear, true).as_raw(),
             (wanted & !U::SAMPLED).as_raw(),
             "no linear filter"
         );

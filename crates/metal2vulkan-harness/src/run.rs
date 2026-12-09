@@ -30,9 +30,13 @@ pub fn count_instructions() {
     INSTRUCTIONS.get_or_init(|| ProcessInstructions::new().ok());
 }
 
-/// The process's user-space instructions so far, where its counter is open.
-fn instructions() -> Option<u64> {
-    INSTRUCTIONS.get()?.as_ref()?.read().ok()
+/// The process's user-space instructions so far, where its counter is open; an error where the
+/// counter refused its count, which would be short (`ProcessInstructions::read`).
+fn instructions() -> Result<Option<u64>> {
+    match INSTRUCTIONS.get().and_then(Option::as_ref) {
+        Some(counter) => Ok(Some(counter.read()?)),
+        None => Ok(None),
+    }
 }
 
 /// The kernel of the authored library that moves bytes for the harness, 16 a thread.
@@ -93,30 +97,44 @@ pub fn steady(times: &[f64]) -> Option<f64> {
         .min_by(f64::total_cmp)
 }
 
+/// The median of a row's timed runs' `times`, the run at the 50th percentile, with at least
+/// [`LEAST_TIMED`] runs, as [`steady`] takes them: recorded beside the steady time, never in its
+/// place. A median well above the steady time says the runs took two levels, the steady window
+/// the lower one.
+pub fn median(times: &[f64]) -> Option<f64> {
+    (times.len() >= LEAST_TIMED)
+        .then(|| percentile(times, 50))
+        .flatten()
+}
+
 /// The time the matrix judges a plan's row by, in microseconds: what a program waits on, timed
 /// on the host. Where the plan's runs are frames ([`Plan::frames`]), the [`steady`] time of
 /// their throughput ([`Report::throughput_us`]), the time each frame adds with two in flight;
 /// their latency from idle ([`Report::from_idle_us`]) is a row of its own. Else, where the plan
 /// times each command buffer's commit to its completed handler ([`Plan::commit_to_complete`]),
-/// the [`steady`] time of each run's last command buffer's commit-to-complete time
-/// ([`commit_to_complete`]). Else the [`steady`] time of the runs' wall times
+/// the [`steady`] time of each run's last command buffer's commit-to-complete time: a program
+/// that waits for its run waits for its last command buffer, and the earlier ones' lateness
+/// ([`Report::late_us`]) is a column of its own. Else the [`steady`] time of the runs' wall times
 /// ([`Report::wall_us`]). A run's GPU time ([`Report::gpu_us`]) decides no row.
 pub fn matrix_time(report: &Report) -> Option<f64> {
-    if !report.throughput_us.is_empty() {
-        return steady(&report.throughput_us);
-    }
-    match report.commit_us.last() {
-        None => steady(&report.wall_us),
-        Some(_) => commit_to_complete(report),
-    }
+    steady(matrix_runs(report))
 }
 
-/// The [`steady`] time of each run's last command buffer's commit-to-complete time, where the
-/// plan times it ([`Plan::commit_to_complete`]): a program that waits for its run waits for its
-/// last command buffer, and the earlier ones' lateness ([`Report::late_us`]) is a column of its
-/// own.
-pub fn commit_to_complete(report: &Report) -> Option<f64> {
-    report.commit_us.last().and_then(|last| steady(last))
+/// The [`median`] of the runs [`matrix_time`] takes its steady time of: a plan row's median run,
+/// beside its matrix time.
+pub fn matrix_median(report: &Report) -> Option<f64> {
+    median(matrix_runs(report))
+}
+
+/// The runs [`matrix_time`] takes its steady time of, in microseconds each.
+fn matrix_runs(report: &Report) -> &[f64] {
+    if !report.throughput_us.is_empty() {
+        return &report.throughput_us;
+    }
+    report
+        .commit_us
+        .last()
+        .map_or(&report.wall_us, Vec::as_slice)
 }
 
 /// The untimed runs before a workload's timed ones.
@@ -203,13 +221,17 @@ pub struct Report {
     pub cpu_ns: Vec<f64>,
     /// Each run's user-space instructions in the whole process from just before its command
     /// buffer's creation through just after the wait, every thread of the runtime and its driver
-    /// included ([`count_instructions`]); empty where the kernel refused the counter.
+    /// included ([`count_instructions`]); empty where the kernel refused the counter. A counter
+    /// that refuses a count, which would be short, fails the run.
     pub instructions: Vec<u64>,
     /// Each run's user-space instructions over the same span on the harness's own thread and the
     /// threads the runtime started ([`Device::threads`]), the runtime's own work; empty where the
     /// runtime names no thread or the kernel refused the counter. The rest of
     /// [`instructions`](Self::instructions) is the threads a driver started for itself.
     pub own_instructions: Vec<u64>,
+    /// What counted [`own_instructions`](Self::own_instructions): its events, threads and units
+    /// (`ThreadInstructions`' `Display`); `None` where nothing did.
+    pub own_counter: Option<String>,
     /// Each timed command buffer's time from just before its `commit` until its completed
     /// handler ran, in microseconds, by its place in its run: one list per place, the first
     /// committed first, each in the order the handlers ran. Empty unless the plan asks for it
@@ -528,6 +550,8 @@ pub struct OwnReport {
     pub lines: Vec<String>,
     /// Its times, each the last part of its matrix key under the row and microseconds.
     pub times: Vec<(&'static str, f64)>,
+    /// Its counts, each the last part of its matrix key under the row and the count.
+    pub metrics: Vec<(&'static str, u64)>,
     /// Its gauges, each read at a point (`100` and `200`, after those iterations, and `drop`,
     /// after its device dropped), by name: the matrix's gauge records of the row, which hold
     /// still from `100` to `200` and read 0 at `drop`. Empty for a row that records none.
@@ -652,8 +676,11 @@ impl<D: ComputeDevice> Harness<D> {
     }
 
     /// The counter of the runtime's own work: the harness's thread and the threads the runtime
-    /// started ([`Device::threads`]); none where the runtime names no thread or the kernel
-    /// refuses the counter.
+    /// started ([`Device::threads`]), a thread that may end before the last read among them (the
+    /// runtime's cache directory's removal thread); none where the runtime names no thread or the
+    /// kernel refuses the counter. Its events are pinned, so no flexible event, the thread's or a
+    /// CPU's, takes their counters, and each thread's count is held to its task clock, so one
+    /// that ended cannot hide a short count (`ThreadInstructions`).
     fn own_threads(&self) -> Option<ThreadInstructions> {
         let runtime = self.device.threads();
         if runtime.is_empty() {
@@ -1191,10 +1218,12 @@ impl<D: ComputeDevice> Session for Harness<D> {
         let completions = (plan.commit_to_complete).then(|| Arc::new(Completions::new()));
         let (submitted, infos) = (self.device.submissions(), self.device.submit_infos());
         let own = self.own_threads();
-        let own_count = || own.as_ref().and_then(|own| own.read().ok());
+        report.own_counter = own.as_ref().map(ThreadInstructions::to_string);
+        // A counter that refuses its count fails the run: the count would be short.
+        let own_count = || own.as_ref().map(ThreadInstructions::read).transpose();
         for run in 1..=runs.timed {
             // The counters are read outside the timed span, so their reads do not lengthen it.
-            let (retired, owned) = (instructions(), own_count());
+            let (retired, owned) = (instructions()?, own_count()?);
             let wall = Instant::now();
             let cpu = clocks::process_cpu_nanos();
             let (gpu_us, encoded) = self.next(plan, &made, &mut in_flight, completions.as_ref())?;
@@ -1202,10 +1231,10 @@ impl<D: ComputeDevice> Session for Harness<D> {
                 report.cpu_ns.push(after.saturating_sub(before) as f64);
             }
             report.wall_us.push(wall.elapsed().as_secs_f64() * 1e6);
-            if let (Some(before), Some(after)) = (owned, own_count()) {
+            if let (Some(before), Some(after)) = (owned, own_count()?) {
                 report.own_instructions.push(after.saturating_sub(before));
             }
-            if let (Some(before), Some(after)) = (retired, instructions()) {
+            if let (Some(before), Some(after)) = (retired, instructions()?) {
                 report.instructions.push(after.saturating_sub(before));
             }
             report.encode_ns.push(encoded.as_nanos() as f64);

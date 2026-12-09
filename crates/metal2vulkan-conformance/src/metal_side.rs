@@ -6756,7 +6756,7 @@ impl Side for MetalSide {
     /// is (`newTextureWithDescriptor:iosurface:plane:`), or over the buffer itself.
     ///
     /// A case's stated matrix other than BT.601 is attached to the surface as its
-    /// `IOSurfaceYCbCrMatrix` ([`crate::metal_surface::Surface::attach_matrix`]); BT.601 is a
+    /// `IOSurfaceYCbCrMatrix` (`metal_surface::Surface::attach_matrix`); BT.601 is a
     /// surface with none, as Metal reads one. The range is the surface's OSType's alone.
     ///
     /// The surface is the only way Metal makes a texture of a two-plane YCbCr format at all: the
@@ -9934,6 +9934,47 @@ impl MetalSide {
                     encoder.setVertexBytes_length_attributeStride_atIndex(
                         pointer,
                         bytes.len(),
+                        *stride as usize,
+                        *index as usize,
+                    );
+                }
+            }
+            RenderStep::VertexBuffersWithStrides { buffers, first } => {
+                let held: Vec<Option<Retained<ProtocolObject<dyn MTLBuffer>>>> = buffers
+                    .iter()
+                    .map(|(handle, _, _)| self.held(*handle).map(|held| Some(Retained::from(held))))
+                    .collect::<Answer<Vec<_>>>()?;
+                let pointers = pointer_array(&held);
+                let offsets: Vec<usize> = buffers.iter().map(|(_, at, _)| *at as usize).collect();
+                let strides: Vec<usize> = buffers
+                    .iter()
+                    .map(|(_, _, stride)| *stride as usize)
+                    .collect();
+                let range = range_of(*first, &pointers)?;
+                // SAFETY: the three arrays hold the range's length of elements, each buffer
+                // outlives the call, and each binding lies inside its buffer from its offset; a
+                // stride is a number Metal reads, and what a draw fetches at it is the case's
+                // measurement.
+                unsafe {
+                    encoder.setVertexBuffers_offsets_attributeStrides_withRange(
+                        array_head(&pointers)?,
+                        array_head(&offsets)?,
+                        array_head(&strides)?,
+                        range,
+                    );
+                }
+            }
+            RenderStep::VertexBufferOffsetWithStride {
+                offset,
+                stride,
+                index,
+            } => {
+                // SAFETY: a buffer is bound at that index already, the case states the binding
+                // before this step, and the offset leaves the binding inside it; the stride is a
+                // number Metal reads, and what a draw fetches at it is the case's measurement.
+                unsafe {
+                    encoder.setVertexBufferOffset_attributeStride_atIndex(
+                        *offset as usize,
                         *stride as usize,
                         *index as usize,
                     );

@@ -814,6 +814,17 @@ fn layout(
     for (n, (slot, (d, stages))) in decls.into_iter().enumerate() {
         let binding = u32::try_from(n)
             .map_err(|_| Error::from(crate::spirv::error::BuildError::IdSpaceExhausted))?;
+        // A kernel's constant-space argument bound as a uniform buffer
+        // (`DeviceProfile::binds_constant_buffers`) takes the uniform binding of its place, the
+        // storage binding's plus `KERNEL_BUFFER_BINDINGS`, as the device's set 0 lays them out.
+        let uniform = d.ty == vk::DescriptorType::UNIFORM_BUFFER
+            && slot.kind == ResourceKind::Buffer
+            && slot.stage == Stage::Kernel
+            && p.binds_constant_buffers();
+        let binding = match uniform {
+            true => binding + crate::device::KERNEL_BUFFER_BINDINGS,
+            false => binding,
+        };
         table.bindings.insert(slot, (0, binding));
         bindings.push(DescriptorBinding {
             binding,
@@ -1429,6 +1440,7 @@ fn pipeline_interface(ifaces: &[&StageInterface]) -> PipelineInterface {
         out.reads_unbound_resources |= i.reads_unbound_resources;
         out.writes_unbound_resources |= i.writes_unbound_resources;
         out.unbound_storage_textures |= i.unbound_storage_textures;
+        out.reaches_unbound_handles |= i.reaches_unbound_handles;
         out.writes_memory |= i.writes_memory;
         out.numbered_samplers
             .push((i.stage, i.numbered_samplers.clone()));

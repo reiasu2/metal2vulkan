@@ -26,13 +26,15 @@
 //! meet it then wait for it. The runtime never reads the ring back.
 //!
 //! The idle rule ([`Ring::due`]) frees a block past the first on the block-maker thread once every
-//! chunk of it has been free for the idle age (`crate::memory::IDLE_AGE_NANOS`, 250 ms), where the
-//! ring, at its fewest free chunks since the block fell idle, kept more than a block's chunks free
-//! without it, so neither a take in that time nor the next would have asked for a block. The first
-//! block is kept for the device's life, and so is a block that holds a chunk kept for it (below).
-//! So the blocks a burst made go once the takes fall back, down to what the takes since need and
-//! a block's chunks ahead of them; an idle ring keeps its first block and the one ahead of it, and
-//! a ring in steady use frees no block it would make again.
+//! chunk of it has been free for the runtime's idle age and idle events since
+//! (`crate::memory::idle_due`), where the ring, at its fewest free chunks since the block fell
+//! idle, kept more than a block's chunks free without it, so neither a take in that time nor the
+//! next would have asked for a block. The first block is kept for the device's life, and so is a
+//! block that holds a chunk kept for it (below). So the blocks a burst made go once the takes fall
+//! back, down to what the takes since need and a block's chunks ahead of them; a ring in steady
+//! use frees no block it would make again. Once the device is quiet (`crate::memory::QUIET_NANOS`)
+//! every idle block past the first goes, and the ring keeps its first block alone until its next
+//! take asks for the next.
 //!
 //! One chunk, taken at the first ask and kept for the device's life, is the nil buffer
 //! ([`Ring::nil`]): 64 KiB of zeros, at a multiple of 16 like every chunk, so it meets any buffer
@@ -58,7 +60,7 @@ use crate::device::{lock, Core};
 use crate::error::Error;
 use crate::fault::RangeKind;
 use crate::floor;
-use crate::memory::{self, Internal, Mapping};
+use crate::memory::{self, Due, Internal, Mapping, Pass, Stamp, Wake};
 use ash::vk;
 use std::ptr::NonNull;
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -85,6 +87,11 @@ pub(crate) struct Ring {
     /// `minStorageBufferOffsetAlignment`: a `set_bytes` copy a kernel reaches through a storage
     /// buffer of set 0 (`crate::bound`) starts its descriptor at its own first byte.
     align: u64,
+    /// The alignment of every chunk's start in the device address space: `align`, or
+    /// `metal2vulkan::device::CONSTANT_COPY_ALIGNMENT` where that is larger on a device that binds
+    /// constant-space arguments as uniform buffers, whose `set_bytes` copies lie at multiples of
+    /// it ([`Writes::write_constant`]).
+    chunk_align: u64,
     /// The nil buffer's address, once asked ([`Ring::nil`]), read with no lock.
     nil: OnceLock<u64>,
     /// The zero range's address, once asked ([`Ring::zero`]), read with no lock.
@@ -136,7 +143,7 @@ struct RingBlock {
 /// A block's idle time ([`RingBlock::idle`]).
 #[derive(Clone, Copy)]
 struct Idle {
-    since: u64,
+    since: Stamp,
     low: usize,
 }
 
@@ -167,9 +174,10 @@ pub(crate) struct Placed {
 impl Ring {
     /// The ring of a new device whose writes lie at multiples of `align` (at least [`ALIGN`]),
     /// whose first block the block-maker thread makes as its first work (`crate::memory::run`).
-    pub(crate) fn new(align: u64) -> Ring {
+    pub(crate) fn new(align: u64, chunk_align: u64) -> Ring {
         Ring {
             align: align.max(ALIGN),
+            chunk_align: chunk_align.max(align).max(ALIGN),
             state: Mutex::new(State {
                 blocks: Vec::new(),
                 free: 0,
@@ -225,7 +233,8 @@ impl Ring {
         state.next = Next::Unasked;
         self.changed.notify_all();
         let (block, address, host) = made?;
-        let chunk = state.add(block, address, host, self.align);
+        let chunk = state.add(block, address, host, self.chunk_align);
+        core.counters.rise(Gauge::RingBlocks);
         state.taken();
         Ok(chunk)
     }
@@ -239,8 +248,9 @@ impl Ring {
         state.next = Next::Unasked;
         self.changed.notify_all();
         let (block, address, host) = made?;
-        let first = state.add(block, address, host, self.align);
-        state.give(vec![first], crate::host_time());
+        let first = state.add(block, address, host, self.chunk_align);
+        core.counters.rise(Gauge::RingBlocks);
+        state.give(vec![first], core.pool.stamp());
         Ok(())
     }
 
@@ -306,7 +316,7 @@ impl Ring {
     /// Takes back a retired command buffer's chunks. Where a block past the first has every chunk
     /// free then, the block-maker thread is woken to weigh it ([`due`](Self::due)).
     fn give_back(&self, core: &Core, chunks: Vec<Chunk>) {
-        let now = crate::host_time();
+        let now = core.pool.stamp();
         let mut state = lock(&self.state);
         let idle = state.give(chunks, now);
         if state.next != Next::Unasked {
@@ -318,30 +328,39 @@ impl Ring {
         }
     }
 
-    /// On the block-maker thread, the idle rule (the module docs): the last block past the first
-    /// whose chunks have all been free for the idle age ([`memory::IDLE_AGE_NANOS`]) at `now`,
-    /// where the ring at its fewest free chunks since kept more than a block's chunks free without
-    /// it, taken out of the ring to free; else the host time when one such block will be due where
-    /// nothing changes (`Err`). `None` where no block past the first meets it, or a block is being
-    /// made. A block that does not meet it now meets it in this idle time no more: the ring's
-    /// fewest free chunks since only fall.
-    pub(crate) fn due(&self, now: u64) -> Option<Result<memory::Loose, u64>> {
+    /// On the idle rule's pass `pass` (the module docs): the last block past the first whose
+    /// chunks have all been free since a time the pass finds due ([`memory::idle_due`]), whatever
+    /// that time for a call short of memory, where the ring at its fewest free chunks since kept
+    /// more than a block's chunks free without it, taken out of the ring to free; once the device
+    /// is quiet, the last idle block past the first, however few chunks the ring kept free. Else
+    /// when one such block will be due where nothing changes (`Err`). `None` where no block past
+    /// the first meets it, or a block is being made. A block that does not meet the fewest free
+    /// chunks now meets it in this idle time no more: the ring's fewest free chunks since only
+    /// fall.
+    pub(crate) fn due(&self, pass: Pass) -> Option<Result<memory::Loose, Wake>> {
         let mut state = lock(&self.state);
         if state.next != Next::Unasked {
             return None;
         }
-        let mut wake: Option<u64> = None;
+        let mut wake = None;
         let mut gone = None;
         for (index, block) in state.blocks.iter().enumerate().skip(1).rev() {
-            let Some(idle) = block.idle.filter(|idle| idle.low > block.chunks + SPARE) else {
+            let Some(idle) = block.idle else {
                 continue;
             };
-            match memory::idle_due(idle.since, now) {
-                None => {
+            if pass != Pass::Quiet && idle.low <= block.chunks + SPARE {
+                continue;
+            }
+            let due = match pass {
+                Pass::At(now) => memory::idle_due(idle.since, now),
+                Pass::Short | Pass::Quiet => Due::Now,
+            };
+            match due {
+                Due::Now => {
                     gone = Some(index);
                     break;
                 }
-                Some(at) => wake = Some(wake.map_or(at, |wake| wake.min(at))),
+                due => wake = Some(Wake::of(due).min(wake.unwrap_or_default())),
             }
         }
         match gone {
@@ -456,7 +475,7 @@ impl State {
     /// Takes back `chunks` at `now`, one give-back: each block that then has every chunk free is
     /// idle from `now`, with the chunks the ring has free once all are back. True where such a
     /// block is past the first.
-    fn give(&mut self, chunks: Vec<Chunk>, now: u64) -> bool {
+    fn give(&mut self, chunks: Vec<Chunk>, now: Stamp) -> bool {
         let mut idle = Vec::new();
         for chunk in chunks {
             let Some(index) = (self.blocks.iter()).position(|block| block.buffer == chunk.buffer)
@@ -612,30 +631,65 @@ impl Writes {
     /// Copies `bytes`, at most a chunk, into the ring at a device address that is a multiple of
     /// the ring's alignment (at least 16 bytes, `Ring::align`), and returns where it lies.
     pub(crate) fn write(&mut self, core: &Core, bytes: &[u8]) -> Result<Placed, Error> {
+        self.write_at(core, bytes, core.ring.align, 0)
+    }
+
+    /// Copies `bytes`, a `set_bytes` copy of a compute encoder, into the ring as [`write`]
+    /// does, and on a device whose kernels read constant-space arguments through uniform buffers
+    /// ([`Core::constant_views`]) at a multiple of
+    /// `metal2vulkan::device::CONSTANT_COPY_ALIGNMENT`, with its tail zeroed up to the next
+    /// multiple of the device's `robustUniformBufferAccessSizeAlignment`, within its chunk: a
+    /// uniform view of it, whose range robust buffer access 2 checks rounded up to that
+    /// granule, reads zeros there, never an earlier write's bytes.
+    ///
+    /// [`write`]: Self::write
+    pub(crate) fn write_constant(&mut self, core: &Core, bytes: &[u8]) -> Result<Placed, Error> {
+        if !core.constant_views {
+            return self.write(core, bytes);
+        }
+        let profile = core.translator.profile();
         let len = bytes.len() as u64;
-        debug_assert!(len <= CHUNK);
-        let start = self.used.next_multiple_of(core.ring.align);
-        let chunk = match self.chunks.last() {
-            Some(chunk) if start + len <= CHUNK => {
-                self.used = start + len;
+        let granule = (profile.limits().robust_uniform_buffer_access_size_alignment).max(1);
+        let tail = (len.next_multiple_of(granule) - len).min(CHUNK - len);
+        let align = metal2vulkan::device::CONSTANT_COPY_ALIGNMENT.max(core.ring.align);
+        self.write_at(core, bytes, align, tail)
+    }
+
+    /// Copies `bytes`, at most a chunk, into the ring at a device address that is a multiple of
+    /// `align` (a power of two, at most the ring's chunk alignment), followed by `tail` zeros
+    /// within the chunk, and returns where the bytes lie.
+    fn write_at(
+        &mut self,
+        core: &Core,
+        bytes: &[u8],
+        align: u64,
+        tail: u64,
+    ) -> Result<Placed, Error> {
+        let len = bytes.len() as u64;
+        debug_assert!(len + tail <= CHUNK);
+        let start = self.used.next_multiple_of(align);
+        let (chunk, offset) = match self.chunks.last() {
+            Some(chunk) if start + len + tail <= CHUNK => {
+                self.used = start + len + tail;
                 (*chunk, start)
             }
             _ => {
                 let chunk = core.ring.take(core)?;
                 self.chunks.push(chunk);
-                self.used = len;
+                self.used = len + tail;
                 (chunk, 0)
             }
         };
-        let (chunk, offset) = chunk;
-        // SAFETY: `offset..offset + len` lies in the chunk, which this command buffer alone writes
-        // until it retires, and which no pending work reads: its last command buffer retired.
+        // SAFETY: `offset..offset + len + tail` lies in the chunk, which this command buffer
+        // alone writes until it retires, and which no pending work reads: its last command
+        // buffer retired.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
                 chunk.host.at(offset).as_ptr(),
                 bytes.len(),
-            )
+            );
+            std::ptr::write_bytes(chunk.host.at(offset + len).as_ptr(), 0, tail as usize);
         };
         Ok(Placed {
             address: chunk.address + offset,
