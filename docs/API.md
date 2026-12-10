@@ -802,20 +802,36 @@ through buffer arguments it reads at any index.
   stitched library itself. A module whose linkage signature has no reading (a linked-constants
   signature on a module that still declares function constants) refuses the pipeline at a call
   that survives specialization, `Unsupported` with `Feature::Linking`.
-- **Threadgroup memory.** No threadgroup memory access is
-  bounded: a load or store, atomic, memory intrinsic, pointer cell or imageblock access of a
-  threadgroup arena, and a typed threadgroup object's index, run as the program states them, and
-  one past the memory is undefined, as in Metal. A load, store or atomic of the arena at a constant
-  offset outside it, undefined in Metal too, is a zero load, no store, or an atomic that writes
-  nothing and returns zero: no access chain may index the arena's words with a constant past them.
-  A kernel whose every threadgroup access is a
-  whole, aligned `float` (a scalar or a vector of two to four), with no atomic, memory intrinsic,
-  imageblock or pointer kept in it, and whose SIMD groups are not emulated, holds its threadgroup
-  memory as a `Workgroup` array of `float`: each access is one typed load or store a lane, with no
-  branch and no bitcast, at the word `offset / 4` and the words after it. The array is the
-  memory's own words (the static part and the specialized `[[threadgroup(n)]]` lengths), at least
-  four: the memory Metal allocates, so its threadgroup memory is Metal's static length and lengths,
-  and a length filling the limit runs. The strategy census names its accesses
+- **Threadgroup memory.** Every access of a function's threadgroup memory stays inside the
+  module's `Workgroup` memory. The threadgroup arena (declared threadgroup variables,
+  `[[threadgroup(n)]]` arguments and an explicit imageblock) is laid out as Metal lays it out,
+  offset for offset, each argument where the previous one ends, 16-aligned, and ends at Metal's
+  size rounded up to 64 bytes, as Metal on Apple silicon keeps it without shader validation. A
+  load, store, atomic, memory intrinsic, pointer cell or imageblock access of the arena whose offset
+  the IR does not prove inside that end takes `umin(offset, sink)`, a sink of 32 bytes past the end
+  (16 in an arena of `float`s), and a load or an atomic's result takes `select(in bounds, value,
+  0)`: a store past the end meets the sink, which nothing reads as data, and a load past it reads
+  0, as Metal's does, with no branch. The proof is structural: a constant offset whose bytes end
+  inside an arena whose end is a plain constant (one without `[[threadgroup(n)]]` arguments or an
+  imageblock) is the bare access; with arguments the end is a specialization constant, and a
+  constant offset's clamp and select fold when the pipeline is made. A load, store or atomic at a
+  constant offset outside the arena is a zero load, no store, or an atomic that writes nothing and
+  returns zero. A kernel-local threadgroup array that some access indexes at a run-time offset,
+  and that the translator holds as a typed `Workgroup` object of its own (a nest of arrays over
+  one scalar or vector of a power-of-two size), is flat: its variable is its leaves and one sink
+  leaf after them, each access's index is its leaf (its byte offset over the leaf's size, so an
+  index past an inner level reaches the next row's leaf, as in Metal's flat memory), which takes
+  `umin(leaf, leaves)`, a load's as a store's, so an access past the object reaches the sink leaf
+  (section 10, Threadgroup memory); the sink leaf counts in the function's workgroup memory, and an object whose sink does not fit, or of any other
+  type, is held in the arena instead.
+  The arena's array is its end and its sink, within the bytes the device's limit leaves it beside
+  the function's other workgroup memory, so a length filling the limit runs (section 10, Threadgroup
+  memory, says what an arena at the limit does past its end). A kernel whose every threadgroup
+  access is a whole, aligned `float` (a scalar or a vector of two to four), with no atomic, memory
+  intrinsic, imageblock or pointer kept in it, and whose SIMD groups are not emulated, holds its
+  threadgroup memory as a `Workgroup` array of `float`: each access is one typed load or store a
+  lane, with no branch and no bitcast, at the word `offset / 4` and the words after it, the offset
+  clamped as any arena access is. The strategy census names its accesses
   `access.threadgroup.load.floats` and `access.threadgroup.store.floats`. Every other kernel holds
   `u32` words.
 - **Threadgroup memory before the program writes it.** A function's threadgroup memory reads zero until the program writes it: the `Workgroup` variables
@@ -2048,7 +2064,10 @@ category, and says what makes an operation carry the note and what may differ. E
 - `metal2vulkan-degrade-device-signed-zero-inf-nan` (precision).
   `PrecisionNote::DeviceSignedZeroInfNan`: Float operations LLVM requires to keep signed zeros,
   infinities, and NaNs run without `SignedZeroInfNanPreserve`, which the device does not support at
-  their width. Without the mode the device may answer such a zero with either sign.
+  their width. Without the mode the device may answer such a zero with either sign, and Vulkan lets
+  it assume that no operand or result is a NaN or an infinity: a NaN test and a NaN or infinite
+  result are the device's own there. A float `simd_min` or `simd_max` whose active lanes all hold a
+  NaN votes on that test, so on such a device its answer there is the device's too.
 - `metal2vulkan-degrade-device-ray-intersection` (precision).
   `PrecisionNote::DeviceRayIntersection`: A ray intersection traversed by the device's ray query.
 - `metal2vulkan-degrade-fast-math-rewrites` (precision). `PrecisionNote::FastMathRewrites`: Float
@@ -2823,7 +2842,18 @@ category, and says what makes an operation carry the note and what may differ. E
   its value, where Metal compares it as a zero and answers the second) and one undefined answer:
   `fast::median3` of two NaN first operands and a number answers the number, as precise `median3`
   does on Metal, where Metal's fast form answers the second NaN. MSL leaves a NaN operand under fast
-  math undefined (section 8.1).
+  math undefined (section 8.1). Also recorded by every float `simd_min`, `simd_max`, `quad_min` and
+  `quad_max` (`half` or `float`, the float types AIR spells them for), on every device: a simdgroup
+  one on the subgroup tiers is the device's `OpGroupNonUniformFMin` or `OpGroupNonUniformFMax` over
+  the active lanes, each NaN lane's operand replaced by the reduction's identity (`+inf` for the
+  minimum, `-inf` for the maximum) where the call does not carry `nnan`, and a quad one, or a
+  simdgroup one on the emulated tier, a fold of the device's `NMin` or `NMax`. The result is an
+  active lane's operand, Metal's but at the same three ties: a NaN's bits, `+0` beside `-0` (either
+  zero), and an `f32` denormal compared by its value. Where every active lane holds a NaN, SPIR-V
+  makes the device's subgroup reduction poison, so the lanes vote on their NaN operands and each
+  lane answers its own NaN; the quad and emulated folds answer the device's pick of two NaNs. Metal
+  answers a NaN there, its bits not measured. A call that carries `nnan` takes no vote: MSL leaves
+  its NaN operand undefined.
 - `metal2vulkan-degrade-native-dot` (precision). `PrecisionNote::NativeDot`: Native device maths:
   Metal's `dot` on `float` and `half` is the device's `OpDot` (a `half` one summed in `float` and
   rounded once to `half`, or the device's 16-bit `OpDot` where the module computes `half` in 16
@@ -3470,6 +3500,33 @@ named states the rule in full.
   private arena as in a variable of its own, as an access past a private array is: the access
   reaches no word, the array's own or another's. Metal's own access past the end reaches whatever
   bytes follow the array: a neighbouring field or another variable.
+
+**Threadgroup memory**
+
+- **An access past a kernel's threadgroup memory reads 0 and stores where the program reads
+  nothing, as Metal does on Apple silicon, with three differences; undefined in Metal.** Metal
+  states nothing of an access past the threadgroup memory it allocates. Measured on an Apple M3
+  Max (macOS 27.0.1, build 26A434; authored kernels of five `[[threadgroup(n)]]` arguments, and
+  kernels of three local arrays beside one argument), Metal lays a kernel's local arrays and then its
+  arguments out in one allocation, each argument where the previous one ends, so a write past one
+  lands in the next; it keeps a write up to the allocation's total rounded up to 64 bytes and
+  reads it back, and it drops a write past that, which reads 0, in every threadgroup and every
+  run. Under shader validation the bound is the exact total. The translator gives those answers (section 3,
+  Threadgroup memory): its arena is Metal's layout, its end the total rounded up to 64 bytes, and
+  past it a load reads 0 and a store meets the arena's sink. The differences:
+  - An arena that ends within one sink (32 bytes, 16 in an arena of `float`s) of the bytes the
+    device's `maxComputeSharedMemorySize` leaves it beside the function's other workgroup memory
+    (a 32,768-byte arena on a device whose limit is 32,768, lavapipe's and MoltenVK's) holds its
+    sink in its own last 32 or 16 bytes: a store past its end may change them. A load past the end
+    still reads 0. 32,768 is a multiple of 64, so the rounding adds nothing there.
+  - Metal allocates nothing for an argument the function does not use (its reflection's `isUsed`
+    is false: measured, a kernel that uses only a length-0 argument keeps no write at all), where
+    the arena holds every argument the function declares at its length. A write past a used
+    argument's end may read back here where Metal drops it.
+  - A kernel-local array held as a typed object (section 3, Threadgroup memory) contains an
+    access past its own end, which MSL leaves undefined and Metal lands in the neighbouring local
+    array or argument (measured on the same Mac), to the object: a store is dropped and a load's value is
+    unspecified.
 
 **Queues and command buffers**
 

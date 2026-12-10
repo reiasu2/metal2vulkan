@@ -84,9 +84,10 @@ the 2 GiB and 15 bytes the query needs there (the harness on lavapipe: `bound_di
 48 of its workloads, the 43 that dispatch each at their addresses).
 
 **The instruction budgets** are optimised-build figures. The runtime's device tests that hold a
-count of CPU instructions to a bar (the twelve-slot dispatch, the stage-in region, the patch draw,
-the two texture-over-buffer tests and the three lock-budget tests; `scripts/instruction-budgets`
-lists them) measure only where `debug_assertions` is off, decided when the test compiles
+count of CPU instructions to a bar (the twelve-slot dispatch, the dispatch after its own
+`setBytes`, the stage-in region, the patch draw, the stream-shaped draw, the two
+texture-over-buffer tests and the three lock-budget tests; `scripts/instruction-budgets` lists
+them) measure only where `debug_assertions` is off, decided when the test compiles
 (`crates/metal2vulkan-runtime/src/tests/budget.rs`). An unoptimised build counts other code: on
 lavapipe a dispatch of twelve slots retired about 74 000 or 82 000 instructions unoptimised, as
 the serde version in the lock moved, and about 3 150 optimised with either. So in an unoptimised build each
@@ -340,15 +341,15 @@ that verdict in its commit's record. A round whose harness times go unjudged whe
 
 | Kind | What it counts | Fails when |
 |---|---|---|
-| `metric` | A deterministic count per frame or per command buffer: submissions, passes, barriers, bytes copied, pipelines created; the replay player's totals of a play (`replay-rt/STREAM/RANGE/NAME`, [REPLAY-STREAM.md](REPLAY-STREAM.md) section 10), each one two plays of one stream at one commit on one card gave alike, printed only by a play that finished its range and skipped nothing; the harness's idle rows' counts (`harness-new/idle_frees/...`, `harness-new/idle_frees_under_commits/...`): their frees, those passed over and those of the quiet second; and the slow-reuse row's counts (`harness-new/slow_reuse/...`): its long Private allocations made, its idle allocations freed and its Private allocations made again within a second of a free | It is larger than the base's; a replay total or an idle row's count, when it differs from the base's either way, or when the base has it and the leg does not (`EQUAL_METRICS`); a slow-reuse count, when it is not 3 made, 0 freed and 0 made again on any card, base or none, or when the base has it and the leg does not (`SLOW_REUSE`); but a play's `submissions` and `submit_barriers`, the barriers the runtime's submit thread records as it sends one, each only when it differs from the base's by more than 0.1% either way, or when the base has it and the leg does not (`PLAY_BANDED`): the runtime groups command buffers into submissions by the room its queue has, which completions give, so two plays of one stream at one commit on one card differ by a few (70,525 and 70,526 submissions on the RTX 5080), and the round shows each beside its base's (`play_band_lines`); and a play's barriers recorded at the program's calls (`encode_barriers`) with its `submit_barriers`, when their sum differs from the base's sum by more than 0.01% either way in whole barriers (71 of 710,878; any where the base's sum is below 10,000), or when `encode_barriers` differs from the base's by more than 0.1% either way (`PLAY_SUM`, `PLAY_SUM_BAND`): one barrier can be counted in either part by timing, and five sites of the submit thread record their barriers once for all that a submission carries (the moves home of the textures its uploads keep, its last upload's end, `order_fills`, the sides of the copies of textures over a buffer, the hand-overs of memory another API shares), so the sum follows the grouping too (710,878 and 710,871 on one stream at one commit on the RTX 5080); a change that moves a play's barriers by less than the band passes, and the round shows the sum with its delta from the base's sum, in barriers and percent, and its band, passing or not, and both parts beside the base's; a failed sum's line names the five sites (`SUM_SITES`); where the base has no `submit_barriers`, `encode_barriers` is held exact |
+| `metric` | A deterministic count per frame or per command buffer: submissions, passes, barriers, bytes copied, pipelines created; the replay player's totals of a play (`replay-rt/STREAM/RANGE/NAME`, [REPLAY-STREAM.md](REPLAY-STREAM.md) section 10), each one two plays of one stream at one commit on one card gave alike, printed only by a play that finished its range and skipped nothing; the harness's idle rows' counts (`harness-new/idle_frees/...`, `harness-new/idle_frees_under_commits/...`): their frees, those passed over and those of the quiet second; a harness set's first-use count (`harness-new/<set>/first_use_waits`): how many first uses of a pipeline waited while it was made, over the set's workloads; and the slow-reuse row's counts (`harness-new/slow_reuse/...`): its long Private allocations made, its idle allocations freed and its Private allocations made again within a second of a free | It is larger than the base's; a replay total, an idle row's count or a set's first-use count, when it differs from the base's either way, or when the base has it and the leg does not (`EQUAL_METRICS`); a slow-reuse count, when it is not 3 made, 0 freed and 0 made again on any card, base or none, or when the base has it and the leg does not (`SLOW_REUSE`); but a play's `submissions` and `submit_barriers`, the barriers the runtime's submit thread records as it sends one, each only when it differs from the base's by more than 0.1% either way, or when the base has it and the leg does not (`PLAY_BANDED`): the runtime groups command buffers into submissions by the room its queue has, which completions give, so two plays of one stream at one commit on one card differ by a few (70,525 and 70,526 submissions on the RTX 5080), and the round shows each beside its base's (`play_band_lines`); and a play's barriers recorded at the program's calls (`encode_barriers`) with its `submit_barriers`, when their sum differs from the base's sum by more than 0.01% either way in whole barriers (71 of 710,878; any where the base's sum is below 10,000), or when `encode_barriers` differs from the base's by more than 0.1% either way (`PLAY_SUM`, `PLAY_SUM_BAND`): one barrier can be counted in either part by timing, and five sites of the submit thread record their barriers once for all that a submission carries (the moves home of the textures its uploads keep, its last upload's end, `order_fills`, the sides of the copies of textures over a buffer, the hand-overs of memory another API shares), so the sum follows the grouping too (710,878 and 710,871 on one stream at one commit on the RTX 5080); a change that moves a play's barriers by less than the band passes, and the round shows the sum with its delta from the base's sum, in barriers and percent, and its band, passing or not, and both parts beside the base's; a failed sum's line names the five sites (`SUM_SITES`); where the base has no `submit_barriers`, `encode_barriers` is held exact |
 | `instructions` | User-space CPU instructions per draw or per dispatch, and per harness run, the p50 over the row's timed runs: the whole process's (`harness-<runtime>/<row>/per_run`), and where the runtime names its threads, theirs with the harness's thread (`.../own_per_run`) and the rest, a driver's own threads (`.../others_per_run`) | It is more than 1% over the base's; the harness's counts are judged by the instructions gate instead (below) |
 | `gauge` | Live objects of one resource kind, the key ending in the point it was read at: `@100` and `@200` (loop iterations: the harness's 100th and 200th runs, its churn rows' 100th and 200th iterations (`harness-RUNTIME/churn_all_day/KIND`, `harness-RUNTIME/churn_rest/KIND`, each iteration making and releasing every kind of its group, read once the device settled and went quiet, its idle memory freed and no free of its memory in flight, with what it holds back for later among them: memory given back and not yet freed, command buffers committed and not yet scheduled, the releases behind such a one, released textures over a Managed buffer whose images wait for their copy back), and a play's frames 100 and 200, where a play's record is the runtime's objects of a kind the program makes one at a time past the play's own, `replay-rt/STREAM/KIND_excess`, [REPLAY-STREAM.md](REPLAY-STREAM.md) section 10), `@busy1` and `@busy2` (the churn rows' busy reads, read once the device settled with no quiet wait: the first after the first iteration past 1,280 of the device's events since their quiet read after the 200th, the runtime's 1,024 idle events and a margin of 256; the second as many iterations past the first, or after the 1,200th where that is later; they read the pool's allocations in use, `allocations_in_use`, and the parameter ring's blocks, `ring_blocks`, and leave out the pool's `blocks`, which an idle allocation's free moves at a time no read fixes and which, read with no wait, count memory waiting for the block-maker thread), `@drop` (after the device dropped) | `@drop` is not 0, or `@200` differs from `@100`, or `@busy2` from `@busy1` (`FLAT_PAIRS`); for the memory pool's `blocks` (`POOL_GAUGES`), which frees allocations an earlier workload left idle once 250 ms and 1,024 of the device's events have passed since each went idle, only the second read over the first |
-| `time` | A duration in microseconds: what a program waits on in a harness workload's run, timed on the host: for the frame rows (`frame`, `frame_5cb`), their throughput, two runs in flight, from one run's last completed handler to the next's, and their latency from idle as rows of their own (`<row>_from_idle`), one run in flight, from its first commit to its last completed handler; for another workload that times its command buffers, its last command buffer's commit-to-complete time (the others' lateness is a column of the harness's table and no record), else the host wall time a run adds (a run's GPU time is a record of its own, `harness-gpu-<runtime>/<row>`, parked here) | Only as a cross-GPU outlier: its ratio to the base's is more than 1.25 times the median of that ratio over at least 3 GPUs. A leg with such an outlier of a harness row's time has those rows timed once more after every leg's harness is in (`harness-retime`, in a job that holds its node alone): together in one process, then each alone in two more, each on a fresh driver cache and store (`RETIME_PAIRS`, `ALONE_KEEP`). An outlier fails the leg only where both passes agree and the lowest of the row's samples is still out (`time_outliers`). The re-time's reading decides the row; the first pass's reading stays in the record as `harness-first/<row>` (`fold_retime`), parked, so a row out on its first reading at several commits is counted from the stored records |
+| `time` | A duration in microseconds: what a program waits on in a harness workload's run, timed on the host: for the frame rows (`frame`, `frame_5cb`), their throughput, two runs in flight, from one run's last completed handler to the next's, and their latency from idle as rows of their own (`<row>_from_idle`), one run in flight, from its first commit to its last completed handler; for another workload that times its command buffers, its last command buffer's commit-to-complete time (the others' lateness is a column of the harness's table and no record), else the host wall time a run adds (a run's GPU time is a record of its own, `harness-gpu-<runtime>/<row>`, parked here) | Only as a cross-GPU outlier: its ratio to the base's is more than 1.25 times the median of that ratio over at least 3 GPUs. A leg with such an outlier of a harness row's time has those rows timed once more after every leg's harness is in (`harness-retime`, in a job that holds its node alone): together in one process, then each alone in two more, each on a fresh driver cache and store (`RETIME_PAIRS`, `ALONE_KEEP`). An outlier fails the leg only where both passes agree and the lowest of the row's samples is still out (`time_outliers`). A first-pass outlier the re-time printed no reading of, and one that is no harness row's time, which the re-time does not time, is not re-timed: its one pass decides it, and it fails the leg, never counted as a second pass that agrees (`retimed`, `NOT_RETIMED`). The re-time's reading decides the row; the first pass's reading stays in the record as `harness-first/<row>` (`fold_retime`), parked, so a row out on its first reading at several commits is counted from the stored records |
 | `size` | The size a harness row whose size follows the device ran at (`long_4cb`) | Never: it says what work the row's times measured |
 | `locks` | The lock budget's locked instructions per million added commands (`lock_budget/draw`, `lock_budget/bound_draw`, `lock_budget/dispatch`; rt's `tests::locks`), the whole process's in user space, on a node whose job names its CPU's event in `M2V_LOCK_EVENT` (`cpu_core/r21d0,cpu_atom/r21d0` on an Intel hybrid CPU, one per core type, summed; `r1e25`), in an optimised build | The test fails past 0.25 per added command, on every node alike; on a node whose job names the event, a GPU leg missing any of the three fails; elsewhere, and in an unoptimised build, each budget test passes counting nothing and prints `INSTRUCTIONS-NOT-MEASURED LOCKS <test>: <why>` and `M2V-MATRIX uncounted lock_budget/<key>`, which the leg's line shows as `not counted` |
 
-Every round judges: `metric` against the base, equal replay totals and idle-row counts
-(`EQUAL_METRICS`), the slow-reuse row's counts at 3, 0 and 0 on every card (`SLOW_REUSE`),
+Every round judges: `metric` against the base, equal replay totals, idle-row counts and first-use
+counts (`EQUAL_METRICS`), the slow-reuse row's counts at 3, 0 and 0 on every card (`SLOW_REUSE`),
 `instructions` against the base's 1% band, the `gauge` rule on the device tests', the plays' and
 the harness rows' records (`@200` against `@100`, `@drop` at 0), the lock budget's records, the
 harness rows' own checks (a row whose check fails prints `M2V-FAILED harness-<runtime>/<row>` and
@@ -389,10 +390,17 @@ and no pair joins it without the planner's ruling.
 
 Every cache has a test that fills it past its capacity and records its gauge.
 
-Six kinds of harness record are parked (`PARKED_RECORDS` in `scripts/matrix/results.py`): the
+Eight kinds of harness record are parked (`PARKED_RECORDS` in `scripts/matrix/results.py`): the
 rows' GPU times and their median runs (below), the quartiles, mean and mix of the rows' own
-instructions (below), a second process's records (`harness-again-`), the return row's time, and a
-re-timed row's first reading (`harness-first/`). A
+instructions (below), a second process's records (`harness-again-`), the return row's time, a
+harness set's first-use times (below), a re-timed row's first reading (`harness-first/`), and the
+two-queue row's gaps with a run of its other queue's in them and its counts of gaps
+(`TWO_QUEUE_GAPS`). That row splits its backlog's gaps by the GPU times recorded, not by the order
+of the commits: a gap that a run of the other queue's falls in, at least in part, takes one of
+two levels, so its percentiles (`harness-new/two_queues/a_gap_with_b_p50` and `_p90`,
+`wait_a_gap_with_b_p50` and `_p90`) move between processes on unchanged code, and each part's
+counts of gaps with such a run and without (`..._count`) follow timing; a gap with none
+(`a_gap_no_b_p50` and its kin) is a time judged as any harness row's. A
 parked gauge's change between `@100` and `@200`, a parked count's change against the base, or a
 parked time's cross-GPU outlier, is named on the leg's line and fails no leg, and a parked time's
 outlier is never timed once more; a parked gauge's `@drop` still fails.
@@ -402,7 +410,12 @@ first pipeline uses waited, and for how long) depend on the driver's shader cach
 run. The harness times the runtime's rows in one process, `harness --runtime new`, with a fresh
 empty cache directory (`MESA_SHADER_CACHE_DIR` for Mesa, `__GL_SHADER_DISK_CACHE_PATH` for NVIDIA),
 and a fresh empty store for the runtime's own pipelines (the harness's `--store`), so its first
-uses and its `create_state` row are cold.
+uses and its `create_state` row are cold. The count (`first_use_waits`) is held equal to the base's
+(`EQUAL_METRICS`): 10 in each process of the authored set on all 8 cards. The times
+(`first_use_wait_total`, `first_use_wait_longest`) are parked (`FIRST_USE_TIMES`): each wait is a
+driver compile on the encoding thread against the cold cache, and two processes of one commit on
+one card read 25,841 and 16,975 us in all (the Radeon 780M), so a make that grows slower at the
+same count passes the matrix.
 
 The run skips the creation rows (the harness's `--skip 'create_*'`): those run after it in a
 process of their own, `--only 'create_*'`, on a fresh empty cache directory and store, so no row
@@ -411,7 +424,12 @@ before them warms the driver for them; that process's device records are kept as
 sample is a fresh object's on a device that has gone that way once: the harness makes a warm-up of
 the row's kind first (a buffer of the same length, kept; a compute state of another kernel, with
 its dispatch; a render state of another fragment function), so what a device pays once, which a
-guest that keeps its device pays once in its life, stays out of the sample. A row whose size
+guest that keeps its device pays once in its life, stays out of the sample. The compute state row
+records the warm-up's time (`harness-<runtime>/create_state/device_first`) and two of its parts
+apart, its creation call (`device_first_call`) and its dispatch's time from just before its commit
+to its GPU start on the runtime's host clock (`device_first_commit_to_gpu_start`), and beside the
+first's time (`first`) its creation call (`first_call`) and its commit to GPU start
+(`first_commit_to_gpu_start`): each a key of its own, judged by the `time` rule. A row whose size
 follows the device (`long_4cb`) is sized by the first run, and the later runs (the creation
 process, the second process and a retime's) are given that size (the harness's `--size`); each run
 records it as
@@ -449,7 +467,11 @@ such rows of each leg on a line of their own, `two-level rows: N`, each with its
 (`two_level_rows` in `scripts/matrix/results.py`), and that line fails nothing. A re-timed row's
 median is its first pass's. `harness_rows` (in `scripts/matrix/results.py`) gives, under a leg's line, every harness
 row's time, its GPU time and, where the leg counted them, its instructions per run (with the
-runtime's own).
+runtime's own). Under the line of a leg that a time key fails, the round shows every sample of that
+key by pass: the first pass's reading, the second process's, the re-time's and each alone run's,
+at the commit, at its base and at the three stored commits before the base that hold the leg's
+harness suite, a commit measured under another harness key or on another node marked
+(`time_sample_lines`). The samples fail nothing.
 
 The golden hash table's translations do not move. The table compiles through
 `Device::from_queries`. When its test reports a cell that changed under an unchanged
@@ -665,8 +687,8 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   domains': a buffer reached through a pointer loaded from an argument buffer is
   the address the pointer holds, which nothing checks (the runtime's README states it), so such a
   case is refused as `not_supported{uncontained:unchecked loaded_pointer}`; threadgroup memory,
-  whose accesses no profile checks (one past it is undefined, as in Metal), is refused the same
-  way as `not_supported{uncontained:unchecked threadgroup}`; and an argument
+  whose accesses past it the arena's sink keeps in it but no check bounds as the read rule
+  states (docs/API.md, "Threadgroup memory"), is refused the same way as `not_supported{uncontained:unchecked threadgroup}`; and an argument
   buffer's texture array is the descriptor arrays its resource ids' masked indices read
   (`resource-id:shader`), a read past it a texel of a bound texture or zero. Each buffer target,
   and the buffer a texture-buffer target is made over, sits between guards of its declared reach

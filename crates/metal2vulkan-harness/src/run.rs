@@ -581,6 +581,18 @@ pub struct CreateReport {
     /// [`first_us`](Self::first_us) the creation call paid, all of it for a render pipeline
     /// state; for a buffer, the device's first take of memory for a buffer of its length.
     pub first_create_us: Option<f64>,
+    /// For a compute pipeline state, the warm-up's creation call alone, in microseconds: the part
+    /// of [`device_first_us`](Self::device_first_us) the creation call paid.
+    pub device_first_create_us: Option<f64>,
+    /// For a compute pipeline state, the warm-up's dispatch from just before its `commit` to its
+    /// `GPUStartTime`, in microseconds, both on the runtime's host clock
+    /// ([`ComputeDevice::host_time`]): the part of
+    /// [`device_first_us`](Self::device_first_us) from the commit until the GPU began it.
+    pub device_first_to_gpu_us: Option<f64>,
+    /// For a compute pipeline state, the first's dispatch from just before its `commit` to its
+    /// `GPUStartTime`, as [`device_first_to_gpu_us`](Self::device_first_to_gpu_us) is: the part
+    /// of [`first_us`](Self::first_us) from the commit until the GPU began it.
+    pub first_to_gpu_us: Option<f64>,
     /// For a compute pipeline state, the first of another content the device has not seen,
     /// timed as [`first_us`](Self::first_us) is but with its dispatch one thread, after the
     /// first, in microseconds: shown beside the first, whose dispatch is a threadgroup of
@@ -1448,14 +1460,16 @@ impl<D: ComputeDevice> Harness<D> {
         let (main, other) = (of(constants)?, of(one_thread)?);
         let warm = self.authored.new_function(WARM_KERNEL, &[])?;
         // Word 0 stepped once from zero with an increment of 1.
-        let (_, device_first, warm) = self.first_state(&warm, [1, 1, 1], |_| [1, 0, 0, 0])?;
+        let (device_first_create, device_first, device_first_to_gpu, warm) =
+            self.first_state(&warm, [1, 1, 1], |_| [1, 0, 0, 0])?;
         let before = self.device.allocations();
-        let (first_create, first, _) = self.first_state(&main, FIRST_THREADGROUP, |thread| {
-            products(constants, thread)
-        })?;
+        let (first_create, first, first_to_gpu, _) =
+            self.first_state(&main, FIRST_THREADGROUP, |thread| {
+                products(constants, thread)
+            })?;
         let allocations = since(before, self.device.allocations());
         drop(warm);
-        let (_, one_thread_first, _) =
+        let (_, one_thread_first, _, _) =
             self.first_state(&other, [1, 1, 1], |thread| products(one_thread, thread))?;
         let mut report = self.time_states(
             || self.device.new_compute_pipeline_state(&main, &[]),
@@ -1463,7 +1477,10 @@ impl<D: ComputeDevice> Harness<D> {
             runs,
         )?;
         report.device_first_us = Some(device_first);
+        report.device_first_create_us = Some(device_first_create);
+        report.device_first_to_gpu_us = Some(device_first_to_gpu);
         report.first_create_us = Some(first_create);
+        report.first_to_gpu_us = Some(first_to_gpu);
         report.one_thread_first_us = Some(one_thread_first);
         report.first_allocations = allocations;
         Ok(report)
@@ -1502,15 +1519,16 @@ impl<D: ComputeDevice> Harness<D> {
     /// A first state of `function`, a kernel whose thread at grid position `i` writes up to 16
     /// bytes at byte `16 * i` of buffer 0 and reads a `uint` at buffer 1, made, then dispatched
     /// once, one threadgroup of `size` (one row: `size[1]` and `size[2]` are 1) with 1 at buffer
-    /// 1, through to completion: the creation's wall time and the whole's, in microseconds, and
-    /// the state. Each thread's 16 bytes are checked against `want` of its index, four
-    /// little-endian words.
+    /// 1, through to completion: the creation's wall time, the whole's, and the time from just
+    /// before the dispatch's `commit` to its `GPUStartTime` on the runtime's host clock
+    /// ([`ComputeDevice::host_time`]), in microseconds, and the state. Each thread's 16 bytes are
+    /// checked against `want` of its index, four little-endian words.
     fn first_state(
         &self,
         function: &D::Function,
         size: [u32; 3],
         want: impl Fn(u32) -> [u32; 4],
-    ) -> Result<(f64, f64, D::ComputePipelineState)> {
+    ) -> Result<(f64, f64, f64, D::ComputePipelineState)> {
         let threads = size[0];
         let started = Instant::now();
         let destination = self
@@ -1526,9 +1544,11 @@ impl<D: ComputeDevice> Harness<D> {
         encoder.set_bytes(&1u32.to_le_bytes(), 1)?;
         encoder.dispatch_threadgroups([1, 1, 1], size.map(u64::from))?;
         encoder.end_encoding()?;
+        let committed = self.device.host_time();
         command_buffer.commit()?;
         command_buffer.wait_until_completed()?;
         let whole = started.elapsed();
+        let to_gpu = (command_buffer.gpu_start_time()? - committed) * 1e6;
         let contents = destination
             .contents()
             .ok_or("the first state's destination has no contents")?;
@@ -1548,7 +1568,8 @@ impl<D: ComputeDevice> Harness<D> {
                 .into());
             }
         }
-        Ok((made.as_secs_f64() * 1e6, whole.as_secs_f64() * 1e6, state))
+        let (made, whole) = (made.as_secs_f64() * 1e6, whole.as_secs_f64() * 1e6);
+        Ok((made, whole, to_gpu, state))
     }
 }
 

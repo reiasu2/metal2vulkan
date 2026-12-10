@@ -3929,7 +3929,24 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   bytes, is at most the device's `maxComputeSharedMemorySize` (`Limit::ThreadgroupMemory`), where
   Metal's is its `maxThreadgroupMemoryLength`, which `Device::max_threadgroup_memory_length`
   answers with room for a partial threadgroup's vote word. A kernel's access past its threadgroup
-  memory is undefined, as in Metal, and the runtime does not confine it.
+  memory stays inside the module's workgroup memory: a load past it reads 0 and a store meets the
+  arena's sink, as Metal on Apple silicon keeps it, and an access past a local array the
+  translator holds as a typed object stays inside that object, a store dropped and a load's value
+  unspecified (docs/API.md, "Threadgroup memory", in section 3 and in the accepted differences).
+- A threadgroup access whose index the translation does not prove in range is contained, and
+  the containment costs GPU time. A typed threadgroup object's flat index takes one `umin` to the
+  object's sink leaf, and an arena access one `umin` to the arena's sink, a load past the arena's
+  end reading 0 through a select; a proven index (a constant inside the end) stays bare. Against
+  the same kernels without containment, on the harness's `threadgroup_scan` row (`block_scan`'s
+  `sums[256]`, a typed object) and its `group_sums` kernel run as a one-off row at a 1,024-byte
+  `[[threadgroup(0)]]` length (the arena), GPU p50 over three alternated rounds: the RTX 2080
+  +1.1 to +2.0% and -8.5 to -9.2%, the Radeon 780M within 0.1% in two rounds and +5.4% in one,
+  whose p10 is +0.3%, and within 0.1%, the Iris Xe +4.0 to +4.3% and +13.3 to +13.4%, and the
+  RX 7900 XTX +5.2 to +8.3% and +16.9 to +19.6%. On the `threadgroup_scan` row alone, against
+  the build before containment, the lower GPU p50 of two harness processes each: the RTX 3090
+  +3.2% (NVIDIA 620.70.06, Linux) and the RX 550 +5.3% (RADV, Mesa 26.2.6, Linux). The XTX's
+  compiled code shows the cause: the clamp sits in each access's address chain, and the arena's
+  clamped loads no longer pair into the driver's two-address LDS loads.
 - Threadgroup memory, a function's declared threadgroup variables and its `[[threadgroup(n)]]`
   arguments, reads zero in every threadgroup until the program writes it, as an Apple GPU reads it
   (the translator's null initializers, docs/API.md, "Threadgroup memory before the program writes
@@ -5043,25 +5060,70 @@ cache is answered compile-required on both.
   154.0-155.0 us (+12.8%), and an RTX 3090 (NVIDIA 620.70.06) 131.7-132.7 us against
   164.2-165.6 us (-20.1%) and 151.2-153.6 us against 170.9-172.1 us (-12.0%). The harness's
   integer `simd_reduce` is within 1.7% on the four.
+- A `float` or `half` `simd_min` or `simd_max` whose call does not carry `nnan` hands the device's
+  subgroup minimum or maximum the reduction's identity (`+inf` for the minimum, `-inf` for the
+  maximum) in place of each NaN lane's operand, on every device: SPIR-V picks the number of a NaN
+  and a number there, yet under `SignedZeroInfNanPreserve` a device can answer a NaN or another
+  lane's number. That select costs GPU time where the reductions are nearly all of a kernel's work.
+  For dependent `float` `simd_min`s and `simd_max`s without `nnan`, 128 a thread and little else,
+  against the same kernel without the select, the median of five alternated rounds' GPU time at the
+  50th percentile: an RX 7900 XTX (RADV, Mesa 26.2.6, Linux 7.3.3) 133.4 µs against 125.1 µs
+  (+6.6%), an Iris Xe of RPL-P (ANV, Mesa 26.2.6, Linux 7.3.1) 2455.6 µs against 2369.6 µs
+  (+3.6%), and an RTX 3090 (NVIDIA 620.70.06, Linux 7.3.1) 567.3 µs against 566.7 µs (+0.1%).
 - A kernel's four word stores at consecutive words of one 16-byte block are one 16-byte store where
-  the invocation's address is a multiple of 16, and stay four word stores elsewhere. Into a Shared
-  buffer, which is host memory on a discrete NVIDIA card, those word stores are slow. The harness's
-  `row_tail` rows store rows of floats four a thread, one row in four starting at a multiple of 16;
-  at the 50th percentile of their GPU time:
-  - rows of 27,729 floats take 26-28 ms on an RTX 2080, 243-249 ms on an RTX 5080 Laptop GPU and
-    0.9 ms on an RX 7900 XTX (RADV); on an RTX 3090 they take 3.7 ms in some processes and
-    55.7-57.7 ms in others (the cause of the level is not identified);
-  - rows of 27,730 floats take 20.3 ms on the RTX 2080, 148-156 ms on the RTX 5080 Laptop GPU and
-    19.1-21.0 ms on the RTX 3090, whose 10th percentile is 2.4-2.6 ms in the same processes;
-  - rows of 49 floats take 27-30 ms on the RTX 2080, 187-200 ms on the RTX 5080 Laptop GPU and
+  the invocation's address is a multiple of 16. Elsewhere, on a device whose compute stage runs the
+  subgroup ballot and shuffle classes, a kernel that binds its buffers stores the aligned 16-byte
+  unit a lane's last words share with the first words of its subgroup neighbour (the next lane,
+  storing the 16 bytes after its own) as one store, the neighbour's words read by a shuffle, where
+  the kernel's IR shows that nothing else of the invocation reaches those words: the argument
+  declared unaliased, its address not escaping, the stores' block in no cycle, and no other access
+  of the buffer and no fence or barrier on a path through that block. Each such block of four
+  stores adds a ballot, two shuffles and about 70 other instructions to the kernel, and 192 to its
+  weight against the stage bound below. The four word stores stay where the IR does not show that,
+  on a buffer reached at its device address, on a device without those classes, and for the words
+  of a lane whose neighbour does not store the 16 bytes after its own (the last lane of a subgroup,
+  a lane whose neighbour takes another way). Into a Shared buffer, which is host memory on a
+  discrete NVIDIA card, word stores are slow: a word took 172-219 ns of GPU time on an RTX 5080
+  Laptop GPU and 22-27 ns on an RTX 2080 (the cause of the 5080's cost is not identified). The
+  harness's `row_tail` rows store contiguous rows of floats four a thread, so a row starts at a
+  multiple of 16 bytes every row for rows of 224 floats, every other row for 27,730 floats and one
+  row in four for 27,729 and 49 floats; at the 50th percentile of their GPU time, with every row
+  that does not start at a multiple of 16 stored by word stores (a build without the exchange):
+  - rows of 27,729 floats take 26-28 ms on an RTX 2080 in some processes and 9.4-9.5 ms in others,
+    243-249 ms on an RTX 5080 Laptop GPU and 0.9 ms on an RX 7900 XTX (RADV); on an RTX 3090 they
+    take 3.7 ms in some processes and 55.7-57.7 ms in others (the cause of either card's levels is
+    not identified);
+  - rows of 27,730 floats take 18-20.3 ms on the RTX 2080, 148-156 ms on the RTX 5080 Laptop GPU
+    and 19.1-21.0 ms on the RTX 3090, whose 10th percentile is 2.4-2.6 ms in the same processes;
+  - rows of 49 floats take 27-35 ms on the RTX 2080, 187-200 ms on the RTX 5080 Laptop GPU and
     3.3 ms or 32-36 ms by process on the RTX 3090, and 0.2-0.5 ms on the three NVIDIA cards when
     they are stored into Private memory;
   - rows of 224 floats, every one at a multiple of 16, take 3.3 ms, 0.24 ms, 0.9 ms and 2.1 ms on
     the RTX 2080, the RTX 5080 Laptop GPU, the RX 7900 XTX and the RTX 3090.
-  Two 8-byte stores in place of the four word stores took 21.9 ms on an RTX 3090 for rows of 27,728
-  floats bound 8 bytes past a multiple of 16, and one 16-byte store at the word's own offset made no
-  difference to rows of 27,730 floats there, so the word stores stay. A recorded guest kernel's
-  stream puts about 37% of the bytes it stores in such rows.
+  With the exchange, against a build without it on the same card (four alternated rounds, the
+  median of their 50th percentiles; release; NVIDIA 620.70.06 on the RTX 2080 and the RTX 3090,
+  615.71.09 on the RTX 5080 Laptop GPU, Mesa 26.2.6 on the RX 7900 XTX and an Iris Xe (RPL-P)):
+  - rows of 27,730 floats take 3.6 ms against 20.5 ms on the RTX 2080, 2.6 ms against 21.2 ms on
+    the RTX 3090, 2.1 ms against 97.5 ms on the RTX 5080 Laptop GPU, 91 us against 104 us on the
+    Iris Xe, and 0.92 ms either way on the RX 7900 XTX;
+  - rows of 27,729 floats take 3.8 ms against 9.6 ms, 2.8 ms against 3.9 ms, 3.1 ms against 145 ms,
+    94 us against 116 us, and 0.92 ms either way, on the same five;
+  - rows of 49 floats take 6.6 ms against 13.1 ms on the RTX 2080, 19.5 ms against 45.2 ms on the
+    RTX 5080 Laptop GPU, 104 us against 119 us on the Iris Xe and 0.88 ms against 0.87 ms on the
+    RX 7900 XTX; on an RTX 3090, rows of 49 floats take one level with the exchange (5.3 ms) where
+    the word stores take two by run (3.3 ms, and 10 to 86 ms with a mean of 38 ms, in 61 to 73% of
+    runs), cause not identified: over 800 runs of each the exchange's mean is 5.3 ms against
+    25.8 ms, and where the word stores' 50th percentile is their faster level it reads 3.3 ms
+    against the exchange's 5.4 ms;
+  - the Private rows take 1.6-2.1% more on the RTX 2080, 0.8-1.2% more on the RTX 3090, 0.1-2.6%
+    more on the RTX 5080 Laptop GPU and within 1.2% either way on the RX 7900 XTX, and on the Iris
+    Xe 15% and 14% less for rows of 27,730 and 49 floats and the same for 224;
+  - rows of 224 and 27,732 floats, every one at a multiple of 16, are within 0.1%.
+  In place of the word stores, two 8-byte stores took 21.9 ms on an RTX 3090 for rows of 27,728
+  floats bound 8 bytes past a multiple of 16, and one 16-byte store at the first word's own offset
+  made no difference to rows of 27,730 floats there, and left rows of 27,729 and 27,730 floats
+  within 4% on an RTX 2080; on the RTX 5080 Laptop GPU it took rows of 49 floats from 45.2 ms to
+  3.5 ms and left rows of 27,729 and 27,730 floats within 1%.
 - A kernel bound below its argument's alignment (an argument of 8 or 16 bytes at a multiple of 4)
   runs a relaxed form of the kernel, whose accesses of that buffer claim 4-byte alignment. A build
   that took that form for every such argument, bound so or not, ran the harness's four `constant_*`
@@ -5449,9 +5511,7 @@ cache is answered compile-required on both.
   their 64-bit addresses from two adds with a carry each, as the RX 550's loads through an address
   need, where reads through a descriptor take a 32-bit offset. An Iris Xe (Mesa 26.2.6) pays
   neither: there the kernel took the same GPU time in tiles, in 256x1 workgroups and through
-  descriptors. In the two recorded
-  streams measured, kernels that do not observe their partition ran 0.00% and 0.59% of their
-  threads over grids one high and one deep.
+  descriptors.
 - A dispatch of a size other than the descriptor's `requiredThreadsPerThreadgroup`, which Metal's
   validation stops, runs at the size it gives.
 - NVIDIA 615.71.09 on GA10x gives sign-extended bits for a mask over a signed clamp, to exactly N
