@@ -8,11 +8,12 @@ use crate::floor::{
     choose, decide, flag_names, limits, vulkan_name, BelowFloor, Features, IndirectCommandLimits,
     MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS,
     BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
-    DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
-    INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL,
-    OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK,
-    PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY,
-    SHARED_MEMORY, STEP_RATES, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
+    CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS,
+    FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES,
+    MIN_LOD_CLAMPS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
+    PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
+    QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TIMESTAMP_BITS, TIME_DOMAINS,
+    VERSION,
 };
 use ash::vk;
 use std::collections::BTreeSet;
@@ -160,8 +161,9 @@ pub(super) fn at_the_floor() -> Queried {
             ..Default::default()
         }],
         memory: memory(&[DEVICE_LOCAL, SHARED_MEMORY, RING_MEMORY]),
-        time_domains: TIME_DOMAINS.to_vec(),
+        time_domains: Default::default(),
         generated_commands: crate::dgc::DgcProperties::default(),
+        tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
     }
 }
 
@@ -1311,7 +1313,6 @@ fn every_missing_item_is_named_at_once() {
         [
             Missing::Extension(ash::khr::swapchain::NAME),
             Missing::Extension(ash::ext::robustness2::NAME),
-            Missing::Extension(ash::ext::calibrated_timestamps::NAME),
             Missing::Extension(ash::ext::line_rasterization::NAME),
             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
@@ -1334,7 +1335,7 @@ fn every_missing_item_is_named_at_once() {
     assert_eq!(
         below.to_string(),
         "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
-         VK_EXT_robustness2; VK_EXT_calibrated_timestamps; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+         VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
@@ -2180,6 +2181,12 @@ fn the_readme_states_the_floor() {
                 .map(|name| (name, "instance, where offered")),
         )
         .chain(DEVICE_EXTENSIONS.iter().map(|name| (name, "device")))
+        .chain(CALIBRATED_TIMESTAMP_EXTENSIONS.iter().map(|name| {
+            (
+                name,
+                "device, the first listed whose query holds both time domains",
+            )
+        }))
         .chain(
             OPTIONAL_EXTENSIONS
                 .iter()
@@ -2459,6 +2466,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
             mut pipeline_robustness,
             mut extended_dynamic_state,
             mut mesh,
+            mut tile_image,
         } = capabilities.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
@@ -2488,6 +2496,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         }
         if capabilities.feedback_loop {
             features = features.push_next(&mut feedback_loop);
+        }
+        if capabilities.tile_image_color_read {
+            features = features.push_next(&mut tile_image);
         }
         if enabled(ash::khr::vertex_attribute_divisor::NAME)
             || enabled(ash::ext::vertex_attribute_divisor::NAME)
@@ -2671,29 +2682,95 @@ fn a_device_with_no_cached_coherent_type_opens_where_the_floor_chooses_its_types
     });
 }
 
-/// A device that does not calibrate the host clock's time domain with its own is below the floor,
-/// named for the domain; one that calibrates neither is named for both, its own first.
+/// Clock calibration is no item of the floor: a device that lists neither calibration extension
+/// opens, and device creation enables neither.
 #[test]
-fn a_device_that_does_not_calibrate_the_host_clock_is_below_the_floor() {
+fn a_device_without_clock_calibration_is_above_the_floor() {
+    let capabilities = decide(&at_the_floor()).expect("a device without clock calibration");
+    for extension in CALIBRATED_TIMESTAMP_EXTENSIONS {
+        assert!(!capabilities.extensions.contains(&extension));
+    }
+}
+
+/// Device creation enables the first calibration extension the device lists whose own query
+/// reports both of the floor's time domains: the KHR before the EXT; never one whose query
+/// misses a domain, and never two queries' domains joined into a pair.
+#[test]
+fn clock_calibration_takes_the_khr_then_the_ext_whose_query_reports_both_domains() {
     let mut device = at_the_floor();
-    device.time_domains = vec![vk::TimeDomainKHR::DEVICE];
-    let host = crate::floor::time_domain_name(crate::HOST_DOMAIN);
-    let missing = only_missing(&device);
-    assert_eq!(missing, Missing::TimeDomain(host));
+    let [khr, ext] = CALIBRATED_TIMESTAMP_EXTENSIONS;
     assert_eq!(
-        missing.to_string(),
-        format!("the calibrateable time domain {host}")
-    );
-    device.time_domains.clear();
-    let Err(below) = decide(&device) else {
-        panic!("the device is above the floor");
-    };
-    assert_eq!(
-        below.missing,
+        [khr, ext],
         [
-            Missing::TimeDomain("VK_TIME_DOMAIN_DEVICE_EXT"),
-            Missing::TimeDomain(host)
+            ash::khr::calibrated_timestamps::NAME,
+            ash::ext::calibrated_timestamps::NAME
         ]
     );
-    assert!(TIME_DOMAINS[1] == crate::HOST_DOMAIN);
+    let chosen = |device: &Queried| {
+        decide(device)
+            .expect("a device with or without clock calibration")
+            .extensions
+            .into_iter()
+            .filter(|name| CALIBRATED_TIMESTAMP_EXTENSIONS.contains(name))
+            .collect::<Vec<_>>()
+    };
+    device.extensions.extend([khr.to_owned(), ext.to_owned()]);
+    // Each query reports one domain: no pair.
+    device.time_domains = [vec![vk::TimeDomainKHR::DEVICE], vec![crate::HOST_DOMAIN]];
+    assert!(chosen(&device).is_empty());
+    // The EXT's reports both.
+    device.time_domains[1] = TIME_DOMAINS.to_vec();
+    assert_eq!(chosen(&device), [ext]);
+    // Both report both: the KHR alone.
+    device.time_domains[0] = TIME_DOMAINS.to_vec();
+    assert_eq!(chosen(&device), [khr]);
+    // A device that lists only the EXT takes it.
+    device.extensions.retain(|name| name.as_c_str() != khr);
+    assert_eq!(chosen(&device), [ext]);
+    device.time_domains[1].clear();
+    assert!(chosen(&device).is_empty());
+}
+
+#[test]
+fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration() {
+    let mut device = at_the_floor();
+    device
+        .extensions
+        .push(ash::ext::attachment_feedback_loop_layout::NAME.to_owned());
+    device
+        .features
+        .feedback_loop
+        .attachment_feedback_loop_layout = vk::TRUE;
+    device
+        .extensions
+        .push(ash::ext::shader_tile_image::NAME.to_owned());
+    device
+        .features
+        .tile_image
+        .shader_tile_image_color_read_access = vk::TRUE;
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(caps.tile_image_color_read);
+    assert!(caps.extensions.contains(&ash::ext::shader_tile_image::NAME));
+
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::FALSE;
+    let unaccel = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!unaccel.tile_image_color_read);
+    assert!(!unaccel
+        .extensions
+        .contains(&ash::ext::shader_tile_image::NAME));
+
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    device
+        .features
+        .feedback_loop
+        .attachment_feedback_loop_layout = vk::FALSE;
+    let no_loop = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!no_loop.tile_image_color_read);
 }

@@ -1324,8 +1324,9 @@ impl Work {
     /// [`Error::Vulkan`] with `VK_ERROR_DEVICE_LOST` where the device is lost while the call
     /// waits.
     pub(crate) fn stage(&self, core: &Arc<Core>, len: u64, read: bool) -> Result<Stage, Error> {
-        // Counted before the work lock, which the pool's lock may be taken under, is taken.
-        core.pool.event();
+        // Counted, at the time now, before the work lock, which the pool's lock may be taken under,
+        // is taken.
+        core.pool.event(crate::host_time());
         if len > REGION_LEN {
             if self.lock().closed {
                 return Err(Error::Quiesced);
@@ -3619,7 +3620,7 @@ fn submit(
         let asked = times::host_time();
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (core.work.asking).store(true, Ordering::SeqCst);
-        let mut queue = lock(&core.queues.runtime);
+        let mut queue = lock(&core.queue);
         (core.counters).queue_lock_wait(times::host_time().saturating_sub(asked));
         // A bind of an import over several dma-bufs since the last submission: this one waits for
         // it, and every later command, in this submission and after it, is ordered after that
@@ -3663,7 +3664,7 @@ fn submit(
                     .unwrap_or(earlier);
                 let _ = core.done.wait(core, before);
                 (core.pool).free_idle_now(std::time::Instant::now() + complete::LOSS_POLL);
-                queue = lock(&core.queues.runtime);
+                queue = lock(&core.queue);
                 match calls(core, &queue, &parts, from) {
                     Ok(()) => {}
                     Err((_, result)) if !short_of_memory(result) => ok = Err(lost(result)),
@@ -3676,7 +3677,7 @@ fn submit(
                         }
                         (core.counters).runtime_command_buffers(settles.len() as u64);
                         uploads.extend(settles);
-                        queue = lock(&core.queues.runtime);
+                        queue = lock(&core.queue);
                         if ok.is_ok() {
                             if let Err((_, result)) = calls(core, &queue, &parts, from) {
                                 ok = Err(lost(result));

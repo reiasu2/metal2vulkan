@@ -1730,7 +1730,7 @@ match floor.compile_function(&min_lod, &LoweringInputs::new(), &Budget::standard
 
 | Variant | Means | Retry |
 |---|---|---|
-| `Unsupported` | The device cannot run this exactly. `feature` names the Metal feature, `needs` what would change it, and `cause`, where the feature covers more than one cause, the structure the translator met (`Cause::Access` names an access's: `AccessCause::PointerStore`, `AccessCause::UnderAligned`, ...; `Cause::Tessellation` a tessellation input's: `TessellationCause::UncountedPatch`, `TessellationCause::SimdGroup`, ...; `Cause::Imageblocks` an imageblock's: `ImageblockCause::TwoImageblocks`, `ImageblockCause::DataOperands`, ...; `Cause::Identity` the form the identity domains do not lower: `IdentityCause::StorageTextureFormat`, `IdentityCause::SamplerState`, ...; `Cause::StageIo` a stage input's or output's: `StageIoCause::AttributeClass`, `StageIoCause::BuiltinType`, ...; `Cause::UnmatchedVarying` how a fragment input differs from what its vertex or mesh function writes: `VaryingCause::KeyUnwritten`, `VaryingCause::NumericClass`, `VaryingCause::BitWidth` or `VaryingCause::ComponentCount`); its `Display` prints the cause after the feature | No |
+| `Unsupported` | The device cannot run this exactly. `feature` names the Metal feature, `needs` what would change it, and `cause`, where the feature covers more than one cause, the structure the translator met (`Cause::Access` names an access's: `AccessCause::PointerStore`, `AccessCause::UnderAligned`, ...; `Cause::Arith` the instruction that supplies an aggregate holding a pointer, or a value past the bounds on an aggregate: `ArithCause::PointerAggregateSelect`, `ArithCause::PointerAggregateLoad`, `ArithCause::PointerAggregateParameter`, `ArithCause::PointerAggregateOther` or `ArithCause::AggregateSize`; `Cause::Tessellation` a tessellation input's: `TessellationCause::UncountedPatch`, `TessellationCause::SimdGroup`, ...; `Cause::Imageblocks` an imageblock's: `ImageblockCause::TwoImageblocks`, `ImageblockCause::DataOperands`, ...; `Cause::Identity` the form the identity domains do not lower: `IdentityCause::StorageTextureFormat`, `IdentityCause::SamplerState`, ...; `Cause::StageIo` a stage input's or output's: `StageIoCause::AttributeClass`, `StageIoCause::BuiltinType`, ...; `Cause::UnmatchedVarying` how a fragment input differs from what its vertex or mesh function writes: `VaryingCause::KeyUnwritten`, `VaryingCause::NumericClass`, `VaryingCause::BitWidth` or `VaryingCause::ComponentCount`; `Cause::ArgumentBuffer` the structure an argument buffer's texture or sampler handle met: `ArgumentBufferCause::StaticAndHeap`, `ArgumentBufferCause::MemberOffset`, ..., and `ArgumentBufferCause::HeapFeatures` with the capabilities the device lacks); its `Display` prints the cause after the feature | No |
 | `NeedsInput` | The compile needs a pipeline input you did not supply | After supplying it |
 | `InvalidInput` | The AIR or container is malformed | No |
 | `InvalidDescriptor` | The descriptor is invalid as Metal would refuse it, or names a missing entry | No |
@@ -2970,8 +2970,12 @@ category, and says what makes an operation carry the note and what may differ. E
   it, each run reading the pixel's whole coverage as `[[sample_mask]]`, so its writes repeat as
   often as the device's runs, and whatever it derives from its own writes across runs follows the
   device's count too, its stored colours and `[[sample_mask]]` output included, not only memory.
-  Apple's GPUs were measured to run it once per covered sample;
-  documented Metal names no count (MSL section 5.5 makes a function run per sample only for a
+  An Apple M3 Max was measured to run such a function once per covered sample: `a2c_report` at
+  four samples (the conformance case `a2c-off-4-alpha-50`), which writes memory and reads
+  `[[sample_mask]]` with none of section 5.5's attributes, and `multisample_counter` at two and
+  four samples, which also declares a sample-qualified varying it never reads; no measured function
+  writes memory without reading `[[sample_mask]]` or declaring such a varying. Documented Metal
+  names no count (MSL section 5.5 makes a function run per sample only for a
   sample-qualified input, `[[sample_id]]` or `[[color(m)]]`). Vulkan runs a fragment shader
   without sample shading at least once per pixel and more where the device chooses (vkspec 35.5).
 - `metal2vulkan-degrade-device-occlusion-count` (precision). `PrecisionNote::DeviceOcclusionCount`:
@@ -3037,9 +3041,10 @@ named states the rule in full.
   (`RenderCommandEncoder::set_triangle_fill_mode`), the answer that needs no device feature and no
   pipeline of its own. A form that draws the vertices as points waits for a guest's report that the
   points answer matters.
-- **A memory-writing fragment function runs as many times as the device runs it.** Metal's GPUs
-  were measured to run a memory-writing fragment once per covered sample; documented Metal names
-  no count; here the count is the device's, for its memory writes and for anything it derives from
+- **A memory-writing fragment function runs as many times as the device runs it.** An Apple M3
+  Max was measured to run a memory-writing fragment once per covered sample (`a2c_report`, which
+  reads `[[sample_mask]]`, and `multisample_counter`, which declares a sample-qualified varying it
+  never reads; no measured one has neither); documented Metal names no count; here the count is the device's, for its memory writes and for anything it derives from
   them across runs, stored colours and sample mask included. The pipeline's fragment stage records
   `PrecisionNote::DeviceFragmentRuns` (section 9). The conformance case `a2c-off-4-alpha-50` records
   four runs of a fully covered pixel at four samples on an Apple M3 Max, and compares the runs word
@@ -3211,6 +3216,24 @@ named states the rule in full.
   whose body still reaches the imageblock on the way taken, is refused
   `Unsupported{Imageblocks}` with `ImageblockCause::Missing`. With a value, the same kernel
   compiles. The probe's `kib` is such a kernel: Metal, with no value, ran its other way.
+- **A read through a buffer or argument buffer that a function constant removes reads as null.**
+  Section 5.8.1.2 of the Metal Shading Language Specification says, in whole: "You can declare an
+  argument to a graphics, kernel, or other user function with the [[function_constant(name)]]
+  attribute to identify that the argument is optional. The name attribute refers to a function
+  constant variable. If the value of the function constant variable given by name is nonzero or
+  true (determined during creation of the pipeline state), the declaration of the argument is in
+  the function signature. If the value of the function constant variable given by name is 0 or
+  false, the argument is not declared in the function signature. If name refers to a function
+  constant variable that has not been defined (determined during the creation of the pipeline
+  state), the behavior is the same as if the value of is_function_constant_defined(name) is
+  false." The specification defines no read of an argument that is not declared. The translation
+  reads such an argument as the null reference, through which a load reads zero. A pointer member
+  loaded through it is the null pointer. A texture or sampler member loaded through it, or through
+  such a pointer, is the null handle: `is_null_texture` is true, a sample or read returns 0, and a
+  write is dropped. A program on an M3 Max under macOS 27.0.1 observes otherwise:
+  `is_null_texture` of such a texture member was false, a pointer member compared not equal to
+  `nullptr`, and the store of a sample through the texture member was dropped, so its
+  destination kept its earlier value. Both answers are outside what Metal defines.
 - **A fast-math float operation of a NaN function constant and a value the run computes stores
   that NaN.** An `fadd`, `fsub`, `fmul` or `fdiv` that carries `nnan` (Metal's default fast math)
   and whose operand is a function constant bound to a NaN is `poison` in the AIR once the
@@ -3560,6 +3583,22 @@ named states the rule in full.
   `Committed` until the signal is staged, which the M3 Max's hold covers. The GPU's order and
   when each command buffer completes are the same either way; what moves is when the program's
   threads and handlers see `Scheduled`.
+- **A command buffer that ends with `InvalidResource` runs its other commands**
+  (`metal2vulkan-runtime`'s `CommandBufferError::InvalidResource`). Which of such a command
+  buffer's other commands take effect is undefined in Metal's documents: `MTLCommandBuffer.h`
+  says of `MTLCommandBufferStatusError` only "Execution of the command buffer was aborted due to
+  an error during execution", and of `MTLCommandBufferErrorInvalidResource` "The command buffer
+  referenced an invalid resource." The runtime records nothing for the command that fails it (a
+  blit of a `Memoryless` texture among them, the runtime's README, Textures) and runs every
+  other command of it, its event signals included, as it runs a command buffer that completes.
+  An Apple M3 Max with macOS 27.0.1 keeps the work and the signals up to the command buffer's
+  last event signal before the failing encoder and drops the rest: with no signal before it, a
+  fill in an earlier encoder leaves its buffer as it was; with a signal between that fill's
+  encoder and the failing one, the fill lands and the event reaches the signal's value; a fill
+  and a signal after the failing encoder do not land (the conformance cases
+  `command-buffer-error-times` and `command-buffer-error-work`). Both report `Error` with
+  `InvalidResource` and positive, ordered `GPUStartTime` and `GPUEndTime`, and the queue's next
+  command buffer runs and completes as usual on both.
 
 **Command queues**
 

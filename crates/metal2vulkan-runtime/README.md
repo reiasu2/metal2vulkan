@@ -78,10 +78,10 @@ them over this crate's items:
   directory for a loader or a driver, reads no variable and names no driver: the consumer loads
   each driver's library and keeps it loaded while the instance lives.
 - `Device::new` checks a physical device against the floor and makes one `VkDevice`. Every
-  command queue, every guest process and the compositor share it. It takes the floor's queue
-  family, the first that does graphics and compute: one queue for the runtime, and a second for
-  presenting where the family has one. Where it has one queue, presenting shares the runtime's
-  queue and its lock. `DeviceOptions` carries what the consumer adds: its `BlockMappings` hook,
+  command queue, every guest process and the compositor share it. It takes one queue of the
+  floor's queue family, the first that does graphics and compute, on every device: the runtime
+  submits on it and the consumer presents on it, under one lock (see "Presenting").
+  `DeviceOptions` carries what the consumer adds: its `BlockMappings` hook,
   and the device extensions it uses beyond the floor's. Each `DeviceExtension` names one and,
   with `DeviceExtension::with_features`, its feature structure: the members the consumer needs,
   and a test of the device's answer. The device enables it where it lists the extension and its
@@ -97,7 +97,7 @@ them over this crate's items:
   It may state the most host memory the runtime holds for it, `host_memory_limit` (see "Memory
   blocks and buffers"); `None`, the default, is no limit.
 - `Device::raw` gives the instance, physical device, device and queue family handles, and
-  `Device::with_present_queue` runs the consumer's presents on the presenting queue under its lock
+  `Device::with_present_queue` runs the consumer's presents on the runtime's queue under its lock
   (see "Presenting"). The runtime keeps owning every handle.
 - `Device::has_unified_memory` is true where Vulkan's device type is integrated or CPU.
 - `Device::programmable_sample_positions_supported` answers `programmableSamplePositionsSupported`:
@@ -211,8 +211,8 @@ first-use waits, kernels lowered, kernels read from the cache directory, upload 
 and the draws and dispatches whose push bytes the command buffer already held), and times in
 nanoseconds, in total and longest: among them each `vkQueueSubmit2` call's time inside the
 driver (`submit_call_nanos`, with the calls over 100 ms counted) and the submit thread's wait
-for the queue's lock before a submission's calls (`queue_lock_wait_nanos`), which on a family of
-one queue is also the wait behind the consumer's presents (`Device::with_present_queue`);
+for the queue's lock before a submission's calls (`queue_lock_wait_nanos`), which is also the
+wait behind the consumer's presents (`Device::with_present_queue`);
 a pipeline make's two sides, the time inside `vkCreateComputePipelines` and
 `vkCreateGraphicsPipelines` (`pipeline_creation_nanos`) and inside the translator's calls, its
 lowerings from AIR to SPIR-V and its links and plans (`translation_nanos`);
@@ -224,15 +224,17 @@ pool's allocations made within a second after a free of an idle allocation of th
 four histograms of each command buffer's stages, in 23 power-of-two buckets from under 2 us to
 2^22 us (about 4.19 s) or more, filled from the times the command buffer already reports: commit
 to scheduled (`commit_to_scheduled`, counted as it is scheduled), scheduled to GPU start, the GPU
-run, and GPU end to the host time its handlers begin (counted as it retires, for one that
-completes with GPU times, but not one with nothing for the GPU whose submission is a Managed
-buffer's copy-in, which is the runtime's own GPU run), each beside its spans' sum in nanoseconds
+run, and GPU end to the host time its handlers begin (counted as it retires, for one with GPU
+times, one that ended with an error included, but not one with nothing for
+the GPU whose submission is a Managed buffer's copy-in, which is the runtime's own GPU run), each
+beside its spans' sum in nanoseconds
 (`commit_to_scheduled_nanos` and the three like it); of scheduled to GPU start, the part under the
 GPU spans of other command buffers retired before it, the runtime's own included
 (`scheduled_to_gpu_start_behind_nanos`); GPU end to handlers split at the completion thread's six
 steps, for all and for those of 1,024 us or more (`gpu_end_to_handler_steps_nanos`,
 `gpu_end_to_handler_tail` and its steps); the clock
-calibrations and their calls' time (`calibrations`, `calibration_nanos`); the segments the submit thread held for an event's value that neither
+calibrations and their calls' time (`calibrations`, `calibration_nanos`), or on a device without
+clock calibration the pairings taken at completions (`completion_pairings`); the segments the submit thread held for an event's value that neither
 the host had set nor a submitted signal promised, by the length of each hold (`event_holds`, in
 the same buckets); the groups a queue held without room that went once a completion left room
 (`held_starts`), and the GPU's time behind them, from the latest
@@ -1691,8 +1693,14 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   328 and 396, 120 and 169, and 507 and 934. The span holds the batch that carries the restore and
   the GPU work submitted ahead of it since the make's first wait, so another thread's command
   buffers submitted in that time lengthen it. A group's command buffers that go in the same
-  submission, behind the restore's batch, do not. In place, every read of the texture is a read of
-  a linear image, as of any
+  submission, behind the restore's batch, do not. In a guest's colour-grading benchmark on the Iris
+  Xe (ANV, Mesa 26.2.6), with the host kernel's udmabuf at its stock list limit of 1024 ranges, the
+  restoring makes' first waits took 2.86 and 3.15 s and their spans 2.01 and 2.56 s of a 153 s run
+  (1.3 to 1.7%); with the limit at 32768 the first waits took 0.054 and 0.081 s and the spans 0.060
+  and 0.110 s. The make cannot wait for less: the device has one queue, and a wait for the restore's
+  batch returns only once every batch submitted before it completed (Vulkan section 7.2, "Implicit
+  Synchronization Guarantees", and a semaphore signal's first synchronization scope). In place,
+  every read of the texture is a read of a linear image, as of any
   texture over a Shared buffer in place, where the copy's image is optimal. The device type chooses
   because of what a frame costs each way. Measured with a 1920 by 1080 RGBA8Unorm texture over host
   memory that the CPU writes whole each frame and a 1080p pass of 1 or 4 draws that read its every
@@ -1711,30 +1719,31 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
     copy's own rate, about 6.7 GB/s.
   - NVIDIA RTX 3090, discrete behind Thunderbolt (620.70.06): 5219 against 12522 at one draw, 5291
     against 12564 at four: its copy moves the bytes at about 1.98 GB/s and its shaders read them in
-    place at about 0.72 GB/s. Where the device's external image query offers no linear image of the
-    texture's format and usage for host memory's handle, the texture is the counted copy at each use
-    on any device. Asked of lavapipe, RADV and ANV of Mesa 26.2.6, NVIDIA's 620.70.06 and Mesa
-    26.3.1's Mac driver over 13 colour formats, read, written and rendered, the query offers host
-    memory's handle a linear image of every format and usage it offers one of without a handle. So
-    that copy stays where the linear tiling offers no image of the format and usage at all, as over
-    a Shared block, and on the Mac driver (KosmicKrisp) for every texture with render-target usage,
-    since it makes no linear colour attachment with or without a handle. On the Apple M3 Max
-    (KosmicKrisp, Mesa 26.3.1), the query for a linear image with the runtime's own usage, colour
-    attachment among it, and flags answers `VK_ERROR_FORMAT_NOT_SUPPORTED`, with host memory's
-    handle and without it, for the four kinds of texture with render-target usage that a consumer's
-    walk made over host memory: R8Unorm at 1920 by 1080 and RG8Unorm at 960 by 540, read and
-    rendered; RGBA8Unorm at 18, 24, 36 and 48 pixels, read, written and rendered; RGBA16Float at 16
-    to 1024 pixels, read and rendered. Without colour-attachment usage it answers each of the four
-    formats importable, compatible and not dedicated-only, up to 16384 by 16384. So each such
-    texture is the counted copy at each use there, chosen by that query alone. In a consumer's walk
-    on the Apple M3 Max at this form, 29 textures over host memory lay in place, and host memory's
-    2,327 counted copies, 982.3 MB with the in-place textures' restore pairs among them, were at
-    least 906 MB (92%) of textures with render-target usage; six kinds read by shaders alone, of at
-    most 32 KB each, carry the rest, at most 76 MB. Those pages are the Mac and Windows hosts'
-    imports by address and, on Linux, pages not imported as a dma-buf (on the RTX 3090, all of them;
-    on the Iris Xe, those one dma-buf cannot hold, Imported blocks). Documented Metal asks for no
-    call before a CPU write to a Shared buffer reaches a texture over it, so the runtime has no call
-    to hold a copy for.
+    place at about 0.72 GB/s.
+
+  Where the device's external image query offers no linear image of the texture's format and usage
+  for host memory's handle, the texture is the counted copy at each use on any device. Asked of
+  lavapipe, RADV and ANV of Mesa 26.2.6, NVIDIA's 620.70.06 and Mesa 26.3.1's Mac driver over 13
+  colour formats, read, written and rendered, the query offers host memory's handle a linear image
+  of every format and usage it offers one of without a handle. So that copy stays where the linear
+  tiling offers no image of the format and usage at all, as over a Shared block, and on the Mac
+  driver (KosmicKrisp) for every texture with render-target usage, since it makes no linear colour
+  attachment with or without a handle. On the Apple M3 Max (KosmicKrisp, Mesa 26.3.1), the query for
+  a linear image with the runtime's own usage, colour attachment among it, and flags answers
+  `VK_ERROR_FORMAT_NOT_SUPPORTED`, with host memory's handle and without it, for the four kinds of
+  texture with render-target usage that a consumer's walk made over host memory: R8Unorm at 1920 by
+  1080 and RG8Unorm at 960 by 540, read and rendered; RGBA8Unorm at 18, 24, 36 and 48 pixels, read,
+  written and rendered; RGBA16Float at 16 to 1024 pixels, read and rendered. Without
+  colour-attachment usage it answers each of the four formats importable, compatible and not
+  dedicated-only, up to 16384 by 16384. So each such texture is the counted copy at each use there,
+  chosen by that query alone. In a consumer's walk on the Apple M3 Max at this form, 29 textures
+  over host memory lay in place, and host memory's 2,327 counted copies, 982.3 MB with the in-place
+  textures' restore pairs among them, were at least 906 MB (92%) of textures with render-target
+  usage; six kinds read by shaders alone, of at most 32 KB each, carry the rest, at most 76 MB.
+  Those pages are the Mac and Windows hosts' imports by address and, on Linux, pages not imported as
+  a dma-buf (on the RTX 3090, all of them; on the Iris Xe, those one dma-buf cannot hold, Imported
+  blocks). Documented Metal asks for no call before a CPU write to a Shared buffer reaches a texture
+  over it, so the runtime has no call to hold a copy for.
 - A texture over a buffer in a dma-buf's one import is the counted copy too on a device that
   offers no linear image for a dma-buf import without a dedicated allocation (Imported blocks).
   On the Radeon 780M (RADV) the external image query refuses the dma-buf handle with linear
@@ -3492,8 +3501,8 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   place; the group goes at once.
 - A command buffer's times, its GPU times included, are nanoseconds of one host clock,
   `host_time()`: `CLOCK_MONOTONIC` on Linux and other Unix systems, `CLOCK_MONOTONIC_RAW` on
-  macOS and the performance counter on Windows, each the host time domain the device calibrates
-  its own clock against (`HOST_DOMAIN`). On macOS that clock counts while the system sleeps, where
+  macOS and the performance counter on Windows, each the host time domain a device with clock
+  calibration reads with its own clock (`HOST_DOMAIN`). On macOS that clock counts while the system sleeps, where
   Metal's (`mach_absolute_time`) does not. Metal gives seconds. `kernel_start_time` is the commit, or
   once it is scheduled, the `kernel_end_time` of its queue's command buffer before it where that
   is later, as Metal schedules a queue's command buffers in order; `kernel_end_time` is the time
@@ -3501,22 +3510,33 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   timestamp queries, one written where its first commands begin and one as the last command of
   its last segment, after the copies back of the images its commands wrote and its end barrier,
   so the two span all the GPU work done for it, read once it completes with no wait, and placed
-  on the host clock by the device's last
-  calibration: one `vkGetCalibratedTimestampsEXT` call reading the GPU's clock and the host's
-  together, made as the device starts and again at a completion once 100 ms have passed since
-  the last, never for each command buffer. Neither is ever later than the host time the
-  completion thread observed the command buffer complete: where the calibration would place the
-  end after it, the calibration's host time moves earlier by the excess, for that command buffer
-  and every later one, so the two times move together, `gpu_end_time - gpu_start_time` stays the
-  two timestamps' own span, and later command buffers keep their order. Mesa's drivers read the
-  two clocks in turn, in the order asked, the GPU's first, so a calibration's host time trails
-  its GPU tick by the time between the reads, and each completion bounds it from above. A command
+  on the host clock by the device's last pairing of a GPU tick with a host time. A device with
+  clock calibration (`VK_KHR_calibrated_timestamps`, else `VK_EXT_calibrated_timestamps`, whose
+  query holds both time domains: Floor, Chosen by a query) pairs by one calibrated timestamps call
+  reading the GPU's clock and the host's together, made as the device starts and again at a
+  completion once 100 ms have passed since the last, never for each command buffer. A device
+  without it pairs by the completion itself: the latest end timestamp of the command buffers the
+  completion thread saw complete together, at the host time it saw them, taken at its first
+  completion, whose command buffers it places, and again at a completion once 100 ms have passed;
+  the tests run the GPU times' tests on each device a second time through a view without it
+  (`DeviceOptions`'s test-only `without_calibration`). Neither time is ever later than the host
+  time the completion thread observed the command buffer complete: where the pairing would place
+  the end after it, the pairing's host time moves earlier by the excess, for that command buffer
+  and every later one, so the two times move together and `gpu_end_time - gpu_start_time` stays
+  the two timestamps' own span. Mesa's drivers read the two clocks of a calibration in turn, in
+  the order asked, the GPU's first, so a calibration's host time trails its GPU tick by the time
+  between the reads; a pairing by a completion trails it by the time the thread took to see the
+  completion; and each completion bounds either from above. A command buffer placed before a move
+  keeps its times, so a later one keeps its order against it only where the move is no larger
+  than the gap between them on the GPU: with clock calibration a move needs a calibration that
+  trails its tick by more than a completion's latency, and without it each later completion seen
+  sooner after its end than the pairing's makes one (Known gaps). A command
   buffer with nothing for the GPU, whether it took no submission or a Managed copy-in's, writes no
   query: its `gpu_start_time` and `gpu_end_time` are one time, never 0: the latest `gpu_end_time`
   of its queue's command buffers before it, or its `kernel_end_time` where that is later, the shape Metal
   reports for a command buffer that does no work. A command buffer's GPU times so fall between
   `host_time()` before its commit, within the calibration's deviation and the clocks' drift over
-  100 ms, and `host_time()` in its completed handlers. The two queries are a pair from the device's timestamp
+  100 ms where the device calibrates, and `host_time()` in its completed handlers. The two queries are a pair from the device's timestamp
   pools, which a command buffer takes as it records its first commands and gives back as they are
   read at its completion, or as it is dropped uncommitted. A pool holds 4,096 queries, the pairs
   of 2,048 command buffers; the device makes one only once every pair of its pools is taken, and
@@ -3525,7 +3545,17 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   is made (`hostQueryReset`), and a pair as its command buffer retires, those of the two its
   submissions wrote, so no command buffer the GPU runs resets a query. A command buffer with no
   commands, or whose last segment has none, records a `VkCommandBuffer` for its timestamps. One
-  that ends with an error has GPU times of 0. The runtime's own command buffers, which no Metal
+  that ends with an error after the GPU ran it (a command of it used a memoryless texture) has the
+  times its timestamps place, as Metal reports the run of a command buffer that ended with an
+  error: observed on an Apple M3 Max under macOS 27.0.1, and on a Radeon Pro 5300M and a UHD
+  Graphics 630 under macOS 26.7.1, for command buffers that ended with an error (a protection
+  violation, or an invalid input) after the GPU ran some or all of their encoders, whose
+  `GPUStartTime` and `GPUEndTime` were positive and spanned the work that ran (`MTLCommandBuffer.h`:
+  `GPUStartTime` "Returns zero if it has not started"). One that ends with
+  `CommandBufferError::InvalidResource` with nothing else for the GPU has the times of a command
+  buffer that does no work (above). One that ends with any other error before its timestamps are
+  read (the device lost, out of memory, or ended before its work was submitted) has GPU times of 0.
+  The runtime's own command buffers, which no Metal
   command buffer is (the uploads that lead a submission or go alone, and the Managed buffers'
   copy-ins), take a pair each from the same pools, written as their first command and their
   last, and read as they retire: `Metrics::runtime_command_buffers` counts them and
@@ -3768,6 +3798,20 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   runtime does not cut a command buffer's work into shorter jobs, and joins none to it (the
   grouping bound above). Linux's amdgpu ends a job past its timeout, 2 s by default (Linux 7.3.3),
   and resets the ring, where Metal runs the command buffer within its own watchdog's longer bound.
+- On a device without clock calibration, GPU times are placed by its completions, each later than
+  the GPU's own by up to the time the completion thread took to see a completion, and earlier by
+  no more than the clocks' drift over 100 ms. Two command buffers of one queue can then be reported overlapping, or a later one starting
+  before an earlier one's end, by up to the difference of two completions' latencies; each span is
+  exact (`gpu_end_time - gpu_start_time`).
+- A command buffer that ends with `CommandBufferError::InvalidResource` and has nothing for the
+  GPU (its commands are those the runtime records nothing for, with no event wait and no event
+  signal) reports the GPU times of a command buffer that does no work: its start and end one time,
+  the later of its queue's last GPU end and its kernel end. Metal's answer for such a command
+  buffer is not measured: every command buffer measured to end with an error reported positive,
+  ordered GPU times (a protection violation and an invalid input, after the GPU ran some or all of
+  their encoders; a memoryless texture's blit, none of whose command buffer's fills landed, in the
+  conformance case `command-buffer-error-times`), and `MTLCommandBuffer.h` gives 0 for one that
+  "has not started".
 - A command buffer whose timestamps are not available when its submission signals reports no GPU
   times: its `gpu_start_time` and `gpu_end_time` are 0, and `Metrics::stamps_not_available`
   counts it, where Metal reports the times of every command buffer that completes. A signal says
@@ -4404,6 +4448,14 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   not its library: the library keeps each module in an allocation of its own, which its functions
   share, so while the library lives each module is held once, and once the guest releases it a
   state keeps its functions' modules alone. A render state keeps its functions the same way.
+- `Device::forget_idle_contents(idle)` (x86Sim's, no Metal counterpart) forgets the map's entries,
+  compute and render, that nothing else holds (no state, and no command buffer that has not
+  retired) and whose last lookup or keep is at least `idle` old, and answers how many: for a
+  long-lived consumer whose programs come and go, whose map otherwise holds the contents of
+  programs that ended, with their `VkPipeline`s, up to the 1,024 for the device's life. Each goes
+  at once; a later state of its content compiles it again, from the cache directory's lowerings
+  where it holds them. An entry a live state holds stays, so a later state of its content shares
+  it rather than compiling a second.
 - A content the map does not hold is lowered from the device's stage entries (the translator's
   `StageEntries`), which every compute and render creation of the device reads: a module is
   decoded once for the device and a stage specialized once for its function, constants, links
@@ -5080,22 +5132,25 @@ cache is answered compile-required on both.
   of the buffer and no fence or barrier on a path through that block. Each such block of four
   stores adds a ballot, two shuffles and about 70 other instructions to the kernel, and 192 to its
   weight against the stage bound below. The four word stores stay where the IR does not show that,
-  on a buffer reached at its device address, on a device without those classes, and for the words
-  of a lane whose neighbour does not store the 16 bytes after its own (the last lane of a subgroup,
-  a lane whose neighbour takes another way). Into a Shared buffer, which is host memory on a
-  discrete NVIDIA card, word stores are slow: a word took 172-219 ns of GPU time on an RTX 5080
-  Laptop GPU and 22-27 ns on an RTX 2080 (the cause of the 5080's cost is not identified). The
-  harness's `row_tail` rows store contiguous rows of floats four a thread, so a row starts at a
-  multiple of 16 bytes every row for rows of 224 floats, every other row for 27,730 floats and one
-  row in four for 27,729 and 49 floats; at the 50th percentile of their GPU time, with every row
-  that does not start at a multiple of 16 stored by word stores (a build without the exchange):
-  - rows of 27,729 floats take 26-28 ms on an RTX 2080 in some processes and 9.4-9.5 ms in others,
-    243-249 ms on an RTX 5080 Laptop GPU and 0.9 ms on an RX 7900 XTX (RADV); on an RTX 3090 they
-    take 3.7 ms in some processes and 55.7-57.7 ms in others (the cause of either card's levels is
-    not identified);
-  - rows of 27,730 floats take 18-20.3 ms on the RTX 2080, 148-156 ms on the RTX 5080 Laptop GPU
-    and 19.1-21.0 ms on the RTX 3090, whose 10th percentile is 2.4-2.6 ms in the same processes;
-  - rows of 49 floats take 27-35 ms on the RTX 2080, 187-200 ms on the RTX 5080 Laptop GPU and
+  among them every block of four stores inside a loop (the block must be in no cycle, so that each
+  invocation runs it at most once), on a buffer reached at its device address, on a device without
+  those classes, and for the words of a lane whose neighbour does not store the 16 bytes after its
+  own (the last lane of a subgroup, a lane whose neighbour takes another way). Into a Shared buffer,
+  which is host memory on a discrete NVIDIA card, word stores are slow: a word took 27-219 ns of
+  GPU time on an RTX 5080 Laptop GPU and 8-28 ns on an RTX 2080, by row and by process (the cause
+  of the 5080's cost is not identified). The harness's `row_tail` rows store contiguous rows of
+  floats four a thread, so a row starts at a multiple of 16 bytes every row for rows of 224 floats,
+  every other row for 27,730 floats and one row in four for 27,729 and 49 floats; at the 50th
+  percentile of their GPU time in processes of 200 timed runs (100 for the RTX 5080 Laptop GPU's
+  lower figures), with every row that does not start at a multiple of 16 stored by word stores (a
+  build without the exchange):
+  - rows of 27,729 floats take 26-28 ms on an RTX 2080 in some processes and 9.4-9.6 ms in others,
+    142-249 ms on an RTX 5080 Laptop GPU and 0.9 ms on an RX 7900 XTX (RADV); on an RTX 3090 they
+    take 3.5-4.1 ms in some processes and 55.7-57.7 ms in others (the cause of either card's levels
+    is not identified);
+  - rows of 27,730 floats take 18-20.6 ms on the RTX 2080, 96-156 ms on the RTX 5080 Laptop GPU
+    and 19.1-21.9 ms on the RTX 3090, whose 10th percentile is 2.4-2.6 ms in the same processes;
+  - rows of 49 floats take 13-30 ms on the RTX 2080, 30-200 ms on the RTX 5080 Laptop GPU and
     3.3 ms or 32-36 ms by process on the RTX 3090, and 0.2-0.5 ms on the three NVIDIA cards when
     they are stored into Private memory;
   - rows of 224 floats, every one at a multiple of 16, take 3.3 ms, 0.24 ms, 0.9 ms and 2.1 ms on
@@ -5119,6 +5174,12 @@ cache is answered compile-required on both.
     more on the RTX 5080 Laptop GPU and within 1.2% either way on the RX 7900 XTX, and on the Iris
     Xe 15% and 14% less for rows of 27,730 and 49 floats and the same for 224;
   - rows of 224 and 27,732 floats, every one at a multiple of 16, are within 0.1%.
+  On the RTX 5080 Laptop GPU, word stores into Shared memory vary in time from run to run: in one
+  process of 200 timed runs of the harness's rows of 49 floats with the exchange, the dispatch's
+  GPU time ranged from 7.5 to 21.6 ms (median 13.6 ms), with stretches of eight runs at 7.5-8.5 ms
+  both before and after the harness's idle wait, though the module and its work were the same in
+  every run; aligned and Private rows run at one level, and the RTX 3090 runs the same module at
+  one level, 5.4 ms. No cause is identified.
   In place of the word stores, two 8-byte stores took 21.9 ms on an RTX 3090 for rows of 27,728
   floats bound 8 bytes past a multiple of 16, and one 16-byte store at the first word's own offset
   made no difference to rows of 27,730 floats there, and left rows of 27,729 and 27,730 floats
@@ -5908,9 +5969,12 @@ cache is answered compile-required on both.
   false; RADV), a render pipeline state's first draw in a second topology class compiles a second
   pipeline in full when the driver's cache is cold, and that draw waits for it. On a 780M, a guest
   session's start made 4 such pipelines, all of the line class, in 1,171 to 1,205 ms in all: one
-  heavy state's took 1,166 to 1,198 ms and each of the other three under 10 ms. None is made once
-  the driver's cache holds it. A driver without the restriction serves it from its cache (0.1 ms
-  on ANV). Making each content as graphics pipeline libraries, each `VkPipeline` a fast link of
+  heavy state's took 1,166 to 1,198 ms and each of the other three under 10 ms. On a Hawk Point
+  Radeon 780M (1002:1900, RADV of Mesa 26.2.6) with a cold cache, a guest's first login made one
+  line-class pipeline in 1,078.7 ms while a second draw of the same state waited about 1,040 ms
+  for that make, and the guest was shown one present about 1.09 s late. None is made once the
+  driver's cache holds it. A driver without the restriction serves it from its cache (0.1 ms on
+  ANV). Making each content as graphics pipeline libraries, each `VkPipeline` a fast link of
   them, avoids it but costs GPU time: on that 780M (RADV, Mesa 26.2.6), the first 551 frames of a
   recorded guest graphics benchmark drawn so wait 86 ms in all at first uses instead of 389 ms,
   and take 4.25% more GPU time on that stream. Every device makes whole pipelines.
@@ -7390,6 +7454,19 @@ renders into the swapchain's images. Nothing is exported, imported or copied.
   presents, is `Refusal::DrawableNotAcquired`; of a texture not over a swapchain's image,
   `Refusal::NotDrawable`. A command buffer dropped uncommitted leaves its drawable acquired. That
   the semaphore is unsignalled with no signal or wait pending is the call's safety contract.
+- The presenting queue is the runtime's own, the device's one queue, on every device:
+  `Device::with_present_queue` runs the consumer's call with it under the lock every submission of
+  the runtime takes. The runtime makes one `VkQueue` and submits and presents on it on every device
+  because presenting on a second queue of the same family lost the device within seconds on GTX
+  10-series cards under NVIDIA's Windows drivers 581 and 582, as a user reported, and the one-queue
+  form was confirmed to fix it on a GTX 1070 Max-Q; its cost is the wait for the queue's lock in
+  "Known gaps of presenting". The consumer's presents and the runtime's submissions never reach the
+  queue at once, and the runtime's submissions wait while the call runs, a wait counted in
+  `Metrics::queue_lock_wait_nanos`; a present that blocks holds them while it blocks. Inside the
+  call the consumer waits for nothing that needs a thread of the runtime's or the lock, such as a
+  command buffer committed and not yet scheduled. A wait for work already submitted to the queue
+  ends, `vkQueueWaitIdle` included: no batch the runtime submits waits on a signal that only a later
+  submission gives.
 - The consumer's order: one drawable texture per swapchain image; then each frame the acquire and
   its fence, `drawable_acquired`, the encoders into the texture, `present_drawable` with the
   image's semaphore, `commit`, `wait_until_scheduled`, and, where the status is not `Error`,
@@ -7421,6 +7498,16 @@ destroys a swapchain:
   scheduled and signals nothing: its status goes to `Error`, its scheduled
   handlers run as it retires, and the image stays acquired, possibly not in the present layout.
   The consumer presents nothing and makes its swapchain again.
+- The runtime's submissions wait for the queue's lock while a present holds it
+  (`Device::with_present_queue`), a wait counted in `Metrics::queue_lock_wait_nanos`; a present
+  that blocks in the driver holds them for as long as it blocks. Measured under a macOS guest on
+  NVIDIA's Linux driver (620.70.06, Linux 7.3), against presenting on a queue of its own: in a 3D
+  benchmark that presents every frame, 0.054 against 0.042 ms of waits a second on an RTX 2080 and
+  0.152 against 0.074 on an RTX 3090, the longest single wait 1.0 ms; while dragging windows on the
+  desktop, up to 0.52 ms a second on the RTX 3090 with single waits of 7.2 and 12.3 ms, and one of
+  33.3 ms in a cold run on the RTX 2080, each in the interval that held the longest present call.
+  None showed as a missed frame: the frame rate and the 99th-percentile frame gap were the same or
+  better on both cards.
 
 ## One path for every device
 
@@ -7457,7 +7544,7 @@ below, of the instance and of every device. `PhysicalDevice::check` decides for 
 device, with no unsafe call: it returns what the device offers above the floor
 (`floor::Capabilities`), or `floor::BelowFloor`, a typed refusal that names every item the device
 lacks (`floor::Missing`: the version, an extension, a feature, a limit, the queue family, a
-memory type, a time domain or a set layout). `Device::new` makes the last choice, of memory
+memory type or a set layout). `Device::new` makes the last choice, of memory
 types, on the created device, and asks the last item there: that the device supports both of the
 runtime's descriptor set layouts, the empty set 0 and set 1 of the arrays
 (`vkGetDescriptorSetLayoutSupport`, which Vulkan answers only for a created device; the limits
@@ -7480,7 +7567,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
 | `VK_KHR_surface` | instance | presenting |
 | `VK_KHR_swapchain` | device | presenting |
 | `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
-| `VK_EXT_calibrated_timestamps` | device | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`) |
+| `VK_KHR_calibrated_timestamps` | device, the first listed whose query holds both time domains | GPU times on the host clock: the device reads its own clock (`VK_TIME_DOMAIN_DEVICE_KHR`) and the host's (`floor::TIME_DOMAINS`) together; a device whose query qualifies neither extension places them by its completions (Chosen by a query) |
+| `VK_EXT_calibrated_timestamps` | device, the first listed whose query holds both time domains | the same, where the KHR, which was promoted from it with the same commands and structures, does not qualify |
 | `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
 | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
 | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
@@ -7810,9 +7898,9 @@ apart from 1.8 to 3% Private, so the host link's rate above is not on their path
 
 ### Chosen by a query
 
-Six features choose between two forms by the device's answer: 16-bit floats, storage-image reads
-without a format, 64-bit atomics, 64-bit floats, SIMD groups and run-time texel offsets. Beside
-them, a device without the
+Seven features choose between two forms by the device's answer: 16-bit floats, storage-image reads
+without a format, 64-bit atomics, 64-bit floats, SIMD groups, run-time texel offsets and clock
+calibration. Beside them, a device without the
 attachment feedback loop reads attachments through a copy, the one form left there, which is a
 known gap (Known gaps of render encoders), and a kernel reaches its buffers through storage
 buffers of set 0 where the device answers that form's query and at their addresses elsewhere
@@ -7822,6 +7910,7 @@ has.
 
 | Feature | Queries | Used for |
 |---|---|---|
+| Clock calibration | `VK_KHR_calibrated_timestamps`, else `VK_EXT_calibrated_timestamps`, listed, with its own `vkGetPhysicalDeviceCalibrateableTimeDomainsKHR` (or the EXT's) holding both of `floor::TIME_DOMAINS` | GPU times placed by a calibration read as the device starts and again at a completion once 100 ms have passed; on a device whose query qualifies neither, by its completions, whose times may trail the GPU's and cross (Queues, command buffers and events: Known gaps) |
 | SIMD groups | `minSubgroupSize`, `maxSubgroupSize` and `requiredSubgroupSizeStages` (`VkPhysicalDeviceVulkan13Properties`); `subgroupSupportedStages` and `subgroupSupportedOperations` (`VkPhysicalDeviceVulkan11Properties`); `shaderMaximalReconvergence` (`VK_KHR_shader_maximal_reconvergence`) and `shaderSubgroupUniformControlFlow` (`VK_KHR_shader_subgroup_uniform_control_flow`) | the translator's choice of how a kernel's SIMD groups run (its tier), and their reconvergence mode: maximal where offered, else subgroup-uniform control flow where offered |
 
 The other six are one feature each:

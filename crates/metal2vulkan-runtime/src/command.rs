@@ -919,7 +919,8 @@ impl CommandBuffer {
         let seq = work.seq();
         // What is given back from now waits for this command buffer where it may reach past what
         // it keeps (`crate::memory::Wait`).
-        core.pool.committed(seq, gpu.unbound.is_some());
+        core.pool
+            .committed(seq, gpu.unbound.is_some(), state.times.kernel_start);
         let pending = Pending {
             seq,
             next: 0,
@@ -1119,13 +1120,24 @@ impl CommandBuffer {
 
     /// `GPUStartTime`, in nanoseconds of [`host_time`](crate::host_time) where Metal gives
     /// seconds: the timestamp written where its first commands began, placed on the host clock by
-    /// the device's last calibration of its clock against the host's
-    /// (`vkGetCalibratedTimestampsEXT`, read as the device starts and again at a completion once
-    /// 100 ms have passed since the last), and never later than the completion the runtime
-    /// observed. 0 until it completes, and for one that ended with an error. One whose segments
-    /// hold no commands, no event wait and no event signal writes no timestamp: its start and end
-    /// are one time, the latest GPU end of its queue's command buffers before it, or its kernel
-    /// end where that is later, as Metal reports for a command buffer that does no work.
+    /// the device's last pairing of its clock with the host's, and never later than the
+    /// completion the runtime observed. A device with clock calibration pairs by reading both
+    /// clocks together (`vkGetCalibratedTimestampsKHR`, or the EXT's, as the device starts and
+    /// again at a completion once 100 ms have passed since the last). A device without it pairs
+    /// by the completion: the latest end timestamp of the command buffers the runtime saw complete
+    /// together, at the host time it saw them, taken at the first completion and again at a
+    /// completion once 100 ms have passed. Where Metal reports the moment the GPU began, such a
+    /// device reports one later by up to the time the runtime took to see a completion, and two
+    /// command buffers of one queue can be reported overlapping, or a later one starting before
+    /// an earlier one's end, by up to the difference of two completions' latencies (the runtime's
+    /// known gaps). 0 until it completes; for one that ended with an error, its run's times where
+    /// the GPU ran it, as Metal reports them for such a command buffer, and 0 where no timestamp
+    /// was read (the device lost, out of memory, or it ended before its work was submitted). One
+    /// whose segments hold no commands, no event wait and no event signal writes no timestamp:
+    /// where it completed or ended [`InvalidResource`](CommandBufferError::InvalidResource), its
+    /// start and end are one time, the latest GPU end of its queue's command buffers before it,
+    /// or its kernel end where that is later, as Metal reports for a command buffer that does no
+    /// work.
     pub fn gpu_start_time(&self) -> u64 {
         self.state().times.gpu_start
     }
@@ -1134,13 +1146,15 @@ impl CommandBuffer {
     /// the timestamp written as the last command of its last segment, after the copies back of
     /// the images its commands wrote to their buffers and its end barrier (with the moves of the
     /// drawables it presents), so that from [`gpu_start_time`](Self::gpu_start_time) it spans all
-    /// the GPU work done for it. Placed on the host clock through the device's calibrated
-    /// timestamps as [`gpu_start_time`](Self::gpu_start_time) is, and never later than the
-    /// completion the runtime observed; their difference is the two timestamps' own span. The
-    /// uploads and copy-ins the runtime submits ahead of it are not in it
+    /// the GPU work done for it. Placed on the host clock by the device's last pairing as
+    /// [`gpu_start_time`](Self::gpu_start_time) is, with its differences from Metal's, and never
+    /// later than the completion the runtime observed; their difference is the two timestamps'
+    /// own span on every device. The uploads and copy-ins the runtime submits ahead of it are not
+    /// in it
     /// ([`Metrics::runtime_command_buffer_gpu_nanos`](crate::Metrics::runtime_command_buffer_gpu_nanos)).
-    /// 0 until it completes, and for one that ended with an error; its start time for one that
-    /// writes no timestamp.
+    /// 0 until it completes; for one that ended with an error, its run's end where the GPU ran
+    /// it, and 0 where no timestamp was read, as [`gpu_start_time`](Self::gpu_start_time); its
+    /// start time for one that writes no timestamp.
     pub fn gpu_end_time(&self) -> u64 {
         self.state().times.gpu_end
     }
@@ -2369,6 +2383,7 @@ pub(crate) fn retire(
 ) {
     let Completion {
         gpu_times,
+        gpu_run,
         round,
         spans,
         expects,
@@ -2383,8 +2398,8 @@ pub(crate) fn retire(
     // Its own GPU run, by its timestamps, sets what its queue expects of the next
     // (`QueueInner::expected_run`, which bounds the groups `submit.rs` joins), now or as its
     // submission's last retires (`Completion::expects`).
-    if let (true, Some((start, end))) = (expects, gpu_times) {
-        inner.queue.ran(end.saturating_sub(start));
+    if let (true, Some(run)) = (expects, gpu_run) {
+        inner.queue.ran(run);
     }
     // The GPU's writes to Shared memory are the host's before anything tells it the command buffer
     // completed: its status, a wait for it, its handlers (`crate::coherence`). Settled while it
@@ -2401,10 +2416,19 @@ pub(crate) fn retire(
     core.pool.ended(gpu.unbound.is_some());
     let (stamps, stages) = {
         let mut state = lock(&inner.state);
-        // One with nothing for the GPU, as Metal reports it: its start and end equal, at its
-        // queue's previous command buffer's end or its own kernel end, whichever is later.
+        // One whose timestamps were read has the times they place, as Metal reports the run of a
+        // command buffer that ended with an error after the GPU ran it as well as one that
+        // completed. One with nothing for the GPU that completed, or that ended
+        // `InvalidResource`, an error decided as it was encoded that leaves it to its queue's
+        // order, has the times Metal reports for a command buffer that does no work: its start
+        // and end equal, at its queue's previous command buffer's end or its own kernel end,
+        // whichever is later; Metal reported positive, ordered times for every command buffer
+        // measured to end with an error. Any other that ended with an error with no timestamp
+        // read (`NotRun`, `DeviceLost`, `OutOfMemory`) has GPU times of 0, `MTLCommandBuffer.h`'s
+        // answer for one that "has not started".
+        let placed = matches!(error, None | Some(CommandBufferError::InvalidResource));
         let gpu_times = gpu_times.or_else(|| {
-            (error.is_none() && nothing_for_the_gpu(&gpu.segments)).then(|| {
+            (placed && nothing_for_the_gpu(&gpu.segments)).then(|| {
                 let at = (inner.queue.last_end.load(Relaxed)).max(state.times.kernel_end);
                 (at, at)
             })
@@ -2414,10 +2438,11 @@ pub(crate) fn retire(
             state.times.gpu_end = end;
             inner.queue.last_end.fetch_max(end, Relaxed);
         }
-        // One whose submission was a copy-in it took counts no stages: the copy's GPU run is the
-        // runtime's own (`Metrics::runtime_command_buffer_gpu_nanos`), and its handlers wait for
-        // that run, not for a GPU end of its own.
-        let stages = (gpu_times.filter(|_| error.is_none() && !gpu.copy_in_only))
+        // Its stages are those of the times it reports, an error's included. One whose
+        // submission was a copy-in it took counts no stages: the copy's GPU run is the runtime's
+        // own (`Metrics::runtime_command_buffer_gpu_nanos`), and its handlers wait for that run,
+        // not for a GPU end of its own.
+        let stages = (gpu_times.filter(|_| !gpu.copy_in_only))
             .map(|(start, end)| (state.times.kernel_end, start, end));
         state.status = match error {
             Some(_) => CommandBufferStatus::Error,

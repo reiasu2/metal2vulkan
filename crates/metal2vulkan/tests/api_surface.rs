@@ -195,6 +195,7 @@ surface! {
         enum LowerFamily N;
         enum Cause N;
         enum AccessCause N;
+        enum ArithCause N;
         enum TessellationCause N;
         enum ImageblockCause N;
         enum PartialThreadgroupsCause N;
@@ -202,6 +203,7 @@ surface! {
         enum FormatCause N;
         enum StageIoCause N;
         enum VaryingCause N;
+        enum ArgumentBufferCause N;
         enum PrivateRenderField N;
         enum RuntimeInput N;
         enum DescriptorError N;

@@ -25,21 +25,28 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
 pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
 
 /// The device extensions the runtime requires and device creation enables: presenting, null
-/// descriptors and image reads out of range answered by the device, the GPU's clock read with
-/// the host's, for GPU times on the host clock ([`host_time`](crate::host_time)), and lines drawn
+/// descriptors and image reads out of range answered by the device, and lines drawn
 /// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
 pub const DEVICE_EXTENSIONS: &[&CStr] = &[
     ash::khr::swapchain::NAME,
     ash::ext::robustness2::NAME,
-    ash::ext::calibrated_timestamps::NAME,
     ash::ext::line_rasterization::NAME,
 ];
 
-/// No Metal counterpart: the time domains the floor requires the device to calibrate together: its
-/// own clock, and the host clock of [`host_time`](crate::host_time)
-/// ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
+/// No Metal counterpart: the time domains a device with clock calibration reads together, by
+/// which a device's calibration extension qualifies: its own clock, and the host clock of
+/// [`host_time`](crate::host_time) ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
 pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
     [vk::TimeDomainKHR::DEVICE, crate::times::HOST_DOMAIN];
+
+/// The clock calibration extensions, in the order the floor takes them: device creation enables
+/// the first the device lists whose own time-domain query holds both of [`TIME_DOMAINS`], the KHR
+/// before the EXT it was promoted from, whose commands and structures are the same. A device with
+/// neither places GPU times by its completions (`times::Calibration`).
+pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
+    ash::khr::calibrated_timestamps::NAME,
+    ash::ext::calibrated_timestamps::NAME,
+];
 
 /// The device extensions device creation enables where the device lists them: the SIMD groups'
 /// reconvergence modes, each for the optional features of its own, quad control and the fragment
@@ -152,6 +159,11 @@ const _: () = {
 /// (`Capabilities::feedback_loop`).
 pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback_loop_layout::NAME];
 
+/// `VK_EXT_shader_tile_image`: enabled on dynamic-rendering devices where both color read access
+/// and `shaderTileImageCoherentReadAccelerated` are reported, so framebuffer fetch stays on-chip
+/// in rasterization order without interrupting rendering.
+pub const TILE_IMAGE_EXTENSIONS: &[&CStr] = &[ash::ext::shader_tile_image::NAME];
+
 /// The device extension of a sampler's border colour through a view's component mapping
 /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
 /// which no feature is enabled: device creation enables both, with the border swizzle's two
@@ -262,6 +274,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtSampleLocations)
     } else if name == ash::ext::mesh_shader::NAME {
         Some(VkExtension::ExtMeshShader)
+    } else if name == ash::ext::shader_tile_image::NAME {
+        Some(VkExtension::ExtShaderTileImage)
     } else {
         None
     }
@@ -474,6 +488,8 @@ pub struct Features {
     /// lists it, and `taskShader` and `meshShader` enabled with `multiDrawIndirect`
     /// ([`MESH_EXTENSIONS`]); none of its other features.
     pub mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceShaderTileImageFeaturesEXT`, of `VK_EXT_shader_tile_image`.
+    pub tile_image: vk::PhysicalDeviceShaderTileImageFeaturesEXT<'static>,
 }
 
 /// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
@@ -554,6 +570,9 @@ macro_rules! feature {
     };
     (@structure mesh) => {
         "VkPhysicalDeviceMeshShaderFeaturesEXT"
+    };
+    (@structure tile_image) => {
+        "VkPhysicalDeviceShaderTileImageFeaturesEXT"
     };
     (@translator) => {
         None
@@ -844,6 +863,13 @@ pub(crate) const PIXEL_INTERLOCK: &[Feature] =
 pub(crate) const BARYCENTRICS: &[Feature] =
     &[feature!(barycentric.fragment_shader_barycentric => FragmentShaderBarycentric)];
 
+/// The colour read feature of `VK_EXT_shader_tile_image` ([`TILE_IMAGE_EXTENSIONS`]): enabled
+/// where the device lists the extension, reports it and accelerates coherent reads, on a device
+/// with the feedback loop.
+pub(crate) const TILE_IMAGE: &[Feature] = &[feature!(
+    tile_image.shader_tile_image_color_read_access => ShaderTileImageColorReadAccess
+)];
+
 /// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
 /// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
 /// `borderColorSwizzle` of a device that lists it), and neither otherwise. No answer chooses a
@@ -940,6 +966,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     EXTENDED_DYNAMIC_STATE,
     INDIRECT_COMMAND_FEATURES,
     MESH_STAGES,
+    TILE_IMAGE,
 ];
 
 /// Each feature of a table device creation enables ([`ENABLED`]) that the translator names, with
@@ -958,6 +985,7 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
         .chain(BARYCENTRIC_EXTENSIONS)
         .chain(INDIRECT_COMMANDS)
         .chain(MESH_EXTENSIONS)
+        .chain(TILE_IMAGE_EXTENSIONS)
         .copied()
 }
 
@@ -1019,12 +1047,15 @@ pub(crate) struct Queried {
     pub(crate) extensions: Vec<CString>,
     pub(crate) families: Vec<vk::QueueFamilyProperties>,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
-    /// The time domains the device calibrates together, read where it lists
-    /// `VK_EXT_calibrated_timestamps`.
-    pub(crate) time_domains: Vec<vk::TimeDomainKHR>,
+    /// The time domains each of [`CALIBRATED_TIMESTAMP_EXTENSIONS`] reports by its own query, in
+    /// that order, read where the device lists it.
+    pub(crate) time_domains: [Vec<vk::TimeDomainKHR>; 2],
     /// The generated commands' properties, read where the device lists
     /// `VK_EXT_device_generated_commands`.
     pub(crate) generated_commands: crate::dgc::DgcProperties,
+    /// `VkPhysicalDeviceShaderTileImagePropertiesEXT`, read where the device lists
+    /// `VK_EXT_shader_tile_image`.
+    pub(crate) tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT<'static>,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.
@@ -1067,9 +1098,6 @@ pub enum Missing {
         /// lists: Vulkan answers which types a buffer can use only for a created device.
         offered: String,
     },
-    /// A time domain of [`TIME_DOMAINS`] the device does not calibrate
-    /// (`vkGetPhysicalDeviceCalibrateableTimeDomainsEXT`), as Vulkan names it.
-    TimeDomain(&'static str),
     /// The layout of one of the runtime's descriptor sets, `set` 0 (empty) or 1 (the texture and
     /// sampler arrays), which `vkGetDescriptorSetLayoutSupport` reports unsupported. Vulkan
     /// answers it only for a created device, so `Device::new` asks it, and
@@ -1102,7 +1130,6 @@ impl fmt::Display for Missing {
                 f,
                 "a memory type with {flags} for buffers (the device offers buffers: {offered})"
             ),
-            Missing::TimeDomain(name) => write!(f, "the calibrateable time domain {name}"),
             Missing::SetLayout { set } => write!(
                 f,
                 "support for descriptor set {set}'s layout (vkGetDescriptorSetLayoutSupport)"
@@ -1182,6 +1209,9 @@ pub struct Capabilities {
     pub feedback_loop: bool,
     /// Whether `bufferDeviceAddressCaptureReplay` is enabled for checkpoint/restore.
     pub buffer_device_address_capture_replay: bool,
+    /// `VK_EXT_shader_tile_image` with `shaderTileImageColorReadAccess` and
+    /// `shaderTileImageCoherentReadAccelerated` on a dynamic-rendering (`feedback_loop`) device.
+    pub tile_image_color_read: bool,
     /// The features device creation enables: every one the floor requires, each of the optional,
     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
     /// and fault-report ones the device reports, the attachment-read ones where
@@ -1316,8 +1346,9 @@ unsafe fn query(
             extensions: Vec::new(),
             families: Vec::new(),
             memory: vk::PhysicalDeviceMemoryProperties::default(),
-            time_domains: Vec::new(),
+            time_domains: Default::default(),
             generated_commands: crate::dgc::DgcProperties::default(),
+            tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
         };
         if version < VERSION {
             return queried;
@@ -1332,15 +1363,21 @@ unsafe fn query(
             .collect();
         let generated_listed =
             (queried.extensions.iter()).any(|name| name.as_c_str() == crate::dgc::NAME);
+        let tile_image_listed = (queried.extensions.iter())
+            .any(|name| name.as_c_str() == ash::ext::shader_tile_image::NAME);
         let mut properties =
             vk::PhysicalDeviceProperties2::default().push_next(&mut queried.vulkan12);
         if generated_listed {
             properties = properties.push_next(&mut queried.generated_commands);
         }
+        if tile_image_listed {
+            properties = properties.push_next(&mut queried.tile_image);
+        }
         instance.get_physical_device_properties2(physical, &mut properties);
         queried.limits = properties.properties.limits;
         queried.vulkan12.p_next = std::ptr::null_mut();
         queried.generated_commands.p_next = std::ptr::null_mut();
+        queried.tile_image.p_next = std::ptr::null_mut();
         // An extension's feature structure may be read only from a device that lists the
         // extension; on another, its features stay false.
         let listed = |extension: &CStr| {
@@ -1394,6 +1431,7 @@ unsafe fn query(
             pipeline_robustness,
             extended_dynamic_state,
             mesh,
+            tile_image,
         } = &mut queried.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut *vulkan11)
@@ -1456,6 +1494,9 @@ unsafe fn query(
         if mesh_listed {
             features = features.push_next(&mut *mesh);
         }
+        if tile_image_listed {
+            features = features.push_next(&mut *tile_image);
+        }
         instance.get_physical_device_features2(physical, &mut features);
         *core = features.features;
         vulkan11.p_next = std::ptr::null_mut();
@@ -1480,14 +1521,24 @@ unsafe fn query(
         pipeline_robustness.p_next = std::ptr::null_mut();
         extended_dynamic_state.p_next = std::ptr::null_mut();
         mesh.p_next = std::ptr::null_mut();
+        tile_image.p_next = std::ptr::null_mut();
 
         queried.families = instance.get_physical_device_queue_family_properties(physical);
         queried.memory = instance.get_physical_device_memory_properties(physical);
-        // A device whose time domains cannot be listed calibrates none.
+        // Each calibration extension's own query, where the device lists it (Vulkan resolves a
+        // listed device extension's instance commands); a device whose domains cannot be listed
+        // calibrates none.
+        if listed(ash::khr::calibrated_timestamps::NAME) {
+            queried.time_domains[0] =
+                ash::khr::calibrated_timestamps::Instance::new(entry, instance)
+                    .get_physical_device_calibrateable_time_domains(physical)
+                    .unwrap_or_default();
+        }
         if listed(ash::ext::calibrated_timestamps::NAME) {
-            queried.time_domains = ash::ext::calibrated_timestamps::Instance::new(entry, instance)
-                .get_physical_device_calibrateable_time_domains(physical)
-                .unwrap_or_default();
+            queried.time_domains[1] =
+                ash::ext::calibrated_timestamps::Instance::new(entry, instance)
+                    .get_physical_device_calibrateable_time_domains(physical)
+                    .unwrap_or_default();
         }
         queried
     }
@@ -1556,11 +1607,6 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     if let Err(lacking) = choose(&device.memory, u32::MAX) {
         missing.extend(lacking);
     }
-    for domain in TIME_DOMAINS {
-        if !device.time_domains.contains(&domain) {
-            missing.push(Missing::TimeDomain(time_domain_name(domain)));
-        }
-    }
     let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
         return Err(BelowFloor { missing });
     };
@@ -1587,6 +1633,18 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
     if feedback_loop {
         for feature in ATTACHMENT_READS {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let tile_image_color_read = feedback_loop
+        && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
+        && (TILE_IMAGE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
+        && device
+            .tile_image
+            .shader_tile_image_coherent_read_accelerated
+            == vk::TRUE;
+    if tile_image_color_read {
+        for feature in TILE_IMAGE {
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
@@ -1651,6 +1709,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         attachment_reads,
         feedback_loop,
         buffer_device_address_capture_replay: capture_replay,
+        tile_image_color_read,
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
@@ -1668,7 +1727,22 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
                     .filter(|_| indirect_commands.is_some()),
             )
             .chain(MESH_EXTENSIONS.iter().filter(|_| mesh))
+            .chain(
+                TILE_IMAGE_EXTENSIONS
+                    .iter()
+                    .filter(|_| tile_image_color_read),
+            )
             .copied()
+            .chain(
+                CALIBRATED_TIMESTAMP_EXTENSIONS
+                    .into_iter()
+                    .zip(&device.time_domains)
+                    .find(|(extension, domains)| {
+                        listed(extension)
+                            && TIME_DOMAINS.iter().all(|domain| domains.contains(domain))
+                    })
+                    .map(|(extension, _)| extension),
+            )
             .collect(),
         queue_family,
         memory: device.memory,
@@ -1952,17 +2026,4 @@ pub(crate) fn vulkan_name(member: &str) -> String {
         }
     }
     name
-}
-
-/// The Vulkan name of a time domain of [`TIME_DOMAINS`].
-pub(crate) fn time_domain_name(domain: vk::TimeDomainKHR) -> &'static str {
-    match domain {
-        vk::TimeDomainKHR::DEVICE => "VK_TIME_DOMAIN_DEVICE_EXT",
-        vk::TimeDomainKHR::CLOCK_MONOTONIC => "VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT",
-        vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW => "VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT",
-        vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER => {
-            "VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT"
-        }
-        _ => "an unnamed time domain",
-    }
 }
