@@ -1610,6 +1610,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
         return Err(BelowFloor { missing });
     };
+    // Capture guest block addresses when the device supports replay across processes.
     let capture_replay = reported.vulkan12.buffer_device_address_capture_replay == vk::TRUE;
     if capture_replay {
         features.vulkan12.buffer_device_address_capture_replay = vk::TRUE;

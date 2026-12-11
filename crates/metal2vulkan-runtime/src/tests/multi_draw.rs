@@ -1,6 +1,7 @@
 use super::*;
 use crate::tests::command::on_device::{each_device_with, finished, within};
 use crate::tests::draw::on_device::{floats, pass, read, run, state, target, Buffers};
+use crate::tests::labels::Label;
 use crate::{Device, DeviceOptions};
 use metal2vulkan::library::Library;
 use metal2vulkan::metal::{BlendFactor, PixelFormat, TextureUsage};
@@ -104,7 +105,7 @@ fn options() -> DeviceOptions {
 
 #[test]
 fn multi_draw_order_bounds_and_state_match_each_pixel() {
-    each_device_with("multi_draw_pixels", options, |name, _, device| {
+    each_device_with(Label::MultiDrawPixels, options, |name, _, device| {
         let [constant, bounded] = pipelines(name, &device);
         let limit = device.draw_indirect_limit();
         if limit < 8 {
@@ -300,7 +301,7 @@ fn multi_draw_order_bounds_and_state_match_each_pixel() {
 
 #[test]
 fn fixed_offset_draw_batch_uses_the_ordinary_pipeline() {
-    each_device_with("fixed_offset_multi_draw", options, |name, _, device| {
+    each_device_with(Label::FixedOffsetMultiDraw, options, |name, _, device| {
         let [constant, _] = pipelines(name, &device);
         let mut buffers = Buffers::new(&device);
         let data = buffers.of(
@@ -367,7 +368,11 @@ fn multi_draw_builds_the_variant_from_warm_render_records() {
     let mut cold = std::collections::VecDeque::new();
     for mdi in [false, true] {
         each_device_with(
-            "multi_draw_cache",
+            if mdi {
+                Label::MultiDrawWarm
+            } else {
+                Label::MultiDrawCold
+            },
             || DeviceOptions {
                 multi_draw_indirect: mdi,
                 pipeline_cache_dir: Some(cache.clone()),
@@ -436,7 +441,7 @@ fn multi_draw_builds_the_variant_from_warm_render_records() {
 
 #[test]
 fn multi_draw_ring_is_retained_by_two_pending_command_buffers() {
-    each_device_with("multi_draw_pending", options, |name, _, device| {
+    each_device_with(Label::MultiDrawPending, options, |name, _, device| {
         let [constant, _] = pipelines(name, &device);
         let mut buffers = Buffers::new(&device);
         let data = [

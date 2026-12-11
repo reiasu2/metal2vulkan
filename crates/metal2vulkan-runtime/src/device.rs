@@ -1497,6 +1497,12 @@ impl Device {
         self.shared.core.capture_replay
     }
 
+    /// Holds automatic pool growth while a complete snapshot restores its captured blocks.
+    /// Restoring one block must not allocate a reserve at a later block's saved address.
+    pub fn hold_block_replay(&self) -> impl Send + use<> {
+        crate::memory::hold_replay(Arc::clone(&self.shared.core))
+    }
+
     /// Replays a previously captured block at its exact Vulkan device address.
     pub fn take_block_replayed(&self, capture: memory::BlockCaptureInfo) -> Result<Block, Error> {
         let core = &self.shared.core;
@@ -1592,11 +1598,34 @@ impl Device {
     /// allocation the take made off a multiple of 16; [`Error::Vulkan`] where the device is out of
     /// memory or lost; [`Error::Quiesced`].
     pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error> {
+        self.take_block_for(class, len, self.shared.core.capture_replay)
+    }
+
+    /// Takes process-local memory whose GPU address is never replayed after a restart.
+    /// Use this for staging and reconstructed host resources, keeping their allocations out
+    /// of the address space reserved for the consumer's captured blocks.
+    pub fn take_local_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error> {
+        self.take_block_for(class, len, false)
+    }
+
+    fn take_block_for(
+        &self,
+        class: MemoryClass,
+        len: u64,
+        replayable: bool,
+    ) -> Result<Block, Error> {
         let core = &self.shared.core;
         if core.closed() {
             return Err(Error::Quiesced);
         }
-        let memory = core.take_memory(class, len, Site::take(class))?;
+        let memory = core.pool.take(
+            core,
+            class,
+            len,
+            core.max_block_len,
+            Site::take(class),
+            replayable,
+        )?;
         let info = memory.info();
         let block = memory::Block::new(memory, Arc::clone(core));
         Ok(Block::claim(core, info, block))
@@ -2295,7 +2324,8 @@ impl Core {
         len: u64,
         site: Site,
     ) -> Result<Memory, Error> {
-        self.pool.take(self, class, len, self.max_block_len, site)
+        self.pool
+            .take(self, class, len, self.max_block_len, site, false)
     }
 
     /// Quiesced or torn down.

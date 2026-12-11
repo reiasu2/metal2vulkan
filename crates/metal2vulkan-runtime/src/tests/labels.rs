@@ -66,6 +66,13 @@ impl std::fmt::Display for Label {
 }
 
 labels! {
+    CapturedTexture = "captured_texture",
+    EventRestoredValue = "event_restored_value",
+    FixedOffsetMultiDraw = "fixed_offset_multi_draw",
+    MultiDrawCold = "multi_draw_cold",
+    MultiDrawWarm = "multi_draw_warm",
+    MultiDrawPixels = "multi_draw_pixels",
+    MultiDrawPending = "multi_draw_pending",
     A8ViewOfR8 = "a8_view_of_r8",
     ABarrierOfBothMemFlagsOrdersDeviceDataAcrossWaves = "a_barrier_of_both_mem_flags_orders_device_data_across_waves",
     ABarrierOfBothMemFlagsOrdersThreadgroupDataAcrossWaves = "a_barrier_of_both_mem_flags_orders_threadgroup_data_across_waves",

@@ -62,6 +62,9 @@ impl Block {
     /// Returns capture/replay address metadata for this block (if supported).
     pub fn capture_info(&self) -> Option<memory::BlockCaptureInfo> {
         let (core, block) = self.held().ok()?;
+        if !core.capture_replay {
+            return None;
+        }
         core.pool.capture_info(&block.memory)
     }
 

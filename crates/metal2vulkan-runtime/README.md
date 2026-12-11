@@ -1921,10 +1921,16 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   except the 780M's first in a process. `Metrics::long_take_zero_writes` counts the zeroing of takes
   past the 16 MiB unit. The runtime does not use `VK_EXT_zero_initialize_device_memory`: under RADV
   (Mesa 26.2.6) an RX 7900 XTX's memory allocated with its flag read other processes' bytes.
-- rt takes no block of the pool again at its device address in a later process (Replaying a
-  block's address), and no allocation carries a capture-replay flag. A replay needs
-  `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` on every allocation a guest's buffer
-  lies in, and a texture over a buffer is a linear image bound over that buffer's memory. On an
+- On a device that supports `bufferDeviceAddressCaptureReplay`, guest blocks carry captured
+  buffer and memory addresses and can be reconstructed on a fresh device. Host-only resources,
+  textures and staging use a separate noncaptured pool; they are recreated after restart.
+  Consumers hold `Device::hold_block_replay` across the complete snapshot load, including CPU
+  writes and object reconstruction. It pauses background reserve allocation so a reserve
+  cannot claim a later block's saved address. Normal reserve allocation resumes on guard drop.
+- Known gap: a texture over a captured buffer uses a synchronized optimal-image copy rather
+  than a linear image alias. This adds GPU copies and memory; no cross-vendor performance
+  bound is claimed. Linear aliases on captured memory have produced incorrect image bytes.
+  On an
   RTX 2080 (NVIDIA 620.70.06), where a linear image and a buffer are bound over the same range of
   memory allocated with that flag, and the range is written through the buffer, a copy out of the
   image reads bytes other than the buffer holds. In a standalone Vulkan program (a 64x64

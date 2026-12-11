@@ -3186,6 +3186,18 @@ fn check_over(
         return Err(gap());
     }
     let (block, copy) = buffer.held();
+    // Binding a linear image to capture/replay memory can give it different bytes from
+    // the buffer. Decide before probing tiling support so the query and the actual copy
+    // report the same memory restriction, even on devices with no linear render target.
+    if core.capture_replay {
+        let memory = match copy {
+            Some(shadow) => shadow.memory(),
+            None => &block.memory,
+        };
+        if core.pool.capture_info(memory).is_some() {
+            return Ok(Err(OverCause::ImageMemory));
+        }
+    }
     // An image bound in imported memory is made for the import's handle
     // (VUID-vkBindImageMemory-memory-02989), so in the undefined layout
     // (VUID-VkImageCreateInfo-pNext-01443), whose move keeps no bytes. Over a dma-buf's one

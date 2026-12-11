@@ -841,9 +841,9 @@ struct Allocation {
     /// Its block out is a texture block ([`crate::places`]), which fills its allocation: a whole
     /// unit, or a long allocation of its own length. False once it is idle.
     texture: bool,
-    /// Reserved for image placement when buffer address replay is enabled. This allocation
-    /// stays in the texture pool after its last block comes back.
-    texture_only: bool,
+    /// Reserved for process-local resources when buffer address replay is enabled. Its
+    /// memory is never captured or reused for a replayable block, even once idle.
+    local_only: bool,
     /// When it became idle ([`Pool::stamp`]): when it was made, or when its last live block came
     /// back. The oldest idle allocation is freed first.
     idle_since: Stamp,
@@ -1159,6 +1159,8 @@ impl Loose {
 }
 
 struct State {
+    /// Whole-snapshot replay owns the captured address space until all blocks exist.
+    replay_holds: usize,
     /// Per class, its allocations in the order they were made.
     allocations: [Vec<Allocation>; 2],
     /// Imported and exported blocks given back, with the imports' releases, for the block-maker
@@ -1374,6 +1376,26 @@ impl Carve {
     }
 }
 
+/// Pauses automatic captured allocations until the whole consumer snapshot is reconstructed.
+pub(crate) fn hold_replay(core: Arc<Core>) -> impl Send + use<> {
+    struct ReplayHold(Arc<Core>);
+    impl Drop for ReplayHold {
+        fn drop(&mut self) {
+            let mut state = self.0.pool.lock();
+            state.replay_holds -= 1;
+            self.0.pool.changed.notify_all();
+        }
+    }
+    {
+        let mut state = core.pool.lock();
+        state.replay_holds += 1;
+        while state.making_ahead {
+            state = core.pool.wait(state);
+        }
+    }
+    ReplayHold(core)
+}
+
 impl Pool {
     /// The alignment of a buffer of the pool's usage, which Vulkan's memory requirements gave at
     /// the device's making ([`buffer_alignment`]).
@@ -1391,6 +1413,7 @@ impl Pool {
     ) -> Pool {
         Pool {
             state: Mutex::new(State {
+                replay_holds: 0,
                 allocations: [Vec::new(), Vec::new()],
                 owned: VecDeque::new(),
                 loose: VecDeque::new(),
@@ -1971,6 +1994,7 @@ impl Pool {
         len: u64,
         max: u64,
         site: Site,
+        replayable: bool,
     ) -> Result<Memory, Error> {
         let started = crate::host_time();
         let (len, align) = self.shape(len, max)?;
@@ -2000,7 +2024,7 @@ impl Pool {
         self.quiet.store(false, Ordering::SeqCst);
         let texture = matches!(site, Site::TextureBlock);
         if let Some((carve, idle_since, long, ahead)) =
-            state.fit(class, len, align, texture, core.capture_replay)
+            state.fit(class, len, align, texture, core.capture_replay, replayable)
         {
             if ahead {
                 self.counters.site_take_ahead(site, len);
@@ -2019,7 +2043,7 @@ impl Pool {
             return Ok(took(carve.block(id, class, len), false));
         }
         drop(state);
-        let memory = self.own(core, class, len, align, id, site)?;
+        let memory = self.own(core, class, (len, align), id, site, replayable)?;
         let mut state = self.lock();
         self.settle(&mut state, class);
         self.wake(&mut state);
@@ -2033,14 +2057,41 @@ impl Pool {
         &self,
         core: &Core,
         class: MemoryClass,
-        len: u64,
-        align: u64,
+        (len, align): (u64, u64),
         id: BlockId,
         site: Site,
+        replayable: bool,
     ) -> Result<Memory, Error> {
         let started = crate::host_time();
         let length = len.max(ALLOCATION_LEN);
-        let mut allocation = make_allocation(core, class, length, Some(site))?;
+        let make = || make_allocation(core, class, length, Some(site), replayable);
+        let mut allocation = match make() {
+            Err(error @ Error::Limit(Limit::MemoryAllocations { .. }))
+                if core.capture_replay && !replayable && length == ALLOCATION_LEN =>
+            {
+                // A captured reserve cannot serve a local take. At the allocation limit,
+                // trade an idle reserve of this class for a local unit. Only a reserve
+                // with no pending GPU work can be released under this rule.
+                let index = class.index();
+                let mut state = self.lock();
+                let Some(at) = state.allocations[index].iter().position(|a| {
+                    a.unit() && !a.local_only && a.live == 0 && matches!(a.wait, Wait::Progress(0))
+                }) else {
+                    return Err(error);
+                };
+                let spare = state.allocations[index].remove(at);
+                // As after a refused reserve, wait for the next pool event before refilling.
+                state.failed[index] = true;
+                self.settle(&mut state, class);
+                let free = Freeing::begin(self, &mut state);
+                drop(state);
+                free_idle(core, spare, Cause::Short);
+                free.ended();
+                self.counters.count(Metric::AllocationRetries);
+                make()?
+            }
+            result => result?,
+        };
         let made = crate::host_time();
         allocation.made = (started, made.saturating_sub(started));
         let bytes = allocation.len;
@@ -2237,7 +2288,7 @@ impl Pool {
         let state = self.lock();
         let alloc = state.allocations[memory.class.index()]
             .iter()
-            .find(|a| a.memory == memory.memory && !a.texture_only)?;
+            .find(|a| a.memory == memory.memory && !a.local_only)?;
 
         Some(BlockCaptureInfo {
             class: memory.class,
@@ -2268,7 +2319,7 @@ impl Pool {
             let id = number(&mut state)?;
             let want_base = cap.gpu_address.saturating_sub(cap.offset);
             if let Some(alloc) = state.allocations[index].iter_mut().find(|a| {
-                !a.texture_only
+                !a.local_only
                     && a.address == want_base
                     && a.opaque_buffer_address == cap.opaque_buffer_address
                     && a.opaque_memory_address == cap.opaque_memory_address
@@ -2297,7 +2348,7 @@ impl Pool {
             // Re-check if an ahead allocation that just finished landed at the exact target VA!
             let want_base = cap.gpu_address.saturating_sub(cap.offset);
             let hit = state.allocations[index].iter_mut().find_map(|a| {
-                if !a.texture_only
+                if !a.local_only
                     && a.address == want_base
                     && a.opaque_buffer_address == cap.opaque_buffer_address
                     && a.opaque_memory_address == cap.opaque_memory_address
@@ -2346,6 +2397,7 @@ impl Pool {
             cap.class,
             cap.alloc_len,
             Some(site),
+            true,
             Some((cap.opaque_buffer_address, cap.opaque_memory_address)),
         );
         let allocation = match alloc_res {
@@ -2592,7 +2644,7 @@ impl State {
     fn whole(&self, class: MemoryClass) -> bool {
         (self.allocations[class.index()].iter()).any(|allocation| {
             allocation.unit()
-                && !allocation.texture_only
+                && !allocation.local_only
                 && !allocation.retiring
                 && allocation.live == 0
         })
@@ -2615,11 +2667,12 @@ impl State {
         len: u64,
         align: u64,
         texture: bool,
-        split_textures: bool,
+        split_replay: bool,
+        replayable: bool,
     ) -> Option<(Carve, Option<Stamp>, bool, bool)> {
-        let texture_only = split_textures && texture;
+        let local_only = split_replay && !replayable;
         let (allocation, base) = (self.allocations[class.index()].iter_mut())
-            .filter(|allocation| allocation.texture_only == texture_only && allocation.serves(len))
+            .filter(|allocation| allocation.local_only == local_only && allocation.serves(len))
             .find_map(|allocation| {
                 let base = allocation.free.take(len, align)?;
                 Some((allocation, base))
@@ -2652,7 +2705,7 @@ impl State {
             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
         let reserve = (idle
             .clone()
-            .rfind(|allocation| allocation.unit() && !allocation.texture_only))
+            .rfind(|allocation| allocation.unit() && !allocation.local_only))
         .filter(|_| !quiet);
         let mut weighed: Vec<(Stamp, vk::DeviceMemory)> = idle
             .filter(|allocation| reserve.is_none_or(|reserve| reserve.memory != allocation.memory))
@@ -2757,11 +2810,12 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
 /// limit refused it ([`Limit::HostMemory`]).
 fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Option<u64>> {
     let started = crate::host_time();
-    let mut allocation = match make_allocation(core, class, ALLOCATION_LEN, None) {
-        Ok(allocation) => allocation,
-        Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Some(held)),
-        Err(_) => return Err(None),
-    };
+    let mut allocation =
+        match make_allocation(core, class, ALLOCATION_LEN, None, core.capture_replay) {
+            Ok(allocation) => allocation,
+            Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Some(held)),
+            Err(_) => return Err(None),
+        };
     allocation.made = (started, crate::host_time() - started);
     (core.counters).timed(Part::MakerMake, allocation.len, allocation.made.1, true);
     let (allocation, mapped) = core.pool.map_made(core, allocation, class, false);
@@ -2947,6 +3001,7 @@ pub(crate) fn run(core: Arc<Core>) {
             let index = class.index();
             !quiet
                 && !state.replaying
+                && state.replay_holds == 0
                 && !state.failed[index]
                 && state.limited[index].is_none_or(|held| charge < held)
                 && !state.whole(class)
@@ -3515,8 +3570,9 @@ fn make_allocation(
     class: MemoryClass,
     len: u64,
     site: Option<Site>,
+    replayable: bool,
 ) -> Result<Allocation, Error> {
-    make_allocation_ex(core, class, len, site, None)
+    make_allocation_ex(core, class, len, site, replayable, None)
 }
 
 fn make_allocation_ex(
@@ -3524,11 +3580,12 @@ fn make_allocation_ex(
     class: MemoryClass,
     len: u64,
     site: Option<Site>,
+    replayable: bool,
     replay: Option<(u64, u64)>,
 ) -> Result<Allocation, Error> {
     let device = &core.device;
-    let texture_only = core.capture_replay && matches!(site, Some(Site::TextureBlock));
-    let capture_replay = core.capture_replay && !texture_only;
+    let capture_replay = core.capture_replay && replayable;
+    let local_only = core.capture_replay && !capture_replay;
     let (id, freed_at) = {
         let mut state = core.pool.lock();
         (
@@ -3596,7 +3653,7 @@ fn make_allocation_ex(
         live: 0,
         placed: 0,
         texture: false,
-        texture_only,
+        local_only,
         idle_since: core.pool.stamp(),
         made: (0, 0),
         wait: Wait::Progress(0),
